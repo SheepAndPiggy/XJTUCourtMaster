@@ -1,0 +1,142 @@
+{% extends "layout.html" %}
+{% block title %}管理员面板{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">Admin Console</div>
+    <h1 class="h3 fw-bold mb-2">管理员总览</h1>
+    <p class="text-secondary mb-0">这里集中查看用户凭证、允许名单、收藏情况、执行中的任务和成功订单记录。</p>
+  </div>
+  <div class="d-flex gap-2 flex-wrap">
+    <a class="btn btn-dark btn-lg" href="{{ url_for('admin_allowlist') }}">管理允许名单</a>
+    <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a>
+    </div>
+</div>
+
+<div class="stats-grid mb-4">
+  <div class="stat-card shadow-sm">
+    <div class="stat-num">{{ stats.user_count }}</div>
+    <div class="stat-label">用户数</div>
+  </div>
+  <div class="stat-card shadow-sm">
+    <div class="stat-num">{{ stats.allowlist_count }}</div>
+    <div class="stat-label">允许登录数</div>
+  </div>
+  <div class="stat-card shadow-sm">
+    <div class="stat-num">{{ stats.venue_count }}</div>
+    <div class="stat-label">场馆数</div>
+  </div>
+  <div class="stat-card shadow-sm">
+    <div class="stat-num">{{ stats.field_slot_count }}</div>
+    <div class="stat-label">场次数</div>
+  </div>
+  <div class="stat-card shadow-sm">
+    <div class="stat-num">{{ stats.pending_jobs }}</div>
+    <div class="stat-label">进行中任务</div>
+  </div>
+</div>
+
+<div class="panel-card shadow-sm">
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead>
+        <tr>
+          <th style="min-width: 220px;">用户</th>
+          <th style="min-width: 180px;">设备 ID</th>
+          <th>允许登录</th>
+          <th>收藏数</th>
+          <th>正在执行的任务数</th>
+          <th>订单记录</th>
+          <th style="min-width: 260px;">补充信息</th>
+          <th style="min-width: 180px;">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in users %}
+        <tr>
+          <td>
+            <div class="fw-semibold">{{ row.username }}</div>
+            <div class="small text-secondary mt-1">
+              备注：{{ row.allow_note or '—' }}
+            </div>
+          </td>
+
+          <td>
+            <code>{{ row.device_id or '-' }}</code>
+          </td>
+
+          <td>
+            {% if row.allowed_enabled %}
+            <span class="badge text-bg-success">允许</span>
+            {% else %}
+            <span class="badge text-bg-secondary">未允许</span>
+            {% endif %}
+          </td>
+
+          <td>
+            <span class="fw-semibold">{{ row.favorite_count }}</span>
+          </td>
+
+          <td>
+            <div class="fw-semibold">{{ row.running_job_count }}</div>
+            <div class="small text-secondary">
+              历史总任务：{{ row.total_job_count }}
+            </div>
+          </td>
+
+          <td>
+            <div class="fw-semibold">{{ row.booked_count }}</div>
+            <div class="small text-secondary">
+              最近成功日期：{{ row.latest_target_day or '—' }}
+            </div>
+          </td>
+
+          <td>
+            <div class="small text-secondary">
+              <div class="mb-1">
+                允许名单更新时间：
+                <span class="text-dark">{{ row.allow_updated_at or '—' }}</span>
+              </div>
+              <div class="mb-1">
+                最近任务变更：
+                <span class="text-dark">{{ row.latest_job_updated_at or '—' }}</span>
+              </div>
+              <div>
+                最近订单入库：
+                <span class="text-dark">{{ row.latest_booked_created_at or '—' }}</span>
+              </div>
+            </div>
+          </td>
+
+          <td>
+            <div class="d-flex gap-2 flex-wrap">
+              {% if row.username != 'admin' %}
+              <form method="post"
+                    action="{{ url_for('admin_impersonate_user', username=row.username) }}"
+                    onsubmit="return confirm('确定要切换到用户 {{ row.username }} 的视角吗？');">
+                <button class="btn btn-sm btn-outline-primary">登录此用户</button>
+              </form>
+
+              <form method="post"
+                    action="{{ url_for('admin_delete_user', username=row.username) }}"
+                    onsubmit="return confirm('确定要彻底删除用户 {{ row.username }} 吗？这会删除其凭证、会话、收藏、任务和日志，且无法恢复。');">
+                <button class="btn btn-sm btn-danger">删除用户</button>
+              </form>
+              {% else %}
+              <span class="text-secondary small">管理员</span>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+
+        {% if not users %}
+        <tr>
+          <td colspan="8" class="text-center text-secondary py-4">当前还没有用户数据。</td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

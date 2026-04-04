@@ -1,0 +1,69 @@
+{% extends "layout.html" %}
+{% block title %}我的任务{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div>
+    <h1 class="h3 fw-bold mb-1">我的预约任务</h1>
+    <div class="text-secondary">每个任务都包含预取阶段和抢场阶段两个子状态。</div>
+  </div>
+</div>
+
+<div class="panel-card shadow-sm">
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>场馆</th>
+          <th>目标日期</th>
+          <th>时段</th>
+          <th>总状态</th>
+          <th>预取</th>
+          <th>抢场</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>#{{ row.id }}</td>
+          <td>{{ row.venue_name or row.venue_id }}</td>
+          <td>{{ row.target_day }}</td>
+          <td>{{ row.time_no }}</td>
+          <td><span class="status-pill {{ row.status|lower }}">{{ row.status }}</span></td>
+          <td><span class="status-pill {{ row.prepare_status|lower }}">{{ row.prepare_status }}</span></td>
+          <td><span class="status-pill {{ row.booking_status|lower }}">{{ row.booking_status }}</span></td>
+          <td>
+            <div class="d-flex gap-2 flex-wrap">
+              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">详情</a>
+                {% if row.status not in ['DONE', 'FAILED', 'CANCELLED'] %}
+                <form method="post"
+                      action="{{ url_for('run_task_now', job_id=row.id) }}"
+                      onsubmit="return confirm('确定要立即执行这个任务吗？这会立刻向学校接口发起预约请求，而不是等待原定时刻。');">
+                  <button class="btn btn-sm btn-outline-primary">立即执行</button>
+                </form>
+                {% endif %}
+
+              {% if row.status not in ['DONE', 'FAILED', 'CANCELLED'] %}
+              <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
+                <button class="btn btn-sm btn-outline-danger">取消</button>
+              </form>
+              {% endif %}
+
+              <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
+                    onsubmit="return confirm('确定要删除这个任务吗？删除后日志也会一起清除，无法恢复。');">
+                <button class="btn btn-sm btn-danger">删除</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if not rows %}
+<div class="empty-panel mt-4">当前没有任务。</div>
+{% endif %}
+{% endblock %}

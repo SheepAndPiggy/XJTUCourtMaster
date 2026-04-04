@@ -1,0 +1,49 @@
+{% extends "layout.html" %}
+{% block title %}我的场次{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div>
+    <h1 class="h3 fw-bold mb-1">我的场次</h1>
+    <div class="text-secondary">这里保存的是你成功抢到的场次记录。</div>
+  </div>
+</div>
+
+<div class="panel-card shadow-sm">
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>场馆</th>
+          <th>日期</th>
+          <th>时段</th>
+          <th>场地</th>
+          <th>订单号</th>
+          <th>结果</th>
+          <th>金额</th>
+          <th>记录时间</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td>#{{ row.booked_id }}</td>
+          <td>{{ row.venue_name or row.venue_id }}</td>
+          <td>{{ row.target_day }}</td>
+          <td>{{ row.time_no }}</td>
+          <td>{{ row.display_name or row.field_id or '-' }}</td>
+          <td><code>{{ row.order_id or '-' }}</code></td>
+          <td>{{ row.result_message or '成功' }}</td>
+          <td>{{ row.price if row.price is not none else '-' }}</td>
+          <td>{{ row.created_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if not rows %}
+<div class="empty-panel mt-4">当前还没有成功抢到的场次记录。</div>
+{% endif %}
+{% endblock %}

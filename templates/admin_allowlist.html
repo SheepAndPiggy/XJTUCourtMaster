@@ -1,0 +1,61 @@
+{% extends "layout.html" %}
+{% block title %}允许登录名单{% endblock %}
+{% block content %}
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="panel-card shadow-sm">
+      <h1 class="h4 fw-bold mb-3">新增允许用户</h1>
+      <form method="post">
+        <div class="mb-3">
+          <label class="form-label">用户名</label>
+          <input class="form-control" name="username" placeholder="例如 2223111111" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">备注</label>
+          <input class="form-control" name="note" placeholder="可空">
+        </div>
+        <button class="btn btn-primary w-100">加入名单</button>
+      </form>
+    </div>
+  </div>
+  <div class="col-lg-8">
+    <div class="panel-card shadow-sm">
+      <h2 class="h6 fw-bold mb-3">当前名单</h2>
+      <div class="table-responsive">
+        <table class="table align-middle mb-0">
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>状态</th>
+              <th>备注</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in rows %}
+            <tr>
+              <td>{{ row.username }}</td>
+              <td>
+                {% if row.enabled %}
+                <span class="badge text-bg-success">允许</span>
+                {% else %}
+                <span class="badge text-bg-secondary">禁用</span>
+                {% endif %}
+              </td>
+              <td>{{ row.note or '-' }}</td>
+              <td>{{ row.updated_at }}</td>
+              <td>
+                <form method="post" action="{{ url_for('toggle_allowed_user', username=row.username) }}">
+                  <button class="btn btn-sm btn-outline-dark">切换状态</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

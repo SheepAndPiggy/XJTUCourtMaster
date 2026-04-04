@@ -1,0 +1,118 @@
+{% extends "layout.html" %}
+{% block title %}成员场次汇总{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">Admin Console</div>
+    <h1 class="h3 fw-bold mb-2">成员成功场次汇总</h1>
+    <p class="text-secondary mb-0">按日期查看指定成员已经成功抢到的场次记录。</p>
+  </div>
+  <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_dashboard') }}">返回管理员面板</a>
+</div>
+
+<form method="get" class="panel-card shadow-sm mb-4">
+  <div class="row g-4">
+    <div class="col-lg-3">
+      <label class="form-label fw-semibold">指定日期</label>
+      <input class="form-control" type="date" name="day" value="{{ selected_day }}">
+      <div class="form-text">只查询这一天的成功抢场记录。</div>
+    </div>
+
+    <div class="col-lg-9">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <label class="form-label fw-semibold mb-0">选择成员（可多选）</label>
+        <div class="small text-secondary">会同时展示用户名、备注和已有成功记录数，方便辨认身份。</div>
+      </div>
+
+      {% if user_options %}
+      <div class="row g-2">
+        {% for row in user_options %}
+        <div class="col-md-6 col-xl-4">
+          <label class="border rounded-3 p-3 w-100 h-100 bg-white">
+            <div class="form-check">
+              <input
+                class="form-check-input"
+                type="checkbox"
+                name="users"
+                value="{{ row.username }}"
+                {% if row.username in selected_users %}checked{% endif %}>
+              <span class="form-check-label fw-semibold">{{ row.username }}</span>
+            </div>
+            <div class="small text-secondary mt-2">
+              <div>备注：{{ row.user_note or '—' }}</div>
+              <div>成功记录：{{ row.booked_count }} 条</div>
+              <div>最近日期：{{ row.last_target_day or '—' }}</div>
+            </div>
+          </label>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty-panel">当前还没有任何成功抢场记录可供汇总。</div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="d-flex gap-2 mt-4">
+    <button class="btn btn-dark" type="submit">开始查询</button>
+    <a class="btn btn-outline-secondary" href="{{ url_for('admin_booked_slots') }}">清空筛选</a>
+  </div>
+</form>
+
+{% if has_query %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+  <div class="text-secondary">
+    查询日期：<strong>{{ selected_day }}</strong>；
+    已选成员 <strong>{{ selected_users|length }}</strong> 人；
+    共找到 <strong>{{ total_count }}</strong> 条成功记录。
+  </div>
+</div>
+
+  {% for group in grouped_rows %}
+  <div class="panel-card shadow-sm mb-4">
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+      <div>
+        <div class="h5 mb-1">{{ group.username }}</div>
+        <div class="text-secondary small">备注：{{ group.note or '—' }}</div>
+      </div>
+      <span class="badge text-bg-dark">共 {{ group.rows|length }} 条</span>
+    </div>
+
+    {% if group.rows %}
+    <div class="table-responsive">
+      <table class="table align-middle mb-0">
+        <thead>
+          <tr>
+            <th>日期</th>
+            <th>场馆名称</th>
+            <th>场地名称</th>
+            <th>时间段</th>
+            <th>订单号</th>
+            <th>金额</th>
+            <th>记录时间</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in group.rows %}
+          <tr>
+            <td>{{ row.target_day }}</td>
+            <td>{{ row.venue_name or row.venue_id }}</td>
+            <td>{{ row.display_name or row.field_id or '-' }}</td>
+            <td>{{ row.time_no }}</td>
+            <td><code>{{ row.order_id or '-' }}</code></td>
+            <td>{{ row.price if row.price is not none else '-' }}</td>
+            <td>{{ row.created_at }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty-panel">该成员在 {{ selected_day }} 没有成功场次记录。</div>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<div class="empty-panel">请选择至少一位成员并指定日期后再查询。</div>
+{% endif %}
+{% endblock %}

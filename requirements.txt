@@ -1,0 +1,15 @@
+# Recommended Python version: 3.10+
+# Linux/server deployment is recommended to use opencv-python-headless.
+# If you need OpenCV GUI functions on Windows desktop, you can replace
+# opencv-python-headless with opencv-python.
+
+Flask>=3.0,<4.0
+requests>=2.31,<3.0
+APScheduler>=3.10,<4.0
+PyMySQL>=1.1,<2.0
+cryptography>=42.0,<46.0
+numpy>=1.26,<3.0
+opencv-python-headless>=4.10,<5.0
+
+# Optional but recommended for Linux production deployment
+gunicorn>=22.0,<24.0

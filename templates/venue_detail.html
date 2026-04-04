@@ -1,0 +1,120 @@
+{% extends "layout.html" %}
+{% block title %}{{ venue.name }}{% endblock %}
+{% block content %}
+<div class="detail-hero shadow-sm">
+  <img src="{{ venue.cover_url }}" alt="{{ venue.name }}" class="detail-cover">
+  <div class="detail-body">
+    <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap">
+      <div>
+        <div class="small text-uppercase text-secondary mb-2">Venue Detail</div>
+        <h1 class="h3 fw-bold mb-2">{{ venue.name }}</h1>
+        <div class="text-secondary mb-2"><i class="bi bi-geo-alt me-1"></i>{{ venue.address }}</div>
+        <p class="mb-3">{{ venue.memo }}</p>
+      </div>
+      <form method="post" action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}">
+        <button class="favorite-btn big {% if venue.is_favorite %}is-on{% endif %}">
+          <i class="bi {% if venue.is_favorite %}bi-heart-fill{% else %}bi-heart{% endif %}"></i>
+        </button>
+      </form>
+    </div>
+
+    <div class="tag-list mb-3">
+      <span class="tag">场馆 ID {{ venue.venue_id }}</span>
+      <span class="tag">提前 {{ venue.advanceday if venue.advanceday is not none else '-' }} 天开放</span>
+      <span class="tag">单日最多 {{ venue.advancenum if venue.advancenum is not none else '-' }} 场</span>
+      <span class="tag">场地数 {{ venue.court_count }}</span>
+      {% if open_day %}
+      <span class="tag">当前所选日期开放日 {{ open_day }}</span>
+      {% endif %}
+    </div>
+
+    <div class="day-switcher d-flex flex-column gap-3">
+      <form method="get" action="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="d-flex flex-wrap align-items-center gap-2">
+        <label for="dayPicker" class="small text-secondary">切换日期并获取场次</label>
+        <input id="dayPicker" type="date" name="day" value="{{ selected_day }}" class="form-control" style="max-width: 220px;">
+        <input type="hidden" name="fetch" value="1">
+        <button type="submit" class="btn btn-primary btn-sm">获取该日场次</button>
+      </form>
+
+      {% if available_days %}
+      <div class="d-flex flex-wrap gap-2">
+        {% for day in available_days %}
+        <a class="day-pill {% if day == selected_day %}active{% endif %}" href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=day, fetch=1) }}">{{ day }}</a>
+        {% endfor %}
+      </div>
+      {% else %}
+      <span class="text-secondary">当前数据库中还没有该场馆的历史场次数据；你可以直接选择日期并尝试获取。</span>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="legend-bar mt-4 mb-3">
+  {% for item in state_legend %}
+  <div class="legend-item"><span class="legend-dot {{ item.color }}"></span>{{ item.label }}</div>
+  {% endfor %}
+</div>
+
+{% if matrix.has_data %}
+<div class="matrix-wrap shadow-sm">
+  <table class="slot-matrix">
+    <thead>
+      <tr>
+        <th class="sticky-col">时间</th>
+        {% for field_name in matrix.field_labels %}
+        <th>{{ field_name }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in matrix.time_labels %}
+      <tr>
+        <th class="sticky-col">{{ t }}</th>
+        {% for field_name in matrix.field_labels %}
+          {% set cell = matrix.cell_map.get((t, field_name)) %}
+          <td>
+            {% if cell %}
+              {% if cell.state == 'green' %}
+              <a class="slot-box green" href="{{ url_for('book_form', venue_id=venue.venue_id, day=selected_day, time_no=t, field_id=cell.field_id, display_name=cell.display_name) }}">
+                <div class="slot-label">可预约</div>
+                <div class="slot-remain">剩余 {{ cell.remain }}</div>
+              </a>
+
+              {% elif cell.state == 'blue' %}
+              <div class="slot-box blue">
+                <div class="slot-label">{{ cell.state_label }}</div>
+                <div class="slot-remain">
+                  {% if cell.reserved_user_list and cell.reserved_user_list|length > 1 %}
+                    共 {{ cell.reserved_user_list|length }} 个任务
+                  {% else %}
+                    任务进行中
+                  {% endif %}
+                </div>
+              </div>
+
+              {% elif cell.state == 'yellow' %}
+              <div class="slot-box yellow">
+                <div class="slot-label">{{ cell.state_label }}</div>
+                <div class="slot-remain">剩余 {{ cell.remain if cell.remain is not none else '-' }}</div>
+              </div>
+
+              {% else %}
+              <div class="slot-box red">
+                <div class="slot-label">{{ cell.state_label }}</div>
+                <div class="slot-remain">剩余 {{ cell.remain if cell.remain is not none else '-' }}</div>
+              </div>
+              {% endif %}
+            {% else %}
+              <div class="slot-box none">—</div>
+            {% endif %}
+          </td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty-panel">当前日期没有可展示的场次矩阵；如当前处于允许时间窗口，可使用上方按钮尝试获取该日期场次。</div>
+{% endif %}
+{% endblock %}

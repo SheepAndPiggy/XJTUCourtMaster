@@ -1,0 +1,53 @@
+{% extends "layout.html" %}
+{% block title %}场馆广场{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">Venue Explorer</div>
+    <h1 class="h3 fw-bold mb-2">场馆瀑布流</h1>
+    <p class="text-secondary mb-0">卡片基于导出的 venue 数据渲染；若原始图片只有文件名而没有可访问 URL，则使用本地占位图。</p>
+  </div>
+  <form method="get" class="search-bar">
+    <div class="input-group input-group-lg">
+      <span class="input-group-text bg-white"><i class="bi bi-search"></i></span>
+      <input class="form-control" type="text" name="keyword" value="{{ keyword }}" placeholder="搜索场馆、地址、备注">
+      <button class="btn btn-dark">搜索</button>
+    </div>
+  </form>
+</div>
+
+<div class="masonry-grid">
+  {% for venue in venues %}
+  <article class="venue-card shadow-sm">
+    <a href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="text-decoration-none text-reset">
+      <img class="venue-cover" src="{{ venue.cover_url }}" alt="{{ venue.name }}">
+    </a>
+    <div class="p-3">
+      <div class="d-flex justify-content-between align-items-start gap-3">
+        <div>
+          <div class="venue-title">{{ venue.name }}</div>
+          <div class="venue-address"><i class="bi bi-geo-alt me-1"></i>{{ venue.address }}</div>
+        </div>
+        <form method="post" action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}">
+          <button class="favorite-btn {% if venue.is_favorite %}is-on{% endif %}" title="收藏">
+            <i class="bi {% if venue.is_favorite %}bi-heart-fill{% else %}bi-heart{% endif %}"></i>
+          </button>
+        </form>
+      </div>
+      <div class="venue-desc">{{ venue.memo }}</div>
+      <div class="tag-list">
+        <span class="tag">ID {{ venue.venue_id }}</span>
+        <span class="tag">提前 {{ venue.advanceday if venue.advanceday is not none else '-' }} 天</span>
+        <span class="tag">限 {{ venue.advancenum if venue.advancenum is not none else '-' }} 场</span>
+        <span class="tag">{{ venue.court_count }} 个场地</span>
+      </div>
+      <a class="btn btn-dark w-100 mt-3" href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}">查看场次</a>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+{% if not venues %}
+<div class="empty-panel">没有匹配到任何场馆。</div>
+{% endif %}
+{% endblock %}

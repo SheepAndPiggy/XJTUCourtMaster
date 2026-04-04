@@ -1,0 +1,182 @@
+{% extends "layout.html" %}
+{% block title %}登录{% endblock %}
+{% block content %}
+<div class="login-shell login-shell-rich">
+  <div class="login-card login-card-rich shadow-lg">
+    <div class="login-hero login-hero-rich">
+      <div class="hero-aurora hero-aurora-1"></div>
+      <div class="hero-aurora hero-aurora-2"></div>
+      <div class="hero-aurora hero-aurora-3"></div>
+
+      <div class="announce-badge">
+        <i class="bi bi-megaphone-fill me-2"></i>管理员公告
+      </div>
+
+      <div class="small text-uppercase text-white-50 mb-2">Flask + MySQL + APScheduler</div>
+      <h1 class="hero-title fw-bold mb-3">体育场馆预约系统</h1>
+      <p class="hero-subtitle mb-4">
+        登录前请先阅读系统公告与更新说明。以下内容无需登录即可查看。
+      </p>
+
+      <div class="notice-ticker mb-4">
+        <div class="notice-ticker-track">
+          <span><i class="bi bi-stars me-2"></i>近期更新：用户任务删除、管理员删除用户、管理员切换用户视角、场次“预约中”状态展示、强制刷新登录、我的场次规划上线。</span>
+          <span><i class="bi bi-stars me-2"></i>近期更新：用户任务删除、管理员删除用户、管理员切换用户视角、场次“预约中”状态展示、强制刷新登录、我的场次规划上线。</span>
+        </div>
+      </div>
+
+      <div class="admin-notice-panel">
+        <div class="admin-notice-header">
+          <div>
+            <div class="notice-kicker">系统公告 · 场馆预约平台功能升级说明</div>
+            <h2 class="notice-title">由管理员发布，请各位用户登录前仔细阅读</h2>
+          </div>
+          <div class="notice-seal">
+            <i class="bi bi-patch-check-fill"></i>
+          </div>
+        </div>
+
+        <div class="notice-body">
+          <p>
+            为提升场馆预约效率、减少误操作，并进一步优化账号管理与任务执行体验，平台近期已完成多项功能升级。
+            请各位用户登录前仔细阅读系统公告，并规范使用账号与预约功能。
+          </p>
+
+          <div class="notice-grid">
+            <div class="notice-item">
+              <div class="notice-icon"><i class="bi bi-shield-lock-fill"></i></div>
+              <div>
+                <h3>登录流程优化</h3>
+                <p>首次网页登录、验证码交互流程将逐步完善，减少命令行输入带来的不便。</p>
+              </div>
+            </div>
+
+            <div class="notice-item">
+              <div class="notice-icon"><i class="bi bi-list-task"></i></div>
+              <div>
+                <h3>任务管理增强</h3>
+                <p>用户可查看任务详情、取消任务、删除任务，避免历史任务长期堆积。</p>
+              </div>
+            </div>
+
+            <div class="notice-item">
+              <div class="notice-icon"><i class="bi bi-grid-3x3-gap-fill"></i></div>
+              <div>
+                <h3>场次状态升级</h3>
+                <p>场次矩阵新增“某用户预约中”状态展示，可更清晰识别正在进行中的竞争情况。</p>
+              </div>
+            </div>
+
+            <div class="notice-item">
+              <div class="notice-icon"><i class="bi bi-person-gear"></i></div>
+              <div>
+                <h3>管理员能力扩展</h3>
+                <p>管理员可维护允许名单、删除用户，并切换到指定用户视角进行排查与指导。</p>
+              </div>
+            </div>
+          </div>
+
+          <p class="notice-footer-text mb-0">
+            平台仍在持续迭代中，感谢大家的理解与支持。<br>
+            <span class="notice-sign">—— 平台管理员</span>
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="login-form-panel">
+      {% if mfa_required %}
+      <form method="post" action="{{ url_for('login_mfa') }}" class="p-4 p-md-5 login-form-rich">
+        <input type="hidden" name="challenge_id" value="{{ challenge_id }}">
+        <div class="form-welcome mb-4">
+          <div class="form-chip">短信验证</div>
+          <h2 class="h3 fw-bold mb-2">请输入验证码</h2>
+          <p class="text-secondary mb-0">
+            当前账号 <strong>{{ username or '' }}</strong> 需要完成短信验证后才能继续登录。
+          </p>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label fw-semibold">账号</label>
+          <div class="input-glow-wrap">
+            <i class="bi bi-person-circle input-icon"></i>
+            <input class="form-control form-control-lg input-rich" type="text" value="{{ username or '' }}" readonly>
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label fw-semibold">短信验证码</label>
+          <div class="input-glow-wrap">
+            <i class="bi bi-shield-lock-fill input-icon"></i>
+            <input class="form-control form-control-lg input-rich" type="text" name="phone_code"
+                   placeholder="请输入发送到 {{ masked_phone }} 的验证码" required>
+          </div>
+        </div>
+
+        <button class="btn btn-primary btn-lg w-100 login-btn-rich" type="submit">
+          <i class="bi bi-check2-circle me-2"></i>提交验证码并继续登录
+        </button>
+
+        <div class="login-bottom-note mt-4">
+          <i class="bi bi-info-circle-fill me-2"></i>
+          验证码会话通常保留 5 分钟，超时后请重新输入账号密码登录。
+        </div>
+      </form>
+      {% else %}
+      <form method="post" class="p-4 p-md-5 login-form-rich">
+        <input type="hidden" name="next" value="{{ request.args.get('next','') }}">
+
+        <div class="form-welcome mb-4">
+          <div class="form-chip">欢迎登录</div>
+          <h2 class="h3 fw-bold mb-2">进入预约平台</h2>
+          <p class="text-secondary mb-0">
+            管理员可管理用户与系统数据；普通用户可进入场馆广场、收藏页、任务页与后续“我的场次”页面。
+          </p>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label fw-semibold">账号</label>
+          <div class="input-glow-wrap">
+            <i class="bi bi-person-circle input-icon"></i>
+            <input class="form-control form-control-lg input-rich" type="text" name="username"
+                   value="{{ username or '' }}" placeholder="普通用户账号或 admin" required>
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label fw-semibold">密码</label>
+          <div class="input-glow-wrap">
+            <i class="bi bi-key-fill input-icon"></i>
+            <input class="form-control form-control-lg input-rich" type="password" name="password" placeholder="请输入密码" required>
+          </div>
+        </div>
+
+        <button class="btn btn-primary btn-lg w-100 login-btn-rich" type="submit">
+          <i class="bi bi-box-arrow-in-right me-2"></i>立即登录
+        </button>
+
+        <div class="login-tip-list mt-4">
+          <div class="login-tip-item">
+            <i class="bi bi-check-circle-fill"></i>
+            <span>管理员账号固定为 <code>admin</code></span>
+          </div>
+          <div class="login-tip-item">
+            <i class="bi bi-check-circle-fill"></i>
+            <span>普通用户需先进入允许登录名单后方可使用</span>
+          </div>
+          <div class="login-tip-item">
+            <i class="bi bi-check-circle-fill"></i>
+            <span>如首次网页登录触发短信验证，页面会自动切换到验证码输入界面</span>
+          </div>
+        </div>
+
+        <div class="login-bottom-note mt-4">
+          <i class="bi bi-info-circle-fill me-2"></i>
+          登录即表示你已阅读并知悉本页公告内容。
+        </div>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

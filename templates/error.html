@@ -1,0 +1,9 @@
+{% extends "layout.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<div class="empty-panel text-center">
+  <div class="display-6 fw-bold mb-3">{{ title }}</div>
+  <div class="text-secondary mb-4">{{ message }}</div>
+  <a class="btn btn-dark" href="{{ url_for('home') }}">返回首页</a>
+</div>
+{% endblock %}

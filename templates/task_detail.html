@@ -1,0 +1,52 @@
+{% extends "layout.html" %}
+{% block title %}任务详情{% endblock %}
+{% block content %}
+<div class="row g-4">
+  <div class="col-lg-5">
+    <div class="panel-card shadow-sm">
+      <h1 class="h4 fw-bold mb-3">任务 #{{ row.id }}</h1>
+      <div class="detail-grid">
+        <div><span>用户</span><strong>{{ row.user_key }}</strong></div>
+        <div><span>场馆 ID</span><strong>{{ row.venue_id }}</strong></div>
+        <div><span>目标日期</span><strong>{{ row.target_day }}</strong></div>
+        <div><span>开放日</span><strong>{{ row.open_day }}</strong></div>
+        <div><span>时段</span><strong>{{ row.time_no }}</strong></div>
+        <div><span>锁定场地</span><strong>{{ row.display_name or row.field_id or '-' }}</strong></div>
+        <div><span>总状态</span><strong>{{ row.status }}</strong></div>
+        <div><span>预取状态</span><strong>{{ row.prepare_status }}</strong></div>
+        <div><span>抢场状态</span><strong>{{ row.booking_status }}</strong></div>
+        <div><span>预取时间</span><strong>{{ row.prepare_run_at or '-' }}</strong></div>
+        <div><span>抢场时间</span><strong>{{ row.booking_run_at or '-' }}</strong></div>
+      </div>
+      {% if row.last_message %}
+      <div class="alert alert-light border mt-3 mb-0">{{ row.last_message }}</div>
+      {% endif %}
+        <div class="d-flex gap-2 mt-3">
+          {% if row.status not in ['DONE', 'FAILED', 'CANCELLED'] %}
+          <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
+            <button class="btn btn-outline-danger">取消任务</button>
+          </form>
+          {% endif %}
+
+          <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
+                onsubmit="return confirm('确定要删除这个任务吗？删除后日志也会一起清除，无法恢复。');">
+            <button class="btn btn-danger">删除任务</button>
+          </form>
+        </div>
+    </div>
+  </div>
+  <div class="col-lg-7">
+    <div class="panel-card shadow-sm">
+      <h2 class="h6 fw-bold mb-3">执行日志</h2>
+      <div class="log-list">
+        {% for item in logs %}
+        <div class="log-item">
+          <div class="small text-secondary">{{ item.created_at }} · {{ item.stage }} · {{ item.level }}</div>
+          <div>{{ item.message }}</div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

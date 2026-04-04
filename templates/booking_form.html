@@ -1,0 +1,76 @@
+{% extends "layout.html" %}
+{% block title %}创建预约任务{% endblock %}
+{% block content %}
+<div class="row g-4">
+  <div class="col-lg-7">
+    <div class="panel-card shadow-sm">
+      <div class="small text-uppercase text-secondary mb-2">Booking Task</div>
+      <h1 class="h4 fw-bold mb-3">创建预约任务</h1>
+      <form method="post">
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label class="form-label">场馆</label>
+            <input class="form-control" value="{{ venue.name }}" disabled>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label">目标日期</label>
+            <input class="form-control" type="date" name="target_day" value="{{ target_day }}" required>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label">时段</label>
+            <input class="form-control" name="time_no" value="{{ time_no }}" placeholder="如 08:00-09:00" required>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label">锁定场地 ID（可空）</label>
+            <input class="form-control" name="field_id" value="{{ field_id }}">
+          </div>
+          <div class="col-md-6">
+            <label class="form-label">锁定展示名（可空）</label>
+            <input class="form-control" name="display_name" value="{{ display_name }}">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">锁定 code_name</label>
+            <input class="form-control" name="code_name" placeholder="可空">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">锁定 num</label>
+            <input class="form-control" name="num" placeholder="可空">
+          </div>
+          <div class="col-12">
+            <div class="form-check">
+              <input class="form-check-input" id="forceRelogin" type="checkbox" name="force_relogin">
+              <label class="form-check-label" for="forceRelogin">执行抢场前强制重登</label>
+            </div>
+          </div>
+          <div class="col-12">
+            <label class="form-label">备注</label>
+            <textarea class="form-control" rows="3" name="note" placeholder="写给自己看的说明"></textarea>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-lg mt-4">创建任务并调度</button>
+      </form>
+    </div>
+  </div>
+  <div class="col-lg-5">
+    <div class="panel-card shadow-sm">
+      <h2 class="h6 fw-bold mb-3">设计说明</h2>
+      <ul class="small text-secondary">
+        <li>不要求用户手填 advance_day，后端直接读取该场馆的 advanceday 来计算开放日。</li>
+        <li>会同时创建一个“Field 预取阶段”和一个“抢场阶段”的后台任务。</li>
+        <li>当前交付版把真实抢场运行时做成桥接层；只有你把缺失的原项目配置文件补齐后，才会真正调用网络预约。</li>
+      </ul>
+    </div>
+    {% if slot_preview %}
+    <div class="panel-card shadow-sm mt-3">
+      <h2 class="h6 fw-bold mb-3">你点击的场次</h2>
+      <div class="small text-secondary">场地 {{ slot_preview.display_name }} / {{ slot_preview.time_no }}</div>
+      <div class="mt-2">
+        <span class="tag">remain {{ slot_preview.remain }}</span>
+        <span class="tag">field_status {{ slot_preview.field_status }}</span>
+        <span class="tag">stock_status {{ slot_preview.stock_status }}</span>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
