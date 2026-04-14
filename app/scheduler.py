@@ -1,6 +1,7 @@
 """
 爬虫的调度模块
 """
+
 import json
 import random
 from dataclasses import dataclass
@@ -15,8 +16,9 @@ from apscheduler.triggers.date import DateTrigger
 from requests import RequestException
 
 from app import logger_set_up
+
 from .config.sys_config import Urls
-from .data.data import Venue, Field, BookingResult
+from .data.data import BookingResult, Field, Venue
 from .service.crawler import UserSessionManager
 
 logger = logger_set_up(__name__)
@@ -162,7 +164,9 @@ class CourtTaskScheduler:
     def _load_venue_from_network(self, user_key: str, court_id: int) -> Optional[Venue]:
         try:
             self.manager.get_or_login(user_key, force_relogin=False, validate=False)
-            venues = self.manager.get_courts(user_key=user_key, random_choice=False, save=True)
+            venues = self.manager.get_courts(
+                user_key=user_key, random_choice=False, save=True
+            )
             if not venues:
                 return None
             for v in venues:
@@ -237,11 +241,17 @@ class CourtTaskScheduler:
         return [Field.from_dict(i) for i in raw_rows if isinstance(i, dict)]
 
     def _match_field(self, f: Field, court: Court) -> bool:
-        if court.field_id is not None and self._normalize(f.field_id) != self._normalize(court.field_id):
+        if court.field_id is not None and self._normalize(
+            f.field_id
+        ) != self._normalize(court.field_id):
             return False
-        if court.display_name is not None and self._normalize(f.display_name) != self._normalize(court.display_name):
+        if court.display_name is not None and self._normalize(
+            f.display_name
+        ) != self._normalize(court.display_name):
             return False
-        if court.code_name is not None and self._normalize(f.code_name) != self._normalize(court.code_name):
+        if court.code_name is not None and self._normalize(
+            f.code_name
+        ) != self._normalize(court.code_name):
             return False
         if court.num is not None and f.num != court.num:
             return False
@@ -266,7 +276,8 @@ class CourtTaskScheduler:
             return matched[0]
 
         has_explicit_selector = any(
-            x is not None for x in (court.field_id, court.display_name, court.code_name, court.num)
+            x is not None
+            for x in (court.field_id, court.display_name, court.code_name, court.num)
         )
         if not has_explicit_selector:
             return candidates[0]
@@ -278,31 +289,36 @@ class CourtTaskScheduler:
     # ----------------------------
     def _next_booking_wait_seconds(self, now_dt: datetime, open_dt: datetime) -> float:
         """
-        距离 08:40 越近越密，08:40 后最密，但仍然偏保守。
+        核心策略：
+        - 开窗前后 4 秒最密
+        - 前后 8 秒次密
+        - 20 秒内保持补抢价值
         """
         delta = (open_dt - now_dt).total_seconds()
 
-        # 08:40 前
+        # 开窗前
         if delta > 20:
-            return random.uniform(5.0, 9.0)
-        if 10 < delta <= 20:
-            return random.uniform(2.5, 4.0)
-        if 5 < delta <= 10:
-            return random.uniform(1.5, 2.0)
-        if 3 < delta <= 5:
-            return random.uniform(0.6, 1.0)
-        if 0 < delta <= 3:
-            return random.uniform(0.1, 0.3)
+            return random.uniform(2.0, 4.0)
+        if 12 < delta <= 20:
+            return random.uniform(0.8, 1.5)
+        if 8 < delta <= 12:
+            return random.uniform(0.25, 0.5)
+        if 4 < delta <= 8:
+            return random.uniform(0.10, 0.22)
+        if 0 < delta <= 4:
+            return random.uniform(0.04, 0.10)
 
-        # 08:40 后
+        # 开窗后
         after = -delta
-        if after <= 3:
-            return random.uniform(0.1, 0.3)
-        if after <= 5:
-            return random.uniform(0.6, 1.0)
-        if after <= 10:
-            return random.uniform(1.5, 2.0)
-        return random.uniform(5.0, 9.0)
+        if after <= 4:
+            return random.uniform(0.04, 0.10)
+        if after <= 8:
+            return random.uniform(0.08, 0.18)
+        if after <= 20:
+            return random.uniform(0.18, 0.40)
+        if after <= 40:
+            return random.uniform(0.40, 0.80)
+        return random.uniform(0.8, 1.5)
 
     def _is_terminal_result(self, result: Optional[BookingResult]) -> bool:
         if result is None:
@@ -355,7 +371,9 @@ class CourtTaskScheduler:
 
         while self._now() <= end_dt:
             try:
-                fields = self.manager.get_fields(court.user_key, court.target_date, court.court_id)
+                fields = self.manager.get_fields(
+                    court.user_key, court.target_date, court.court_id
+                )
                 if fields:
                     got_any = True
                     logger.info(
@@ -372,7 +390,10 @@ class CourtTaskScheduler:
                 logger.warning(f"⚠️Field 预取异常：{e}")
 
             from time import sleep
-            sleep(random.uniform(court.prepare_min_interval, court.prepare_max_interval))
+
+            sleep(
+                random.uniform(court.prepare_min_interval, court.prepare_max_interval)
+            )
 
         if not got_any:
             logger.warning(
@@ -419,6 +440,7 @@ class CourtTaskScheduler:
 
             if now_dt < start_dt:
                 from time import sleep
+
                 sleep(min((start_dt - now_dt).total_seconds(), 1.0))
                 continue
 
@@ -436,6 +458,7 @@ class CourtTaskScheduler:
                     f"target_day={court.target_date.isoformat()}, time_no={court.time_no}"
                 )
                 from time import sleep
+
                 sleep(self._next_booking_wait_seconds(now_dt, open_dt))
                 continue
 
@@ -444,6 +467,7 @@ class CourtTaskScheduler:
                     f"⚠️目标场次缺少 stock_id，暂不提交：field_id={target_field.field_id}"
                 )
                 from time import sleep
+
                 sleep(self._next_booking_wait_seconds(now_dt, open_dt))
                 continue
 
@@ -476,7 +500,10 @@ class CourtTaskScheduler:
                 )
                 return result
 
-            if result is not None and (result.message or "").strip() == "USERNOTLOGINYET":
+            if (
+                result is not None
+                and (result.message or "").strip() == "USERNOTLOGINYET"
+            ):
                 try:
                     self.manager.get_or_login(
                         court.user_key,
@@ -487,6 +514,7 @@ class CourtTaskScheduler:
                     logger.warning(f"⚠️重登失败，本轮继续等待：{e}")
 
             from time import sleep
+
             sleep(self._next_booking_wait_seconds(self._now(), open_dt))
 
     # ----------------------------
@@ -529,7 +557,9 @@ class CourtTaskScheduler:
             max_instances=1,
             misfire_grace_time=60,
         )
-        logger.info(f"🔥已添加 Field 预取任务：{prepare_job_id} -> {prepare_dt.isoformat()}")
+        logger.info(
+            f"🔥已添加 Field 预取任务：{prepare_job_id} -> {prepare_dt.isoformat()}"
+        )
 
         self.scheduler.add_job(
             self.booking_task,
@@ -570,7 +600,9 @@ class CourtTaskScheduler:
             max_instances=1,
             misfire_grace_time=120,
         )
-        logger.info(f"🧹已添加数据库清理任务：{job_id} -> 每天 {hour:02d}:{minute:02d}:{second:02d}")
+        logger.info(
+            f"🧹已添加数据库清理任务：{job_id} -> 每天 {hour:02d}:{minute:02d}:{second:02d}"
+        )
 
     def add_all_jobs(self, courts: Iterable[Court]) -> None:
         for court in courts:
