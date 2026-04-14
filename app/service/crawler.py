@@ -317,10 +317,21 @@ class UserSession(requests.Session):
         credict_store,
     ):
         try:
-            self.post(Urls.VALID_URL.value, json={"code": phone_code, "gid": gid})
+            resp = self.post(
+                Urls.VALID_URL.value, json={"code": phone_code, "gid": gid}
+            )
+            data = resp.json()
         except Exception as e:
             logger.error("❌验证码验证失败！")
             raise e
+
+        if resp.status_code != 200:
+            raise ValueError(f"验证码校验接口 HTTP {resp.status_code}")
+
+        # 这里按你学校接口真实返回格式调整
+        if data.get("code") != 0:
+            msg = data.get("message") or data.get("msg") or "验证码校验失败"
+            raise ValueError(msg)
 
         return self._do_login_request(
             username=username,

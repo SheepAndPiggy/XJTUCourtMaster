@@ -14,12 +14,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 import pymysql
-from apscheduler.executors.pool import ThreadPoolExecutor as APSchedulerThreadPoolExecutor
+from apscheduler.executors.pool import (
+    ThreadPoolExecutor as APSchedulerThreadPoolExecutor,
+)
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import current_app
 from pymysql.cursors import DictCursor
-
 
 # ---------------------------------------------------------------------------
 # 先把同级 legacy 包目录 app/ 注册成真正的 Python package，避免与根目录 app.py 冲突
@@ -67,8 +68,10 @@ from app import logger_set_up  # type: ignore  # noqa: E402
 from app.data.data import BookingResult, Field, Venue  # type: ignore  # noqa: E402
 from app.data.db import FieldStore, VenueStore  # type: ignore  # noqa: E402
 from app.scheduler import Court, CourtTaskScheduler  # type: ignore  # noqa: E402
-from app.service.crawler import UserSessionManager  # type: ignore  # noqa: E402
-from app.service.crawler import MFARequiredError
+from app.service.crawler import (
+    MFARequiredError,
+    UserSessionManager,  # type: ignore  # noqa: E402
+)
 
 logger = logger_set_up(__name__)
 
@@ -78,6 +81,7 @@ IMAGE_PREFIX = "http://202.117.17.144:8080/web/upload/image"
 # ---------------------------------------------------------------------------
 # 配置与基础工具
 # ---------------------------------------------------------------------------
+
 
 def _cfg(config: Dict[str, Any], key: str, default: Any) -> Any:
     val = config.get(key, default)
@@ -120,6 +124,7 @@ def compute_nearest_prepare_datetime(tz_name: str = "Asia/Shanghai") -> str:
     nxt = datetime.combine(now.date() + timedelta(days=1), time(8, 40, 5), tzinfo=tz)
     return nxt.strftime("%Y-%m-%d %H:%M:%S")
 
+
 def should_skip_prepare(prepare_run_at: Any, booking_run_at: Any) -> bool:
     p = _parse_dt(prepare_run_at)
     b = _parse_dt(booking_run_at)
@@ -132,6 +137,7 @@ def should_skip_prepare(prepare_run_at: Any, booking_run_at: Any) -> bool:
 # ---------------------------------------------------------------------------
 # Web 侧数据库访问层
 # ---------------------------------------------------------------------------
+
 
 class Database:
     def __init__(self, config: Dict[str, Any]):
@@ -153,12 +159,16 @@ class Database:
         except Exception:
             pass
 
-    def _fetchone(self, sql: str, params: Sequence[Any] | None = None) -> Optional[Dict[str, Any]]:
+    def _fetchone(
+        self, sql: str, params: Sequence[Any] | None = None
+    ) -> Optional[Dict[str, Any]]:
         with self.conn.cursor() as cur:
             cur.execute(sql, params or ())
             return cur.fetchone()
 
-    def _fetchall(self, sql: str, params: Sequence[Any] | None = None) -> List[Dict[str, Any]]:
+    def _fetchall(
+        self, sql: str, params: Sequence[Any] | None = None
+    ) -> List[Dict[str, Any]]:
         with self.conn.cursor() as cur:
             cur.execute(sql, params or ())
             return list(cur.fetchall())
@@ -242,7 +252,9 @@ class Database:
                     (username,),
                 )
                 job_rows = cur.fetchall() or []
-                job_ids = [int(r["job_id"]) for r in job_rows if r.get("job_id") is not None]
+                job_ids = [
+                    int(r["job_id"]) for r in job_rows if r.get("job_id") is not None
+                ]
 
                 if job_ids:
                     placeholders = ", ".join(["%s"] * len(job_ids))
@@ -255,7 +267,9 @@ class Database:
                 cur.execute("DELETE FROM booking_job WHERE user_key = %s", (username,))
                 deleted_jobs = int(cur.rowcount or 0)
 
-                cur.execute("DELETE FROM favorite_venue WHERE user_key = %s", (username,))
+                cur.execute(
+                    "DELETE FROM favorite_venue WHERE user_key = %s", (username,)
+                )
                 deleted_favorites = int(cur.rowcount or 0)
 
                 cur.execute("DELETE FROM user_session WHERE user_key = %s", (username,))
@@ -264,11 +278,19 @@ class Database:
                 cur.execute("DELETE FROM user_cred WHERE username = %s", (username,))
                 deleted_creds = int(cur.rowcount or 0)
 
-                cur.execute("DELETE FROM allowed_site_user WHERE username = %s", (username,))
+                cur.execute(
+                    "DELETE FROM allowed_site_user WHERE username = %s", (username,)
+                )
                 deleted_allow = int(cur.rowcount or 0)
 
-                cur.execute("DELETE FROM user_booked_slot WHERE user_key = %s", (username,))
+                cur.execute(
+                    "DELETE FROM user_booked_slot WHERE user_key = %s", (username,)
+                )
                 deleted_booked_slots = int(cur.rowcount or 0)
+                cur.execute(
+                    "DELETE FROM pending_mfa_login WHERE username = %s", (username,)
+                )
+                deleted_pending_mfa = int(cur.rowcount or 0)
 
             self.conn.commit()
             return {
@@ -279,6 +301,7 @@ class Database:
                 "creds": deleted_creds,
                 "allowlist": deleted_allow,
                 "booked_slots": deleted_booked_slots,
+                "pending_mfa": deleted_pending_mfa,
             }
         except Exception:
             self.conn.rollback()
@@ -386,10 +409,10 @@ class Database:
         return rows
 
     def list_booked_slots_for_admin(
-            self,
-            *,
-            user_keys: Optional[Sequence[str]] = None,
-            target_day: Optional[str | date] = None,
+        self,
+        *,
+        user_keys: Optional[Sequence[str]] = None,
+        target_day: Optional[str | date] = None,
     ) -> List[Dict[str, Any]]:
         sql = """
             SELECT s.*, COALESCE(a.note, '') AS user_note
@@ -542,9 +565,14 @@ class Database:
             """,
             (venue_id,),
         )
-        return [r["day"].isoformat() if hasattr(r["day"], "isoformat") else str(r["day"]) for r in rows]
+        return [
+            r["day"].isoformat() if hasattr(r["day"], "isoformat") else str(r["day"])
+            for r in rows
+        ]
 
-    def list_field_rows_for_venue_day(self, venue_id: int, day: str | date) -> List[Dict[str, Any]]:
+    def list_field_rows_for_venue_day(
+        self, venue_id: int, day: str | date
+    ) -> List[Dict[str, Any]]:
         if isinstance(day, str):
             day = _parse_date(day)
         return self._fetchall(
@@ -560,7 +588,9 @@ class Database:
             (venue_id, day),
         )
 
-    def find_field_slot(self, field_id: str, day: str | date, time_no: str) -> Optional[Dict[str, Any]]:
+    def find_field_slot(
+        self, field_id: str, day: str | date, time_no: str
+    ) -> Optional[Dict[str, Any]]:
         if isinstance(day, str):
             day = _parse_date(day)
         return self._fetchone(
@@ -573,7 +603,9 @@ class Database:
             (field_id, day, time_no),
         )
 
-    def list_active_booking_claims(self, venue_id: int, day: str | date) -> List[Dict[str, Any]]:
+    def list_active_booking_claims(
+        self, venue_id: int, day: str | date
+    ) -> List[Dict[str, Any]]:
         if isinstance(day, str):
             day = _parse_date(day)
 
@@ -734,7 +766,9 @@ class Database:
                 row["payload"] = {}
         return self._normalize_booking_job_row(row) if row else None
 
-    def save_user_booked_slot_from_job(self, job_row: Dict[str, Any], result_payload: Dict[str, Any]) -> None:
+    def save_user_booked_slot_from_job(
+        self, job_row: Dict[str, Any], result_payload: Dict[str, Any]
+    ) -> None:
         payload = job_row.get("payload") or {}
         result_obj = (result_payload or {}).get("result") or {}
         order = result_obj.get("order") or {}
@@ -773,16 +807,13 @@ class Database:
                 job_row["job_id"],
                 job_row["venue_id"],
                 venue_name,
-
                 job_row["target_day"],
                 job_row["time_no"],
                 job_row.get("field_id") or payload.get("field_id"),
                 job_row.get("display_name") or payload.get("display_name"),
-
                 result_obj.get("order_id"),
                 result_payload.get("message"),
                 order.get("price"),
-
                 order.get("start_at"),
                 order.get("end_at"),
                 order.get("created_at"),
@@ -818,7 +849,9 @@ class Database:
                     row["payload"] = {}
         return rows
 
-    def update_booking_job_status(self, job_id: int, status: str, message: str = "") -> None:
+    def update_booking_job_status(
+        self, job_id: int, status: str, message: str = ""
+    ) -> None:
         self._execute(
             "UPDATE booking_job SET status = %s, last_message = %s, updated_at = CURRENT_TIMESTAMP WHERE job_id = %s",
             (status, message, job_id),
@@ -844,13 +877,30 @@ class Database:
             (status, message, job_id),
         )
 
-    def add_job_log(self, job_id: int, stage: str, level: str, message: str, detail_json: Optional[Dict[str, Any]] = None) -> None:
+    def add_job_log(
+        self,
+        job_id: int,
+        stage: str,
+        level: str,
+        message: str,
+        detail_json: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self._execute(
             """
             INSERT INTO booking_job_log (job_id, stage, level, message, detail_json)
             VALUES (%s, %s, %s, %s, %s)
             """,
-            (job_id, stage, level, message, json.dumps(detail_json, ensure_ascii=False, default=str) if detail_json is not None else None),
+            (
+                job_id,
+                stage,
+                level,
+                message,
+                (
+                    json.dumps(detail_json, ensure_ascii=False, default=str)
+                    if detail_json is not None
+                    else None
+                ),
+            ),
         )
 
     def list_job_logs(self, job_id: int) -> List[Dict[str, Any]]:
@@ -870,17 +920,100 @@ class Database:
         try:
             with self.conn.cursor() as cur:
                 if delete_logs:
-                    cur.execute("DELETE FROM booking_job_log WHERE job_id = %s", (job_id,))
+                    cur.execute(
+                        "DELETE FROM booking_job_log WHERE job_id = %s", (job_id,)
+                    )
                 cur.execute("DELETE FROM booking_job WHERE job_id = %s", (job_id,))
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
 
+    def save_pending_mfa_login(
+        self,
+        *,
+        challenge_id: str,
+        purpose: str,
+        username: str,
+        password: str,
+        device_id: str,
+        mfa_state: str,
+        gid: str,
+        phone: str | None,
+        next_url: str | None,
+        expire_at: datetime,
+    ) -> None:
+        self._execute(
+            """
+            INSERT INTO pending_mfa_login (
+                challenge_id, purpose, username, password,
+                device_id, mfa_state, gid, phone, next_url, expire_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                purpose = VALUES(purpose),
+                username = VALUES(username),
+                password = VALUES(password),
+                device_id = VALUES(device_id),
+                mfa_state = VALUES(mfa_state),
+                gid = VALUES(gid),
+                phone = VALUES(phone),
+                next_url = VALUES(next_url),
+                expire_at = VALUES(expire_at)
+            """,
+            (
+                challenge_id,
+                purpose,
+                username,
+                password,
+                device_id,
+                mfa_state,
+                gid,
+                phone,
+                next_url,
+                expire_at,
+            ),
+        )
+
+    def get_pending_mfa_login(self, challenge_id: str) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            """
+            SELECT
+                challenge_id, purpose, username, password,
+                device_id, mfa_state, gid, phone, next_url, expire_at
+            FROM pending_mfa_login
+            WHERE challenge_id = %s
+            LIMIT 1
+            """,
+            (challenge_id,),
+        )
+        if not row:
+            return None
+
+        expire_at = row.get("expire_at")
+        if expire_at and isinstance(expire_at, datetime) and expire_at < datetime.now():
+            self.delete_pending_mfa_login(challenge_id)
+            return None
+
+        return row
+
+    def delete_pending_mfa_login(self, challenge_id: str) -> int:
+        return self._execute(
+            "DELETE FROM pending_mfa_login WHERE challenge_id = %s",
+            (challenge_id,),
+        )
+
+    def cleanup_expired_pending_mfa_logins(self) -> int:
+        return self._execute(
+            "DELETE FROM pending_mfa_login WHERE expire_at < %s",
+            (datetime.now(),),
+        )
+
 
 # ---------------------------------------------------------------------------
 # 数据准备/建表
 # ---------------------------------------------------------------------------
+
 
 def ensure_app_tables(config: Dict[str, Any]) -> None:
     db = Database(config)
@@ -1000,7 +1133,27 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 KEY idx_booked_day (target_day),
                 KEY idx_booked_venue (venue_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
             """
+            CREATE TABLE IF NOT EXISTS pending_mfa_login (
+                challenge_id   VARCHAR(64) NOT NULL,
+                purpose        VARCHAR(32) NOT NULL DEFAULT 'login',
+                username       VARCHAR(128) NOT NULL,
+                password       VARCHAR(255) NOT NULL,
+                device_id      VARCHAR(128) NOT NULL,
+                mfa_state      VARCHAR(255) NOT NULL,
+                gid            VARCHAR(128) NOT NULL,
+                phone          VARCHAR(64) NULL,
+                next_url       VARCHAR(1024) NULL,
+                expire_at      DATETIME NOT NULL,
+                created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (challenge_id),
+                KEY idx_pending_mfa_expire (expire_at),
+                KEY idx_pending_mfa_user (username),
+                KEY idx_pending_mfa_purpose (purpose)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
         ]
         for sql in table_sqls:
             db._execute(sql)
@@ -1038,7 +1191,9 @@ class ExcelBootstrapper:
         self.config = dict(config)
 
     def bootstrap_if_needed(self, venue_xlsx: str = "", field_xlsx: str = "") -> None:
-        logger.info("ℹ️ AUTO_IMPORT_XLSX 已忽略：当前版本只从 MySQL / legacy 抢场链路读写。")
+        logger.info(
+            "ℹ️ AUTO_IMPORT_XLSX 已忽略：当前版本只从 MySQL / legacy 抢场链路读写。"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1146,19 +1301,20 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
             claim_by_field_id.setdefault((claim_time, claim_field_id), []).append(claim)
 
         if claim_time and claim_display_name:
-            claim_by_display_name.setdefault((claim_time, claim_display_name), []).append(claim)
+            claim_by_display_name.setdefault(
+                (claim_time, claim_display_name), []
+            ).append(claim)
 
     for row in rows:
         time_no = str(row.get("time_no") or "").strip()
         field_name = str(
-            row.get("display_name")
-            or row.get("code_name")
-            or row.get("field_id")
-            or ""
+            row.get("display_name") or row.get("code_name") or row.get("field_id") or ""
         ).strip()
 
         field_id = str(row.get("field_id") or "").strip()
-        display_name = str(row.get("display_name") or row.get("code_name") or row.get("field_id") or "").strip()
+        display_name = str(
+            row.get("display_name") or row.get("code_name") or row.get("field_id") or ""
+        ).strip()
 
         state, label = slot_visual_state(row)
 
@@ -1174,7 +1330,11 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
         reserved_user_list: List[str] = []
 
         if matched_claims:
-            reserved_user_list = [str(x.get("user_key") or "").strip() for x in matched_claims if x.get("user_key")]
+            reserved_user_list = [
+                str(x.get("user_key") or "").strip()
+                for x in matched_claims
+                if x.get("user_key")
+            ]
             reserved_user_list = [x for x in reserved_user_list if x]
             if reserved_user_list:
                 reserved_by_user = reserved_user_list[0]
@@ -1195,7 +1355,9 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
             "state_label": label,
             "label": label,
             "field_id": row.get("field_id"),
-            "display_name": row.get("display_name") or row.get("code_name") or row.get("field_id"),
+            "display_name": row.get("display_name")
+            or row.get("code_name")
+            or row.get("field_id"),
             "code_name": row.get("code_name"),
             "num": row.get("num"),
             "time_no": time_no,
@@ -1203,7 +1365,6 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
             "remain": row.get("remain"),
             "stock_id": row.get("stock_id"),
             "price": row.get("price"),
-
             # 新增字段，前端可直接读
             "reserved_by_user": reserved_by_user,
             "reserved_user_list": reserved_user_list,
@@ -1227,7 +1388,11 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
 
 def load_site_stats(db: Database) -> Dict[str, Any]:
     user_count = int(db._fetchone("SELECT COUNT(*) AS c FROM user_cred")["c"])
-    allowlist_count = int(db._fetchone("SELECT COUNT(*) AS c FROM allowed_site_user WHERE enabled = 1")["c"])
+    allowlist_count = int(
+        db._fetchone("SELECT COUNT(*) AS c FROM allowed_site_user WHERE enabled = 1")[
+            "c"
+        ]
+    )
     venue_count = int(db._fetchone("SELECT COUNT(*) AS c FROM venue")["c"])
     field_slot_count = int(db._fetchone("SELECT COUNT(*) AS c FROM field_slot")["c"])
     favorite_count = int(db._fetchone("SELECT COUNT(*) AS c FROM favorite_venue")["c"])
@@ -1259,6 +1424,7 @@ def load_site_stats(db: Database) -> Dict[str, Any]:
 # legacy 抢场运行时：按任务创建独立 manager，避免跨线程共用 pymysql 连接
 # ---------------------------------------------------------------------------
 
+
 class CompatUserCredictStore:
     def __init__(self, config: Dict[str, Any]):
         self.conn = pymysql.connect(
@@ -1286,7 +1452,14 @@ class CompatUserCredictStore:
             )
             return cur.fetchone()
 
-    def save(self, user_key: str, password: str, device_id: str, id_token: str = "", refresh_token: str = "") -> None:
+    def save(
+        self,
+        user_key: str,
+        password: str,
+        device_id: str,
+        id_token: str = "",
+        refresh_token: str = "",
+    ) -> None:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
@@ -1334,7 +1507,10 @@ class CompatUserSessionStore:
 
     def load(self, user_key: str) -> Optional[Dict[str, Any]]:
         with self.conn.cursor() as cur:
-            cur.execute("SELECT state_json FROM user_session WHERE user_key=%s LIMIT 1", (user_key,))
+            cur.execute(
+                "SELECT state_json FROM user_session WHERE user_key=%s LIMIT 1",
+                (user_key,),
+            )
             row = cur.fetchone()
         if not row:
             return None
@@ -1388,10 +1564,17 @@ class LegacyRuntime:
             field_store=self.field_store,
             default_ttl_seconds=3600,
         )
-        self.scheduler = CourtTaskScheduler(self.manager, tz_name=_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+        self.scheduler = CourtTaskScheduler(
+            self.manager, tz_name=_cfg(self.config, "TZ_NAME", "Asia/Shanghai")
+        )
 
     def close(self) -> None:
-        for obj in (self.cred_store, self.session_store, self.venue_store, self.field_store):
+        for obj in (
+            self.cred_store,
+            self.session_store,
+            self.venue_store,
+            self.field_store,
+        ):
             try:
                 obj.close()
             except Exception:
@@ -1407,6 +1590,7 @@ class LegacyRuntime:
 # ---------------------------------------------------------------------------
 # legacy 抢场桥接：真正调用旧模块进行拉场次/抢场
 # ---------------------------------------------------------------------------
+
 
 class LegacyBookingBridge:
     TERMINAL_MESSAGES = {
@@ -1471,7 +1655,9 @@ class LegacyBookingBridge:
             return True
         return False
 
-    def _booking_status_from_result(self, result: Optional[BookingResult]) -> Tuple[str, str]:
+    def _booking_status_from_result(
+        self, result: Optional[BookingResult]
+    ) -> Tuple[str, str]:
         if result is None:
             return "FAILED", "未获得有效预约结果"
         msg = (result.message or "").strip() or "无返回消息"
@@ -1505,20 +1691,34 @@ class LegacyBookingBridge:
     def _now(self) -> datetime:
         return datetime.now(ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai")))
 
-    def _ensure_login(self, rt: LegacyRuntime, user_key: str, force_relogin: bool = False) -> None:
+    def _ensure_login(
+        self, rt: LegacyRuntime, user_key: str, force_relogin: bool = False
+    ) -> None:
         try:
-            rt.manager.get_or_login(user_key, force_relogin=force_relogin, validate=False)
+            rt.manager.get_or_login(
+                user_key, force_relogin=force_relogin, validate=False
+            )
         except MFARequiredError as e:
-            raise RuntimeError(f"用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），后台任务无法自动完成")
+            raise RuntimeError(
+                f"用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），后台任务无法自动完成"
+            )
 
-    def fetch_venues(self, user_key: str, force_relogin: bool = False) -> Dict[str, Any]:
+    def fetch_venues(
+        self, user_key: str, force_relogin: bool = False
+    ) -> Dict[str, Any]:
         with self.runtime() as rt:
             self._ensure_login(rt, user_key, force_relogin=force_relogin)
-            venues = rt.manager.get_courts(user_key=user_key, random_choice=False, save=True)
+            venues = rt.manager.get_courts(
+                user_key=user_key, random_choice=False, save=True
+            )
             return {
                 "ok": bool(venues),
                 "count": len(venues or []),
-                "message": f"获取场馆成功，共 {len(venues or [])} 个" if venues else "未获取到场馆数据",
+                "message": (
+                    f"获取场馆成功，共 {len(venues or [])} 个"
+                    if venues
+                    else "未获取到场馆数据"
+                ),
             }
 
     def fetch_fields_for_day(
@@ -1546,12 +1746,27 @@ class LegacyBookingBridge:
                 )
                 if fields:
                     last_count = len(fields)
-                    return {"ok": True, "count": last_count, "message": f"已获取并写入 {last_count} 条场次"}
+                    return {
+                        "ok": True,
+                        "count": last_count,
+                        "message": f"已获取并写入 {last_count} 条场次",
+                    }
                 import time as _time
-                _time.sleep(min_interval if min_interval == max_interval else max(min_interval, min(max_interval, min_interval + 1.5)))
-            return {"ok": False, "count": last_count, "message": "预取窗口结束，未获取到场次数据"}
 
-    def _pick_target_field_from_db(self, rt: LegacyRuntime, payload: Dict[str, Any]) -> Optional[Field]:
+                _time.sleep(
+                    min_interval
+                    if min_interval == max_interval
+                    else max(min_interval, min(max_interval, min_interval + 1.5))
+                )
+            return {
+                "ok": False,
+                "count": last_count,
+                "message": "预取窗口结束，未获取到场次数据",
+            }
+
+    def _pick_target_field_from_db(
+        self, rt: LegacyRuntime, payload: Dict[str, Any]
+    ) -> Optional[Field]:
         target_day = _parse_date(payload["target_day"])
         court_id = int(payload["court_id"])
         time_no = str(payload["time_no"]).strip()
@@ -1559,7 +1774,9 @@ class LegacyBookingBridge:
         fields = [Field.from_dict(i) for i in raw_rows if isinstance(i, dict)]
         if not fields:
             return None
-        candidates = Field.fields_by_time(fields, time_no=time_no, day=target_day, only_available=True)
+        candidates = Field.fields_by_time(
+            fields, time_no=time_no, day=target_day, only_available=True
+        )
         if not candidates:
             return None
 
@@ -1586,7 +1803,9 @@ class LegacyBookingBridge:
             return candidates[0]
         return None
 
-    def book_payload(self, payload: Dict[str, Any], immediate: bool = False) -> Dict[str, Any]:
+    def book_payload(
+        self, payload: Dict[str, Any], immediate: bool = False
+    ) -> Dict[str, Any]:
         user_key = str(payload["user_key"])
         court_id = int(payload["court_id"])
         target_day = _parse_date(payload["target_day"])
@@ -1607,7 +1826,9 @@ class LegacyBookingBridge:
             end_dt = datetime.combine(open_day, time(8, 40, 30), tzinfo=tz)
 
         with self.runtime() as rt:
-            self._ensure_login(rt, user_key, force_relogin=bool(payload.get("force_relogin")))
+            self._ensure_login(
+                rt, user_key, force_relogin=bool(payload.get("force_relogin"))
+            )
 
             # 获取当前会话，并尝试读取学校服务器与本机的时间差
             time_sep = 0.0
@@ -1632,6 +1853,7 @@ class LegacyBookingBridge:
 
                 if now_dt < start_dt:
                     import time as _time
+
                     _time.sleep(min((start_dt - now_dt).total_seconds(), 1.0))
                     continue
 
@@ -1652,11 +1874,13 @@ class LegacyBookingBridge:
                 target_field = self._pick_target_field_from_db(rt, payload)
                 if target_field is None:
                     import time as _time
+
                     _time.sleep(self._next_booking_wait_seconds(now_dt, open_dt))
                     continue
 
                 if target_field.stock is None or target_field.stock.stock_id is None:
                     import time as _time
+
                     _time.sleep(self._next_booking_wait_seconds(now_dt, open_dt))
                     continue
 
@@ -1682,7 +1906,10 @@ class LegacyBookingBridge:
                         "immediate": immediate,
                     }
 
-                if result is not None and (result.message or "").strip() == "USERNOTLOGINYET":
+                if (
+                    result is not None
+                    and (result.message or "").strip() == "USERNOTLOGINYET"
+                ):
                     try:
                         self._ensure_login(rt, user_key, force_relogin=True)
 
@@ -1708,12 +1935,14 @@ class LegacyBookingBridge:
                         }
 
                 import time as _time
+
                 _time.sleep(self._next_booking_wait_seconds(_server_now(), open_dt))
 
 
 # ---------------------------------------------------------------------------
 # Web 调度器：对接 booking_job 表，并真正调用 LegacyBookingBridge
 # ---------------------------------------------------------------------------
+
 
 class BackgroundJobManager:
     def __init__(self, config: Dict[str, Any], bridge: LegacyBookingBridge):
@@ -1723,9 +1952,15 @@ class BackgroundJobManager:
         self.scheduler = BackgroundScheduler(
             timezone=ZoneInfo(_cfg(config, "TZ_NAME", "Asia/Shanghai")),
             executors={
-                "default": APSchedulerThreadPoolExecutor(max_workers=int(_cfg(config, "SCHEDULER_WORKERS", 12)))
+                "default": APSchedulerThreadPoolExecutor(
+                    max_workers=int(_cfg(config, "SCHEDULER_WORKERS", 12))
+                )
             },
-            job_defaults={"coalesce": False, "max_instances": 1, "misfire_grace_time": 3600},
+            job_defaults={
+                "coalesce": False,
+                "max_instances": 1,
+                "misfire_grace_time": 3600,
+            },
         )
         self.scheduler.start()
         self._reschedule_pending_jobs()
@@ -1753,7 +1988,9 @@ class BackgroundJobManager:
         finally:
             db.close()
 
-    def schedule_booking_pair(self, booking_job_id: int, row: Optional[Dict[str, Any]] = None) -> None:
+    def schedule_booking_pair(
+        self, booking_job_id: int, row: Optional[Dict[str, Any]] = None
+    ) -> None:
         db = self._db()
         try:
             row = row or db.get_booking_job(booking_job_id)
@@ -1762,7 +1999,12 @@ class BackgroundJobManager:
             prepare_run_at = _parse_dt(row.get("prepare_run_at"))
             booking_run_at = _parse_dt(row.get("booking_run_at"))
             if not prepare_run_at or not booking_run_at:
-                db.add_job_log(booking_job_id, "scheduler", "ERROR", "任务缺少 prepare_run_at 或 booking_run_at")
+                db.add_job_log(
+                    booking_job_id,
+                    "scheduler",
+                    "ERROR",
+                    "任务缺少 prepare_run_at 或 booking_run_at",
+                )
                 return
             skip_prepare = should_skip_prepare(prepare_run_at, booking_run_at)
 
@@ -1777,7 +2019,7 @@ class BackgroundJobManager:
                     booking_job_id,
                     "scheduler",
                     "INFO",
-                    f"最近预热时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过预热，仅保留抢场任务"
+                    f"最近预热时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过预热，仅保留抢场任务",
                 )
             else:
                 self.scheduler.add_job(
@@ -1803,7 +2045,7 @@ class BackgroundJobManager:
                     booking_job_id,
                     "scheduler",
                     "INFO",
-                    f"任务已调度：prepare={prepare_run_at}, booking={booking_run_at}"
+                    f"任务已调度：prepare={prepare_run_at}, booking={booking_run_at}",
                 )
         finally:
             db.close()
@@ -1847,7 +2089,10 @@ class BackgroundJobManager:
             db.close()
 
     def cancel_booking_pair(self, booking_job_id: int) -> None:
-        for jid in (self._prepare_job_id(booking_job_id), self._booking_job_id(booking_job_id)):
+        for jid in (
+            self._prepare_job_id(booking_job_id),
+            self._booking_job_id(booking_job_id),
+        ):
             try:
                 self.scheduler.remove_job(jid)
             except JobLookupError:
@@ -1870,7 +2115,7 @@ class BackgroundJobManager:
                     booking_job_id,
                     "prepare",
                     "INFO",
-                    f"预热时间已推迟到抢场当天，跳过执行：prepare={prepare_run_at}, booking={booking_run_at}"
+                    f"预热时间已推迟到抢场当天，跳过执行：prepare={prepare_run_at}, booking={booking_run_at}",
                 )
                 return
             if not row:
@@ -1885,11 +2130,29 @@ class BackgroundJobManager:
                 force_relogin=bool(payload.get("force_relogin")),
             )
             if result.get("ok"):
-                db.mark_prepare_run(booking_job_id, str(result.get("message") or "预取成功"))
-                db.add_job_log(booking_job_id, "prepare", "INFO", str(result.get("message") or "预取成功"), result)
+                db.mark_prepare_run(
+                    booking_job_id, str(result.get("message") or "预取成功")
+                )
+                db.add_job_log(
+                    booking_job_id,
+                    "prepare",
+                    "INFO",
+                    str(result.get("message") or "预取成功"),
+                    result,
+                )
             else:
-                db.update_booking_job_status(booking_job_id, "PREPARE_FAILED", str(result.get("message") or "预取失败"))
-                db.add_job_log(booking_job_id, "prepare", "WARNING", str(result.get("message") or "预取失败"), result)
+                db.update_booking_job_status(
+                    booking_job_id,
+                    "PREPARE_FAILED",
+                    str(result.get("message") or "预取失败"),
+                )
+                db.add_job_log(
+                    booking_job_id,
+                    "prepare",
+                    "WARNING",
+                    str(result.get("message") or "预取失败"),
+                    result,
+                )
         except Exception as exc:
             logger.exception(f"预取任务执行失败 job_id={booking_job_id}: {exc}")
             try:
@@ -1940,10 +2203,19 @@ class BackgroundJobManager:
                 except Exception as exc:
                     logger.exception(f"写入我的场次失败 job_id={booking_job_id}: {exc}")
                     try:
-                        db.add_job_log(booking_job_id, "booking", "WARNING", f"写入我的场次失败：{exc}")
+                        db.add_job_log(
+                            booking_job_id,
+                            "booking",
+                            "WARNING",
+                            f"写入我的场次失败：{exc}",
+                        )
                     except Exception:
                         pass
-            level = "INFO" if status == "SUCCESS" else ("WARNING" if status == "FINISHED" else "ERROR")
+            level = (
+                "INFO"
+                if status == "SUCCESS"
+                else ("WARNING" if status == "FINISHED" else "ERROR")
+            )
             db.add_job_log(booking_job_id, "booking", level, message, result)
         except Exception as exc:
             logger.exception(f"抢场任务执行失败 job_id={booking_job_id}: {exc}")
@@ -1971,9 +2243,7 @@ def request_slots_for_day(*args, **kwargs) -> Dict[str, Any]:
     user_key = kwargs.get("user_key")
     venue_id = kwargs.get("venue_id")
     target_day = (
-        kwargs.get("target_day")
-        or kwargs.get("day")
-        or kwargs.get("selected_day")
+        kwargs.get("target_day") or kwargs.get("day") or kwargs.get("selected_day")
     )
     force_relogin = bool(kwargs.get("force_relogin", False))
     force_refresh = bool(kwargs.get("force_refresh", False))
@@ -2156,7 +2426,9 @@ def request_slots_for_day(*args, **kwargs) -> Dict[str, Any]:
         "used_cache": False,
         "fetched": True,
         "count": len(latest_rows),
-        "message": str(result.get("message") or ("获取成功" if latest_rows else "未获取到场次数据")),
+        "message": str(
+            result.get("message") or ("获取成功" if latest_rows else "未获取到场次数据")
+        ),
         "venue_id": venue_id,
         "target_day": day_str,
         "rows": latest_rows,

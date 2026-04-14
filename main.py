@@ -66,23 +66,13 @@ def create_app() -> Flask:
         config=app.config,
         bridge=LegacyBookingBridge(base_dir=BASE_DIR),
     )
-    app.extensions["pending_mfa_logins"] = {}
     app.extensions["job_manager"] = job_manager
-
-    def _pending_mfa_store():
-        return app.extensions["pending_mfa_logins"]
 
     def _is_ajax_request() -> bool:
         return request.headers.get("X-Requested-With") == "XMLHttpRequest"
 
     def _cleanup_pending_mfa():
-        now = datetime.now()
-        store = _pending_mfa_store()
-        expired_keys = [
-            k for k, v in store.items() if v.get("expire_at") and v["expire_at"] < now
-        ]
-        for k in expired_keys:
-            store.pop(k, None)
+        g.db.cleanup_expired_pending_mfa_logins()
 
     @app.before_request
     def _open_db():
@@ -259,17 +249,18 @@ def create_app() -> Flask:
 
                 except MFARequiredError as e:
                     challenge_id = secrets.token_urlsafe(24)
-                    _pending_mfa_store()[challenge_id] = {
-                        "purpose": "force_refresh_login",
-                        "username": user_key,
-                        "password": password,
-                        "device_id": e.device_id,
-                        "mfa_state": e.mfa_state,
-                        "gid": e.gid,
-                        "phone": e.phone,
-                        "expire_at": datetime.now() + timedelta(minutes=5),
-                        "next_url": referrer,
-                    }
+                    g.db.save_pending_mfa_login(
+                        challenge_id=challenge_id,
+                        purpose="force_refresh_login",
+                        username=user_key,
+                        password=password,
+                        device_id=e.device_id,
+                        mfa_state=e.mfa_state,
+                        gid=e.gid,
+                        phone=e.phone,
+                        next_url=referrer,
+                        expire_at=datetime.now() + timedelta(minutes=5),
+                    )
 
                     message = "该账号需要手机验证码，请输入验证码继续完成强制刷新登录。"
 
@@ -368,16 +359,18 @@ def create_app() -> Flask:
 
             except MFARequiredError as e:
                 challenge_id = secrets.token_urlsafe(24)
-                _pending_mfa_store()[challenge_id] = {
-                    "username": username,
-                    "password": password,
-                    "device_id": e.device_id,
-                    "mfa_state": e.mfa_state,
-                    "gid": e.gid,
-                    "phone": e.phone,
-                    "next_url": next_url,
-                    "expire_at": datetime.now() + timedelta(minutes=5),
-                }
+                g.db.save_pending_mfa_login(
+                    challenge_id=challenge_id,
+                    purpose="login",
+                    username=username,
+                    password=password,
+                    device_id=e.device_id,
+                    mfa_state=e.mfa_state,
+                    gid=e.gid,
+                    phone=e.phone,
+                    next_url=next_url,
+                    expire_at=datetime.now() + timedelta(minutes=5),
+                )
                 flash("该账号需要手机验证码，请输入验证码继续登录。", "warning")
                 return render_template(
                     "login.html",
@@ -404,14 +397,14 @@ def create_app() -> Flask:
             flash("请输入验证码。", "danger")
             return redirect(url_for("login"))
 
-        item = _pending_mfa_store().get(challenge_id)
-        if not item:
+        item = g.db.get_pending_mfa_login(challenge_id)
+        if not item or item.get("purpose") != "login":
             flash("验证码会话不存在或已过期，请重新登录。", "danger")
             return redirect(url_for("login"))
 
         try:
             with LegacyRuntime(app.config) as rt:
-                sess_obj = UserSession()
+                sess_obj = UserSession.from_state(item["session_state"])
                 sess_obj = sess_obj.finish_web_login(
                     username=item["username"],
                     password=item["password"],
@@ -425,7 +418,7 @@ def create_app() -> Flask:
                     item["username"], sess_obj, ttl_seconds=3600, persist=True
                 )
 
-            _pending_mfa_store().pop(challenge_id, None)
+            g.db.delete_pending_mfa_login(challenge_id)
 
             session.clear()
             session["user_key"] = item["username"]
@@ -454,7 +447,7 @@ def create_app() -> Flask:
         if not challenge_id or not phone_code:
             return jsonify({"ok": False, "message": "请输入验证码。"}), 400
 
-        item = _pending_mfa_store().get(challenge_id)
+        item = g.db.get_pending_mfa_login(challenge_id)
         if not item or item.get("purpose") != "force_refresh_login":
             return (
                 jsonify(
@@ -488,7 +481,7 @@ def create_app() -> Flask:
                     item["username"], sess_obj, ttl_seconds=3600, persist=True
                 )
 
-            _pending_mfa_store().pop(challenge_id, None)
+            g.db.delete_pending_mfa_login(challenge_id)
 
             return jsonify(
                 {"ok": True, "message": "验证码验证成功，已完成强制刷新登录。"}
