@@ -1,11 +1,12 @@
 """
 数据库，保存用户信息，爬取记录等
 """
+
 import json
-from datetime import datetime, date
 from dataclasses import asdict
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from datetime import date, datetime
 from functools import cached_property
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import pymysql
 from pymysql.connections import Connection
@@ -22,7 +23,7 @@ class UserCredictStore:
             host="127.0.0.1",
             port=3306,
             user="root",
-            password="DYang031026",
+            password="password",
             database="xjtu_court_credict",
             charset="utf8mb4",
             cursorclass=DictCursor,
@@ -84,7 +85,9 @@ class UserCredictStore:
         """
         try:
             with self.conn.cursor() as cur:
-                cur.execute(sql, (user_key, password, device_id, id_token, refresh_token))
+                cur.execute(
+                    sql, (user_key, password, device_id, id_token, refresh_token)
+                )
             self.conn.commit()
         except Exception:
             self.conn.rollback()
@@ -199,7 +202,7 @@ class UserSessionStore:
             host="127.0.0.1",
             port=3306,
             user="root",
-            password="DYang031026",
+            password="password",
             database="xjtu_court_credict",
             charset="utf8mb4",
             cursorclass=DictCursor,
@@ -307,7 +310,7 @@ class VenueStore:
         host: str = "127.0.0.1",
         port: int = 3306,
         user: str = "root",
-        password: str = "DYang031026",
+        password: str = "password",
         database: str = "xjtu_court_credict",
         charset: str = "utf8mb4",
         autocommit: bool = True,
@@ -391,27 +394,22 @@ class VenueStore:
             "merccode": _to_str(venue.get("merccode")),
             "name": _to_str(venue.get("name")),
             "address": _to_str(venue.get("address")),
-
             "servicetype_id": _to_int(venue.get("servicetype")),
             "status": _to_int(venue.get("status")),
             "remain": _to_int(venue.get("remain")),
-
             "advanceday": _to_int(venue.get("advanceday")),
             "advancenum": _to_int(venue.get("advancenum")),
             "maxpeople": _to_int(venue.get("maxpeople")),
             "minpeople": _to_int(venue.get("minpeople")),
-
             "coordinatedes": _to_str(venue.get("coordinatedes")),
             "image": _to_str(venue.get("image")),
             "memo": _to_str(venue.get("memo")),
             "flag": _to_str(venue.get("flag")),
-
             "icon": _to_str(venue.get("icon")),
             "firstchart": _to_str(venue.get("firstchart")),
             "view_name": _to_str(venue.get("view_name")),
             "xy": _to_str(venue.get("xy")),
             "remark": _to_str(venue.get("remark")),
-
             "api_updated_at": _parse_datetime(venue.get("newDate")),
             "raw_json": json.dumps(venue, ensure_ascii=False),
         }
@@ -470,7 +468,9 @@ class VenueStore:
             self.conn.rollback()
             raise
 
-    def save_many(self, venues: Sequence[Mapping[str, Any]], *, batch_size: int = 200) -> int:
+    def save_many(
+        self, venues: Sequence[Mapping[str, Any]], *, batch_size: int = 200
+    ) -> int:
         """
         批量入库（分批 executemany），返回成功处理的条数（尝试条数）。
         """
@@ -727,15 +727,15 @@ class FieldStore:
     """
 
     def __init__(
-            self,
-            *,
-            host: str = "127.0.0.1",
-            port: int = 3306,
-            user: str = "root",
-            password: str = "DYang031026",
-            database: str = "xjtu_court_credict",
-            charset: str = "utf8mb4",
-            autocommit: bool = True,
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 3306,
+        user: str = "root",
+        password: str = "password",
+        database: str = "xjtu_court_credict",
+        charset: str = "utf8mb4",
+        autocommit: bool = True,
     ):
         self.conn: Connection = pymysql.connect(
             host=host,
@@ -812,11 +812,11 @@ class FieldStore:
 
     @staticmethod
     def _make_slot_key(
-            *,
-            field_id: str,
-            stock_id: Optional[int],
-            day: Optional[date],
-            time_no: Optional[str],
+        *,
+        field_id: str,
+        stock_id: Optional[int],
+        day: Optional[date],
+        time_no: Optional[str],
     ) -> str:
         """
         构造稳定主键：
@@ -834,7 +834,9 @@ class FieldStore:
         time_s = (time_no or "").strip()
         return f"{field_id}:{day_s}:{time_s}"
 
-    def _extract_row(self, field_like: Union[Mapping[str, Any], "Field"]) -> Dict[str, Any]:
+    def _extract_row(
+        self, field_like: Union[Mapping[str, Any], "Field"]
+    ) -> Dict[str, Any]:
         """
         从原始 field dict 或 Field 对象中抽取单表字段 + raw_json。
         """
@@ -863,30 +865,31 @@ class FieldStore:
 
         row: Dict[str, Any] = {
             "slot_key": slot_key,
-
             "field_id": field_id,
             "code_name": field_obj.code_name,
             "display_name": field_obj.display_name,
             "num": field_obj.num,
             "field_status": field_obj.status,
             "outer_stock_id": field_obj.stock_id,
-
             "service_id": field_obj.service_id,
             "stock_id": stock.stock_id if stock else field_obj.stock_id,
             "day": field_obj.day,
             "time_no": field_obj.time_no,
-
             "total_count": stock.total_count if stock else None,
             "used_count": stock.used_count if stock else None,
             "remain": remain,
             "advance_num": stock.advance_num if stock else None,
-
             "price": stock.price if stock else None,
             "original_price": stock.original_price if stock else None,
             "stock_status": stock.status if stock else None,
-            "in_expiry": int(stock.in_expiry) if (stock and stock.in_expiry is not None) else None,
-
-            "raw_json": json.dumps(raw_dict, ensure_ascii=False, default=self._json_default),
+            "in_expiry": (
+                int(stock.in_expiry)
+                if (stock and stock.in_expiry is not None)
+                else None
+            ),
+            "raw_json": json.dumps(
+                raw_dict, ensure_ascii=False, default=self._json_default
+            ),
         }
         return row
 
@@ -946,10 +949,10 @@ class FieldStore:
             raise
 
     def save_many(
-            self,
-            fields: Sequence[Union[Mapping[str, Any], "Field"]],
-            *,
-            batch_size: int = 200,
+        self,
+        fields: Sequence[Union[Mapping[str, Any], "Field"]],
+        *,
+        batch_size: int = 200,
     ) -> int:
         """
         批量入库（分批 executemany），返回成功处理的条数（尝试条数）。
@@ -1004,7 +1007,7 @@ class FieldStore:
         try:
             with self.conn.cursor() as cur:
                 for i in range(0, len(rows), batch_size):
-                    cur.executemany(sql, rows[i: i + batch_size])
+                    cur.executemany(sql, rows[i : i + batch_size])
             self.conn.commit()
             return len(rows)
         except Exception:
@@ -1038,12 +1041,12 @@ class FieldStore:
         return row
 
     def load_by_field_time(
-            self,
-            *,
-            field_id: Union[str, int],
-            day: Union[str, date],
-            time_no: str,
-            with_raw: bool = True,
+        self,
+        *,
+        field_id: Union[str, int],
+        day: Union[str, date],
+        time_no: str,
+        with_raw: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         根据 field_id + day + time_no 获取一条记录。
@@ -1093,13 +1096,13 @@ class FieldStore:
         return [str(r["slot_key"]) for r in rows]
 
     def query_available(
-            self,
-            *,
-            day: Optional[Union[str, date]] = None,
-            time_no: Optional[str] = None,
-            service_id: Optional[int] = None,
-            keyword: Optional[str] = None,
-            limit: int = 200,
+        self,
+        *,
+        day: Optional[Union[str, date]] = None,
+        time_no: Optional[str] = None,
+        service_id: Optional[int] = None,
+        keyword: Optional[str] = None,
+        limit: int = 200,
     ) -> List[Dict[str, Any]]:
         """
         查询“可预约”的场地时段：
@@ -1146,12 +1149,12 @@ class FieldStore:
             return cur.fetchall()
 
     def query_by_time(
-            self,
-            *,
-            day: Union[str, date],
-            time_no: str,
-            only_available: bool = False,
-            limit: int = 500,
+        self,
+        *,
+        day: Union[str, date],
+        time_no: str,
+        only_available: bool = False,
+        limit: int = 500,
     ) -> List[Dict[str, Any]]:
         """
         查询某一天某个时段下的所有场地。
@@ -1182,18 +1185,20 @@ class FieldStore:
             return cur.fetchall()
 
     def query_by_field(
-            self,
-            *,
-            field: Union["Field", str, int],
-            day: Optional[Union[str, date]] = None,
-            only_available: bool = False,
-            limit: int = 500,
+        self,
+        *,
+        field: Union["Field", str, int],
+        day: Optional[Union[str, date]] = None,
+        only_available: bool = False,
+        limit: int = 500,
     ) -> List[Dict[str, Any]]:
         """
         查询某个场地的时间列表。
         这里按 code_name 匹配，和你 Field.times_by_field 的逻辑保持一致。
         """
-        field_code_name = field.code_name if isinstance(field, Field) else str(field).strip()
+        field_code_name = (
+            field.code_name if isinstance(field, Field) else str(field).strip()
+        )
 
         where = ["code_name = %s"]
         params: List[Any] = [field_code_name]
@@ -1241,16 +1246,16 @@ class FieldStore:
         return {"_raw_unknown": raw_json_value}
 
     def load_all_raw(
-            self,
-            *,
-            day: Optional[Union[str, date]] = None,
-            time_no: Optional[str] = None,
-            field_status: Optional[int] = None,
-            stock_status: Optional[int] = None,
-            service_id: Optional[int] = None,
-            order_by: str = "day, time_no, field_id",
-            limit: Optional[int] = None,
-            offset: int = 0,
+        self,
+        *,
+        day: Optional[Union[str, date]] = None,
+        time_no: Optional[str] = None,
+        field_status: Optional[int] = None,
+        stock_status: Optional[int] = None,
+        service_id: Optional[int] = None,
+        order_by: str = "day, time_no, field_id",
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Dict[str, Any]]:
         """
         获取所有场地时段 raw_dict 列表（一次性加载到内存）。
