@@ -931,7 +931,6 @@ class Database:
 
     def save_pending_mfa_login(
         self,
-        *,
         challenge_id: str,
         purpose: str,
         username: str,
@@ -942,14 +941,21 @@ class Database:
         phone: str | None,
         next_url: str | None,
         expire_at: datetime,
+        session_state: Dict[str, Any] | None = None,
     ) -> None:
+        session_state_json = (
+            json.dumps(session_state, ensure_ascii=False, default=_json_default)
+            if session_state is not None
+            else None
+        )
         self._execute(
             """
             INSERT INTO pending_mfa_login (
                 challenge_id, purpose, username, password,
-                device_id, mfa_state, gid, phone, next_url, expire_at
+                device_id, mfa_state, gid, phone, next_url, expire_at,
+                session_state
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 purpose = VALUES(purpose),
                 username = VALUES(username),
@@ -959,7 +965,8 @@ class Database:
                 gid = VALUES(gid),
                 phone = VALUES(phone),
                 next_url = VALUES(next_url),
-                expire_at = VALUES(expire_at)
+                expire_at = VALUES(expire_at),
+                session_state = VALUES(session_state)
             """,
             (
                 challenge_id,
@@ -972,6 +979,7 @@ class Database:
                 phone,
                 next_url,
                 expire_at,
+                session_state_json,
             ),
         )
 
@@ -980,7 +988,8 @@ class Database:
             """
             SELECT
                 challenge_id, purpose, username, password,
-                device_id, mfa_state, gid, phone, next_url, expire_at
+                device_id, mfa_state, gid, phone, next_url, expire_at,
+                session_state
             FROM pending_mfa_login
             WHERE challenge_id = %s
             LIMIT 1
@@ -994,6 +1003,15 @@ class Database:
         if expire_at and isinstance(expire_at, datetime) and expire_at < datetime.now():
             self.delete_pending_mfa_login(challenge_id)
             return None
+
+        session_state_raw = row.get("session_state")
+        if isinstance(session_state_raw, str) and session_state_raw.strip():
+            try:
+                row["session_state"] = json.loads(session_state_raw)
+            except Exception:
+                row["session_state"] = None
+        elif session_state_raw in (None, ""):
+            row["session_state"] = None
 
         return row
 
@@ -1146,6 +1164,7 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 phone          VARCHAR(64) NULL,
                 next_url       VARCHAR(1024) NULL,
                 expire_at      DATETIME NOT NULL,
+                session_state  LONGTEXT NULL,
                 created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (challenge_id),
@@ -1157,6 +1176,22 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
         ]
         for sql in table_sqls:
             db._execute(sql)
+
+        pending_mfa_session_state_col = db._fetchone(
+            """
+            SELECT COLUMN_NAME
+            FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = %s
+            AND TABLE_NAME = 'pending_mfa_login'
+            AND COLUMN_NAME = 'session_state'
+            LIMIT 1
+            """,
+            (db.config.get("DB_NAME"),),
+        )
+        if not pending_mfa_session_state_col:
+            db._execute(
+                "ALTER TABLE pending_mfa_login ADD COLUMN session_state LONGTEXT NULL AFTER expire_at"
+            )
     finally:
         db.close()
 

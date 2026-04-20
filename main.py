@@ -260,6 +260,7 @@ def create_app() -> Flask:
                         phone=e.phone,
                         next_url=referrer,
                         expire_at=datetime.now() + timedelta(minutes=5),
+                        session_state=sess_obj.export_state(),
                     )
 
                     message = "该账号需要手机验证码，请输入验证码继续完成强制刷新登录。"
@@ -370,6 +371,7 @@ def create_app() -> Flask:
                     phone=e.phone,
                     next_url=next_url,
                     expire_at=datetime.now() + timedelta(minutes=5),
+                    session_state=sess_obj.export_state(),
                 )
                 flash("该账号需要手机验证码，请输入验证码继续登录。", "warning")
                 return render_template(
@@ -404,7 +406,12 @@ def create_app() -> Flask:
 
         try:
             with LegacyRuntime(app.config) as rt:
-                sess_obj = UserSession.from_state(item["session_state"])
+                session_state = item.get("session_state")
+                sess_obj = (
+                    UserSession.from_state(session_state)
+                    if isinstance(session_state, dict)
+                    else UserSession()
+                )
                 sess_obj = sess_obj.finish_web_login(
                     username=item["username"],
                     password=item["password"],
@@ -467,7 +474,12 @@ def create_app() -> Flask:
 
         try:
             with LegacyRuntime(app.config) as rt:
-                sess_obj = UserSession()
+                session_state = item.get("session_state")
+                sess_obj = (
+                    UserSession.from_state(session_state)
+                    if isinstance(session_state, dict)
+                    else UserSession()
+                )
                 sess_obj = sess_obj.finish_web_login(
                     username=item["username"],
                     password=item["password"],
