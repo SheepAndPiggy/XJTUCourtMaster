@@ -4,7 +4,9 @@
 <div class="d-flex justify-content-between align-items-center mb-4">
   <div>
     <h1 class="h3 fw-bold mb-1">我的预约任务</h1>
-    <div class="text-secondary">每个任务都包含预取阶段和抢场阶段两个子状态。</div>
+    <div class="text-secondary">
+      每个任务包含预取阶段和抢场阶段。若任务未锁定具体场地，抢场时会在目标时段内自动尝试候选场地队列。
+    </div>
   </div>
 </div>
 
@@ -36,15 +38,15 @@
           <td>
             <div class="d-flex gap-2 flex-wrap">
               <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">详情</a>
-                {% if row.status not in ['DONE', 'FAILED', 'CANCELLED'] %}
+                {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
                 <form method="post"
                       action="{{ url_for('run_task_now', job_id=row.id) }}"
-                      onsubmit="return confirm('确定要立即执行这个任务吗？这会立刻向学校接口发起预约请求，而不是等待原定时刻。');">
+                      onsubmit="return confirm('确定要立即执行这个任务吗？系统会立刻尝试刷新场次并发起预约请求，不再等待原定开放时间。此操作适合测试或补救，不建议在正式抢场前反复点击。');">
                   <button class="btn btn-sm btn-outline-primary">立即执行</button>
                 </form>
                 {% endif %}
 
-              {% if row.status not in ['DONE', 'FAILED', 'CANCELLED'] %}
+              {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
               <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
                 <button class="btn btn-sm btn-outline-danger">取消</button>
               </form>

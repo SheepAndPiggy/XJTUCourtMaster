@@ -70,9 +70,9 @@ class Court:
     prepare_min_interval: float = 8.0
     prepare_max_interval: float = 15.0
 
-    # 抢场窗口：默认 08:39:50 ~ 08:40:30
+    # 抢场窗口：默认 08:39:50 ~ 08:40:10
     booking_start_time: time = time(8, 39, 50)
-    booking_end_time: time = time(8, 40, 30)
+    booking_end_time: time = time(8, 40, 10)
 
     @property
     def target_date(self) -> date:

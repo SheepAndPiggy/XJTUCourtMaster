@@ -11,7 +11,28 @@
         <div><span>目标日期</span><strong>{{ row.target_day }}</strong></div>
         <div><span>开放日</span><strong>{{ row.open_day }}</strong></div>
         <div><span>时段</span><strong>{{ row.time_no }}</strong></div>
-        <div><span>锁定场地</span><strong>{{ row.display_name or row.field_id or '-' }}</strong></div>
+        {% set payload = row.payload or {} %}
+        {% set locked_code = payload.get('code_name') %}
+        {% set locked_num = payload.get('num') %}
+        {% set field_priority = payload.get('field_priority') %}
+
+        <div>
+          <span>场地策略</span>
+          <strong>
+            {% if row.display_name or row.field_id %}
+              锁定 {{ row.display_name or row.field_id }}
+            {% elif locked_code %}
+              锁定 code_name={{ locked_code }}
+            {% elif locked_num is not none %}
+              锁定 num={{ locked_num }}
+            {% else %}
+              候选队列
+              {% if field_priority %}
+                （优先级：{{ field_priority }}）
+              {% endif %}
+            {% endif %}
+          </strong>
+        </div>
         <div><span>总状态</span><strong>{{ row.status }}</strong></div>
         <div><span>预取状态</span><strong>{{ row.prepare_status }}</strong></div>
         <div><span>抢场状态</span><strong>{{ row.booking_status }}</strong></div>
@@ -21,8 +42,13 @@
       {% if row.last_message %}
       <div class="alert alert-light border mt-3 mb-0">{{ row.last_message }}</div>
       {% endif %}
+
+      <div class="alert alert-info mt-3 mb-0 small">
+        结果判断建议：先看抢场状态，再看执行日志。若显示“窗口结束，未获得有效结果”，通常表示抢场循环结束时没有拿到可识别成功结果，
+        可能原因包括场次缓存为空、目标场地被占用、登录态失效、验证码或接口返回异常等。
+      </div>
         <div class="d-flex gap-2 mt-3">
-          {% if row.status not in ['DONE', 'FAILED', 'CANCELLED'] %}
+          {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
           <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
             <button class="btn btn-outline-danger">取消任务</button>
           </form>

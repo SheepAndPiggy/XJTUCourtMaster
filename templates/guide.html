@@ -15,7 +15,7 @@
         </div>
         <h1 class="guide-title">把登录、取场、建任务、看结果这整条链路一次讲清楚</h1>
         <p class="guide-subtitle mt-3 mb-0">
-          这个页面覆盖平台的主要功能、关键注意事项和高频误区。你可以把它理解成一份“可视化使用说明书”：不只告诉你每个入口在哪，更告诉你什么时候该强制登录、什么时候能拉取场次、为什么任务会失败、管理员如何排查成员问题。
+          这个页面覆盖平台的主要功能、关键注意事项和高频误区。你可以把它理解成一份“可视化使用说明书”：不只告诉你每个入口在哪，更告诉你如何区分锁定具体场地和候选场地队列、什么时候该强制刷新登录、什么时候能拉取场次、为什么任务会失败，以及管理员如何排查成员问题。
         </p>
 
         <div class="guide-chip-row">
@@ -76,7 +76,7 @@
           </div>
           <div class="guide-mini-item">
             <i class="bi bi-bug"></i>
-            <div>看到异常时不要只盯结果页，优先去任务详情看日志；日志通常比提示文字更接近真实原因。</div>
+            <div>创建任务时先确认是否锁定具体场地：锁定字段全部为空才会启用候选场地队列；看到异常时优先去任务详情看日志。</div>
           </div>
         </div>
       </aside>
@@ -170,7 +170,7 @@
           <article class="guide-flow-step">
             <div class="guide-step-no">03</div>
             <h3>创建或检查任务</h3>
-            <p>提交预约任务后，及时到“我的任务”确认调度时间、目标日期和目标场地是否正确，不要只提交不复核。</p>
+            <p>提交预约任务前，先确认是“锁定某一片场地”还是“该时段任意场地都可以”。提交后及时到“我的任务”确认目标日期、时段、场地策略和调度时间是否正确。</p>
           </article>
           <article class="guide-flow-step">
             <div class="guide-step-no">04</div>
@@ -215,12 +215,13 @@
 
           <article class="guide-card">
             <div class="guide-card-icon"><i class="bi bi-bullseye"></i></div>
-            <h3>任务创建与目标场地选择</h3>
-            <p>创建任务时，目标日期、场馆、时间段和场地名称必须尽量准确。很多失败不是系统没抢，而是任务筛选条件和数据库里的实际字段不匹配。</p>
+            <h3>任务创建与场地策略</h3>
+            <p>创建任务时，目标日期、场馆和时段必须准确。场地部分分为两种策略：锁定具体场地，或启用候选场地队列。</p>
             <ul>
-              <li>优先核对场地名称、编号、时间段是否与矩阵里看到的一致。</li>
-              <li>创建后立刻进任务页复核一次。</li>
-              <li>抢场失败时，先怀疑筛选条件，再怀疑系统时段。</li>
+              <li>点击矩阵中的某个绿色格子，会默认锁定这一片场地。</li>
+              <li>如果该时段任意场地都可以，应使用“本时段任意场地”入口，或在创建任务页清空所有锁定字段。</li>
+              <li>锁定字段包括 field_id、display_name、code_name、num；任意一个不为空，就视为锁定具体场地。</li>
+              <li>创建后应进入任务详情复核目标日期、时段、场地策略和执行时间。</li>
             </ul>
           </article>
 
@@ -266,6 +267,13 @@
             <div class="guide-check-row">
               <i class="bi bi-check-circle-fill"></i>
               <div>
+                <strong>区分“锁定具体场地”和“候选场地队列”</strong>
+                <span>如果锁定字段全部为空，系统会在目标时段内尝试候选场地；如果任意锁定字段不为空，系统只会尝试匹配到的具体场地。</span>
+              </div>
+            </div>
+            <div class="guide-check-row">
+              <i class="bi bi-check-circle-fill"></i>
+              <div>
                 <strong>区分“任务失败”与“结果未识别”</strong>
                 <span>像“窗口结束，未获得有效结果”这种提示，更接近“循环结束后的统一结论”，并不必然等于学校系统当时真的关闭了。</span>
               </div>
@@ -285,8 +293,8 @@
               <div class="guide-warning-item">
                 <i class="bi bi-x-octagon-fill"></i>
                 <div>
-                  <strong>误区一：点了获取按钮，就一定是最新网络数据</strong>
-                  <span>不一定。要结合当前是否在允许时段、页面提示和实际返回逻辑一起判断。</span>
+                  <strong>误区一：点击绿色格子就等于抢该时段任意场地</strong>
+                  <span>不对。点击绿色格子会锁定这片具体场地；如果想让系统自动尝试同一时段的多个候选场地，应使用“本时段任意场地”入口或清空锁定字段。</span>
                 </div>
               </div>
               <div class="guide-warning-item">
@@ -386,6 +394,34 @@
 
           <div class="accordion-item">
             <h2 class="accordion-header">
+              <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#faqCandidateQueue">
+                为什么我以为会自动切换场地，但实际只抢了一个场地？
+              </button>
+            </h2>
+            <div id="faqCandidateQueue" class="accordion-collapse collapse" data-bs-parent="#guideFaq">
+              <div class="accordion-body">
+                因为只要任务 payload 中的 field_id、display_name、code_name、num 任意一个不为空，系统就会认为你指定了具体场地。
+                如果你希望系统在同一时段内自动尝试多个可用场地，请在创建任务页清空所有锁定字段，或从矩阵页点击“本时段任意场地”入口创建任务。
+              </div>
+            </div>
+          </div>
+
+          <div class="accordion-item">
+            <h2 class="accordion-header">
+              <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#faqRefreshNearOpen">
+                预取阶段没有拿到场次，任务是不是一定会失败？
+              </button>
+            </h2>
+            <div id="faqRefreshNearOpen" class="accordion-collapse collapse" data-bs-parent="#guideFaq">
+              <div class="accordion-body">
+                不一定。当前逻辑会在抢场窗口附近检查数据库中是否已有目标场次；如果没有，系统会尝试强制刷新一次目标日期的场次数据。
+                但这只是一次兜底刷新，不代表可以无限重复获取，也不能保证学校端一定返回有效场次。
+              </div>
+            </div>
+          </div>
+
+          <div class="accordion-item">
+            <h2 class="accordion-header">
               <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#faqFour">
                 管理员能不能代替用户完成所有登录验证？
               </button>
@@ -401,7 +437,7 @@
 
       <section class="guide-footer-note" data-guide-reveal>
         <p>
-          最后一句建议：<strong>把“强制刷新登录 → 查看场次矩阵 → 创建任务 → 到任务页核对日志 → 到我的场次确认结果”</strong>这条链路形成习惯，平台使用体验会稳定很多。真正高效的用户，不是点得最多的人，而是最少误操作的人。
+          最后一句建议：<strong>把“强制刷新登录 → 查看场次矩阵 → 明确场地策略 → 创建任务 → 到任务页核对日志 → 到我的场次确认结果”</strong>这条链路形成习惯。真正高效的用户，不是点得最多的人，而是最少误操作、最清楚自己任务参数的人。
         </p>
       </section>
     </div>

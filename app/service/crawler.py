@@ -724,6 +724,10 @@ class UserSessionManager:
         :return: 验证码id和验证码背景图片，滑块图片
         """
         session = self.get(user_key, validate=False)
+        if session is None:
+            logger.error(f"❌获取验证码失败：用户{user_key}没有可用session")
+            return None, None
+
         response = session.get(Urls.CAPTCHA_URL)
         try:
             captcha_result = response.json()
@@ -735,15 +739,37 @@ class UserSessionManager:
         track_list = h.get_track()
         return captcha_id, track_list
 
-    def pay_field(self, user_key, court_id, field_id, stock_id):
+    def pay_field(self, user_key, court_id, field_id, stock_id, *, do_jump=True):
         session = self.get(user_key, validate=False)
-        session.jump_to_app(
-            user_key, self._credict_store
-        )  # TODO: 强制跳转至移动交大APP（是否合理）
+        if session is None:
+            logger.error(
+                f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
+                f"message[用户{user_key}没有可用session]"
+            )
+            return BookingResult.from_dict(
+                {"result": "0", "message": "USERNOTLOGINYET"}
+            )
+
+        timing = {}
+
+        if do_jump:
+            t0 = time.perf_counter()
+            if not self.jump_to_booking_app(user_key):
+                return BookingResult.from_dict(
+                    {"result": "0", "message": "USERNOTLOGINYET"}
+                )
+            timing["jump_to_app"] = time.perf_counter() - t0
+
         try:
+            t0 = time.perf_counter()
             captcha_id, track_list = self.get_captcha_result(user_key)
-        except:
+            timing["captcha"] = time.perf_counter() - t0
+        except Exception:
             return None, "100"
+
+        if not captcha_id or not track_list:
+            return None, "100"
+
         start_time = datetime.now(timezone.utc)
         slide_duration = track_list[-1]["t"] / 1000
         end_time = start_time + timedelta(seconds=slide_duration)
@@ -778,38 +804,71 @@ class UserSessionManager:
             "Accept": "*/*",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         }
+
         try:
+            t0 = time.perf_counter()
             response = session.post(Urls.PAY_URL, data=data, headers=headers)
-        except RequestException as e:
+            timing["submit"] = time.perf_counter() - t0
+        except RequestException:
             logger.error(
-                f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！message[未知网络请求问题]"
+                f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
+                f"message[未知网络请求问题]"
             )
             return None
+
         try:
             result = response.json()
             result = BookingResult.from_dict(result)
             result_id = result.result
             message = result.message
+
             if result_id == "1":
                 logger.info(
-                    f"🎉预定场馆{court_id}-场地{field_id}-场次{stock_id}成功！message[{message}]"
+                    f"🎉预定场馆{court_id}-场地{field_id}-场次{stock_id}成功！"
+                    f"message[{message}]"
                 )
             else:
                 if message == "未支付":  # 未支付也算预定成功
                     logger.info(
-                        f"🎉预定场馆{court_id}-场地{field_id}-场次{stock_id}成功！message[{message}](未支付)"
+                        f"🎉预定场馆{court_id}-场地{field_id}-场次{stock_id}成功！"
+                        f"message[{message}](未支付)"
                     )
                 elif message == "USERNOTLOGINYET":  # 用户未登录
                     logger.error(
-                        f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！message[用户{user_key}未登录！]"
+                        f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
+                        f"message[用户{user_key}未登录！]"
                     )
                 else:
                     logger.error(
-                        f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！message[{message}]"
+                        f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
+                        f"message[{message}]"
                     )
+
+            if timing:
+                logger.info(
+                    "⏱️预约请求耗时："
+                    + ", ".join(f"{k}={v:.3f}s" for k, v in timing.items())
+                )
+
             return result
+
         except JSONDecodeError:
             logger.error(
-                f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！message[解析json数据失败]"
+                f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
+                f"message[解析json数据失败]"
             )
             return None
+
+    def jump_to_booking_app(self, user_key):
+        """
+        进入体育场馆预约应用。
+
+        抢场阶段会在循环前先调用一次，避免每次 pay_field 都重复跳转；
+        当接口返回 USERNOTLOGINYET 或重登后，再按需重新调用。
+        """
+        session = self.get(user_key, validate=False)
+        if session is None:
+            logger.error(f"❌跳转体育场馆应用失败：用户{user_key}没有可用session")
+            return False
+
+        return bool(session.jump_to_app(user_key, self._credict_store))

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
+import random
 import re
 import sys
 import threading
@@ -215,7 +215,7 @@ class Database:
                 last_message = %s,
                 updated_at = CURRENT_TIMESTAMP
             WHERE job_id = %s
-              AND status IN ('SCHEDULED', 'PREPARED', 'PREPARING')
+              AND status IN ('SCHEDULED', 'PREPARED', 'PREPARING', 'PREPARE_FAILED')
             """,
             (message, job_id),
         )
@@ -705,7 +705,7 @@ class Database:
         elif raw_status == "PREPARE_FAILED":
             prepare_status = "FAILED"
             booking_status = "WAITING"
-            view_status = "FAILED"
+            view_status = "PREPARE_FAILED"
         elif raw_status == "BOOKING":
             prepare_status = "DONE" if has_prepare else "WAITING"
             booking_status = "RUNNING"
@@ -772,6 +772,7 @@ class Database:
         payload = job_row.get("payload") or {}
         result_obj = (result_payload or {}).get("result") or {}
         order = result_obj.get("order") or {}
+        selected_field = (result_payload or {}).get("selected_field") or {}
 
         venue = self.get_venue(int(job_row["venue_id"])) or {}
         venue_name = venue.get("name") or None
@@ -809,8 +810,12 @@ class Database:
                 venue_name,
                 job_row["target_day"],
                 job_row["time_no"],
-                job_row.get("field_id") or payload.get("field_id"),
-                job_row.get("display_name") or payload.get("display_name"),
+                selected_field.get("field_id")
+                or job_row.get("field_id")
+                or payload.get("field_id"),
+                selected_field.get("display_name")
+                or job_row.get("display_name")
+                or payload.get("display_name"),
                 result_obj.get("order_id"),
                 result_payload.get("message"),
                 order.get("price"),
@@ -1636,6 +1641,11 @@ class LegacyBookingBridge:
         "已预约",
         "已被他人预定",
         "已被他人预约",
+        # 接口文案可能混用“预订/预定”，后续会统一归一化，
+        # 这里保留原始写法，便于阅读和兼容。
+        "已被预订",
+        "已预订",
+        "已被他人预订",
     }
 
     def __init__(self, base_dir: Path | str, config: Optional[Dict[str, Any]] = None):
@@ -1672,22 +1682,60 @@ class LegacyBookingBridge:
             return None
         return None
 
+    @staticmethod
+    def _normalize_message(msg: Any) -> str:
+        """统一接口返回文案，避免“预订/预定”导致误判。"""
+        return str(msg or "").strip().replace("预订", "预定")
+
+    def _result_message(self, result: Optional[BookingResult]) -> str:
+        if result is None:
+            return ""
+        return self._normalize_message(result.message)
+
+    def _is_login_expired_result(self, result: Optional[BookingResult]) -> bool:
+        return self._result_message(result) == "USERNOTLOGINYET"
+
+    def _is_occupied_result(self, result: Optional[BookingResult]) -> bool:
+        """判断目标场地是否已经被别人占用。"""
+        msg = self._result_message(result)
+        if not msg:
+            return False
+
+        occupied_markers = (
+            "已被预定",
+            "已预定",
+            "已被预约",
+            "已预约",
+            "已被他人预定",
+            "已被他人预约",
+            "被他人预定",
+            "被他人预约",
+        )
+        return any(marker in msg for marker in occupied_markers)
+
     def _is_terminal_result(self, result: Optional[BookingResult]) -> bool:
         if result is None:
             return False
+
         if str(result.result) == "1":
             return True
-        msg = (result.message or "").strip()
+
+        msg = self._result_message(result)
         if not msg:
             return False
-        if msg in self.TERMINAL_MESSAGES:
+
+        normalized_terminal = {
+            self._normalize_message(i) for i in self.TERMINAL_MESSAGES
+        }
+        if msg in normalized_terminal:
             return True
+
         if "未支付" in msg:
             return True
-        if "已被预定" in msg or "已预定" in msg:
+
+        if self._is_occupied_result(result):
             return True
-        if "已被预约" in msg or "已预约" in msg:
-            return True
+
         return False
 
     def _booking_status_from_result(
@@ -1695,33 +1743,44 @@ class LegacyBookingBridge:
     ) -> Tuple[str, str]:
         if result is None:
             return "FAILED", "未获得有效预约结果"
-        msg = (result.message or "").strip() or "无返回消息"
+
+        msg = self._result_message(result) or "无返回消息"
+
         if str(result.result) == "1":
             return "SUCCESS", msg
+
         if "未支付" in msg:
             return "SUCCESS", msg
+
         if self._is_terminal_result(result):
             return "FINISHED", msg
+
         return "FAILED", msg
 
     def _next_booking_wait_seconds(self, now_dt: datetime, open_dt: datetime) -> float:
+        """
+        核心策略：
+        - 开窗前后 4 秒最密
+        - 前后 8 秒次密
+        """
         delta = (open_dt - now_dt).total_seconds()
-        if delta > 40:
-            return 7.5
-        if 20 < delta <= 40:
-            return 4.0
-        if 8 < delta <= 20:
-            return 2.5
-        if 0 < delta <= 8:
-            return 1.4
+
+        # 开窗前
+        if 8 < delta <= 12:
+            return random.uniform(1, 2)
+        if 4 < delta <= 8:
+            return random.uniform(0.5, 1)
+        if 0 < delta <= 4:
+            return random.uniform(0.1, 0.4)
+
+        # 开窗后
         after = -delta
-        if after <= 15:
-            return 1.0
-        if after <= 40:
-            return 1.3
-        if after <= 90:
-            return 1.9
-        return 3.0
+        if after <= 4:
+            return random.uniform(0.1, 0.4)
+        if after <= 8:
+            return random.uniform(0.5, 1)
+
+        return random.uniform(0.8, 1.5)
 
     def _now(self) -> datetime:
         return datetime.now(ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai")))
@@ -1799,21 +1858,74 @@ class LegacyBookingBridge:
                 "message": "预取窗口结束，未获取到场次数据",
             }
 
-    def _pick_target_field_from_db(
-        self, rt: LegacyRuntime, payload: Dict[str, Any]
-    ) -> Optional[Field]:
+    @staticmethod
+    def _field_stock_id(field: Field) -> Optional[int]:
+        if field.stock is not None and field.stock.stock_id is not None:
+            return int(field.stock.stock_id)
+
+        if field.stock_id is not None:
+            return int(field.stock_id)
+
+        return None
+
+    @staticmethod
+    def _parse_field_priority(payload: Dict[str, Any]) -> List[int]:
+        raw = str(payload.get("field_priority") or "").strip()
+        if not raw:
+            return []
+
+        result: List[int] = []
+        for item in raw.replace("，", ",").split(","):
+            item = item.strip()
+            if not item:
+                continue
+
+            try:
+                result.append(int(item))
+            except ValueError:
+                continue
+
+        return result
+
+    @staticmethod
+    def _has_specific_field_selector(payload: Dict[str, Any]) -> bool:
+        """用户是否指定了具体场地。没指定时，允许按候选队列自动切换。"""
+        for key in ("field_id", "display_name", "code_name", "num"):
+            val = payload.get(key)
+            if val is not None and str(val).strip() != "":
+                return True
+
+        return False
+
+    def _load_target_fields_from_db(
+        self,
+        rt: LegacyRuntime,
+        payload: Dict[str, Any],
+        *,
+        excluded_stock_ids: Optional[set[int]] = None,
+    ) -> List[Field]:
         target_day = _parse_date(payload["target_day"])
         court_id = int(payload["court_id"])
         time_no = str(payload["time_no"]).strip()
+
         raw_rows = rt.field_store.load_all_raw(day=target_day, service_id=court_id)
         fields = [Field.from_dict(i) for i in raw_rows if isinstance(i, dict)]
         if not fields:
-            return None
+            return []
+
         candidates = Field.fields_by_time(
             fields, time_no=time_no, day=target_day, only_available=True
         )
         if not candidates:
-            return None
+            return []
+
+        excluded_stock_ids = excluded_stock_ids or set()
+        if excluded_stock_ids:
+            candidates = [
+                f
+                for f in candidates
+                if self._field_stock_id(f) not in excluded_stock_ids
+            ]
 
         field_id = (payload.get("field_id") or "").strip() or None
         display_name = (payload.get("display_name") or "").strip() or None
@@ -1823,20 +1935,67 @@ class LegacyBookingBridge:
         def matched(f: Field) -> bool:
             if field_id is not None and str(f.field_id) != field_id:
                 return False
+
             if display_name is not None and str(f.display_name or "") != display_name:
                 return False
+
             if code_name is not None and str(f.code_name or "") != code_name:
                 return False
-            if num is not None and int(f.num or -1) != int(num):
-                return False
+
+            if num is not None and str(num).strip() != "":
+                try:
+                    if int(f.num or -1) != int(num):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+
             return True
 
-        filtered = [f for f in candidates if matched(f)]
-        if filtered:
-            return filtered[0]
-        if not any(v is not None for v in (field_id, display_name, code_name, num)):
-            return candidates[0]
-        return None
+        if self._has_specific_field_selector(payload):
+            return [f for f in candidates if matched(f)]
+
+        priority = self._parse_field_priority(payload)
+        if priority:
+            priority_index = {num: idx for idx, num in enumerate(priority)}
+
+            def sort_key(f: Field):
+                try:
+                    field_num = int(f.num)
+                except (TypeError, ValueError):
+                    field_num = None
+
+                if field_num in priority_index:
+                    return (0, priority_index[field_num])
+
+                return (1, 9999)
+
+            candidates = sorted(candidates, key=sort_key)
+
+        return candidates
+
+    def _pick_target_field_from_db(
+        self, rt: LegacyRuntime, payload: Dict[str, Any]
+    ) -> Optional[Field]:
+        """兼容旧调用：仍然只返回第一个候选。新抢场逻辑会使用候选队列。"""
+        candidates = self._load_target_fields_from_db(rt, payload)
+        return candidates[0] if candidates else None
+
+    def _refresh_fields_once(
+        self,
+        rt: LegacyRuntime,
+        *,
+        user_key: str,
+        court_id: int,
+        target_day: date,
+    ) -> int:
+        fields = rt.manager.get_fields(
+            user_key,
+            target_day.isoformat(),
+            court_id,
+            save=True,
+            use_cache=False,
+        )
+        return len(fields or [])
 
     def book_payload(
         self, payload: Dict[str, Any], immediate: bool = False
@@ -1846,6 +2005,7 @@ class LegacyBookingBridge:
         target_day = _parse_date(payload["target_day"])
         advance_day = int(payload["advance_day"])
         open_day = target_day - timedelta(days=advance_day)
+        specified_field = self._has_specific_field_selector(payload)
 
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now_local = datetime.now(tz)
@@ -1880,8 +2040,20 @@ class LegacyBookingBridge:
                 # 用“本机时间 + 时间差”来近似学校服务器时间
                 return datetime.now(tz) + timedelta(seconds=time_sep)
 
+            # 抢场前先跳转一次体育场馆应用，避免每次 pay_field 都重复跳转。
+            # pay_field 仍保留 do_jump=True 的默认值，其他旧调用不受影响。
+            try:
+                rt.manager.jump_to_booking_app(user_key)
+            except Exception:
+                # 不在这里直接失败：后续接口如果返回 USERNOTLOGINYET，会触发重登兜底。
+                pass
+
             attempt = 0
             last_result: Optional[BookingResult] = None
+            excluded_stock_ids: set[int] = set()
+            candidate_fields: List[Field] = []
+            field_refresh_done = False
+            relogin_done = False
 
             while True:
                 now_dt = _server_now()
@@ -1896,6 +2068,7 @@ class LegacyBookingBridge:
                     status, message = self._booking_status_from_result(last_result)
                     if last_result is None:
                         status, message = "FAILED", "抢场窗口结束，未获得有效结果"
+
                     return {
                         "ok": status == "SUCCESS",
                         "status": status,
@@ -1906,17 +2079,42 @@ class LegacyBookingBridge:
                         "immediate": immediate,
                     }
 
-                target_field = self._pick_target_field_from_db(rt, payload)
-                if target_field is None:
+                if not candidate_fields:
+                    candidate_fields = self._load_target_fields_from_db(
+                        rt, payload, excluded_stock_ids=excluded_stock_ids
+                    )
+
+                if not candidate_fields:
+                    # 预取可能过早执行而失败：正式开窗附近允许强制刷新一次场次。
+                    # 只刷新一次，避免把“拿场次”也变成高频请求。
+                    should_refresh = immediate or now_dt >= open_dt - timedelta(
+                        seconds=3
+                    )
+                    if should_refresh and not field_refresh_done:
+                        field_refresh_done = True
+                        try:
+                            self._refresh_fields_once(
+                                rt,
+                                user_key=user_key,
+                                court_id=court_id,
+                                target_day=target_day,
+                            )
+                        except Exception:
+                            pass
+
+                        candidate_fields = self._load_target_fields_from_db(
+                            rt, payload, excluded_stock_ids=excluded_stock_ids
+                        )
+
+                if not candidate_fields:
                     import time as _time
 
                     _time.sleep(self._next_booking_wait_seconds(now_dt, open_dt))
                     continue
 
-                if target_field.stock is None or target_field.stock.stock_id is None:
-                    import time as _time
-
-                    _time.sleep(self._next_booking_wait_seconds(now_dt, open_dt))
+                target_field = candidate_fields.pop(0)
+                stock_id = self._field_stock_id(target_field)
+                if stock_id is None:
                     continue
 
                 attempt += 1
@@ -1924,29 +2122,29 @@ class LegacyBookingBridge:
                     user_key,
                     court_id,
                     target_field.field_id,
-                    target_field.stock.stock_id,
+                    stock_id,
+                    do_jump=False,
                 )
                 result = self._normalize_booking_result(raw)
                 last_result = result
 
-                if self._is_terminal_result(result):
-                    status, message = self._booking_status_from_result(result)
-                    return {
-                        "ok": status == "SUCCESS",
-                        "status": status,
-                        "message": message,
-                        "result": asdict(result) if result else None,
-                        "attempts": attempt,
-                        "time_sep": time_sep,
-                        "immediate": immediate,
-                    }
+                if self._is_login_expired_result(result):
+                    if relogin_done:
+                        return {
+                            "ok": False,
+                            "status": "FAILED",
+                            "message": "重登后仍返回 USERNOTLOGINYET",
+                            "result": asdict(result) if result else None,
+                            "attempts": attempt,
+                            "time_sep": time_sep,
+                            "immediate": immediate,
+                        }
 
-                if (
-                    result is not None
-                    and (result.message or "").strip() == "USERNOTLOGINYET"
-                ):
+                    relogin_done = True
+
                     try:
                         self._ensure_login(rt, user_key, force_relogin=True)
+                        rt.manager.jump_to_booking_app(user_key)
 
                         # 强制重登后重新取一次时间差，避免会话变化后偏差失准
                         try:
@@ -1958,16 +2156,44 @@ class LegacyBookingBridge:
                         except Exception:
                             pass
 
+                        # 这次失败来自登录态，不代表该场地不可用，放回队列最前面再试一次。
+                        candidate_fields.insert(0, target_field)
+                        continue
+
                     except Exception as exc:
                         return {
                             "ok": False,
                             "status": "FAILED",
                             "message": f"重登失败：{exc}",
-                            "result": asdict(result),
+                            "result": asdict(result) if result else None,
                             "attempts": attempt,
                             "time_sep": time_sep,
                             "immediate": immediate,
                         }
+
+                if self._is_occupied_result(result) and not specified_field:
+                    # 没有指定具体场地时，某一片场地被占用不应终止任务，直接切换候选队列。
+                    excluded_stock_ids.add(stock_id)
+                    continue
+
+                if self._is_terminal_result(result):
+                    status, message = self._booking_status_from_result(result)
+                    return {
+                        "ok": status == "SUCCESS",
+                        "status": status,
+                        "message": message,
+                        "result": asdict(result) if result else None,
+                        "attempts": attempt,
+                        "time_sep": time_sep,
+                        "immediate": immediate,
+                        "selected_field": {
+                            "field_id": target_field.field_id,
+                            "display_name": target_field.display_name,
+                            "code_name": target_field.code_name,
+                            "num": target_field.num,
+                            "stock_id": stock_id,
+                        },
+                    }
 
                 import time as _time
 
@@ -2092,9 +2318,10 @@ class BackgroundJobManager:
             if not row:
                 raise ValueError(f"任务 {booking_job_id} 不存在")
 
-            status = str(row.get("status") or "")
-            if status in ["DONE", "FAILED", "CANCELLED"]:
-                raise ValueError(f"任务当前状态为 {status}，不能立即执行")
+            status_raw = str(row.get("status_raw") or row.get("status") or "").upper()
+
+            if status_raw in ["SUCCESS", "FINISHED", "FAILED", "CANCELLED"]:
+                raise ValueError(f"任务当前状态为 {status_raw}，不能立即执行")
 
             try:
                 self.scheduler.remove_job(self._booking_job_id(booking_job_id))
@@ -2142,6 +2369,8 @@ class BackgroundJobManager:
         db = self._db()
         try:
             row = db.get_booking_job(booking_job_id)
+            if not row:
+                return
             prepare_run_at = row.get("prepare_run_at")
             booking_run_at = row.get("booking_run_at")
 

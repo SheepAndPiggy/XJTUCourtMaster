@@ -732,6 +732,26 @@ def create_app() -> Flask:
         display_name = (request.form.get("display_name") or "").strip() or None
         code_name = (request.form.get("code_name") or "").strip() or None
         num_raw = (request.form.get("num") or "").strip()
+        field_priority_raw = (request.form.get("field_priority") or "").strip()
+        num_value = None
+        if num_raw:
+            try:
+                num_value = int(num_raw)
+            except ValueError:
+                flash(
+                    "锁定 num 必须填写纯数字，例如 3。不要填写“3号场”或多个编号。",
+                    "danger",
+                )
+                return redirect(
+                    url_for(
+                        "book_form",
+                        venue_id=venue_id,
+                        day=target_day,
+                        time_no=time_no,
+                        field_id=field_id or "",
+                        display_name=display_name or "",
+                    )
+                )
         force_relogin = request.form.get("force_relogin") == "on"
         note = (request.form.get("note") or "").strip()
 
@@ -761,7 +781,8 @@ def create_app() -> Flask:
             "field_id": field_id,
             "display_name": display_name,
             "code_name": code_name,
-            "num": int(num_raw) if num_raw else None,
+            "num": num_value,
+            "field_priority": field_priority_raw,
             "force_relogin": force_relogin,
             "note": note,
         }
@@ -780,7 +801,10 @@ def create_app() -> Flask:
             note=note,
         )
         job_manager.schedule_booking_pair(booking_job_id)
-        flash("任务已创建，系统已并发调度预取任务和抢场任务。", "success")
+        flash(
+            "任务已创建：系统会先尝试预取场次，并在开放日前后按计划执行抢场任务。",
+            "success",
+        )
         return redirect(url_for("tasks"))
 
     @app.get("/tasks")

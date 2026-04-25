@@ -5,7 +5,10 @@
   <div class="col-lg-7">
     <div class="panel-card shadow-sm">
       <div class="small text-uppercase text-secondary mb-2">Booking Task</div>
-      <h1 class="h4 fw-bold mb-3">创建预约任务</h1>
+      <h1 class="h4 fw-bold mb-2">创建预约任务</h1>
+      <p class="text-secondary small mb-3">
+        一个任务对应一个“目标日期 + 场馆 + 时段”。如果不锁定具体场地，系统会在该时段内自动尝试所有可用候选场地。
+      </p>
       <form method="post">
         <div class="row g-3">
           <div class="col-md-6">
@@ -15,36 +18,80 @@
           <div class="col-md-6">
             <label class="form-label">目标日期</label>
             <input class="form-control" type="date" name="target_day" value="{{ target_day }}" required>
+            <div class="form-text">
+              这里填写你实际要使用场地的日期。系统会根据该场馆的提前开放天数自动计算开放日。
+            </div>
           </div>
           <div class="col-md-6">
-            <label class="form-label">时段</label>
-            <input class="form-control" name="time_no" value="{{ time_no }}" placeholder="如 08:00-09:00" required>
+            <label class="form-label">目标时段</label>
+            <input class="form-control" name="time_no" value="{{ time_no }}" placeholder="例如 19:00-20:00" required>
+            <div class="form-text">
+              必须和场次矩阵中的时段文本一致。一个任务目前只对应一个时段。
+            </div>
           </div>
-          <div class="col-md-6">
-            <label class="form-label">锁定场地 ID（可空）</label>
-            <input class="form-control" name="field_id" value="{{ field_id }}">
-          </div>
-          <div class="col-md-6">
-            <label class="form-label">锁定展示名（可空）</label>
-            <input class="form-control" name="display_name" value="{{ display_name }}">
-          </div>
-          <div class="col-md-3">
-            <label class="form-label">锁定 code_name</label>
-            <input class="form-control" name="code_name" placeholder="可空">
-          </div>
-          <div class="col-md-3">
-            <label class="form-label">锁定 num</label>
-            <input class="form-control" name="num" placeholder="可空">
+          <div class="col-12">
+  <div class="alert alert-info mb-0">
+    <div class="fw-semibold mb-1">场地选择规则</div>
+    <div class="small">
+      如果下面四个“锁定场地”字段全部留空，系统会把该日期、该场馆、该时段下的所有可用场地作为候选队列，按顺序逐个尝试。
+      如果任意一个字段不为空，系统就会认为你只想抢这个具体场地。
+    </div>
+  </div>
+</div>
+
+<div class="col-md-6">
+  <label class="form-label">锁定场地 ID</label>
+  <input class="form-control" name="field_id" value="{{ field_id }}" placeholder="留空 = 不锁定具体场地">
+  <div class="form-text">
+    点击矩阵中的某个绿色格子进入本页时，这里通常会自动填入，表示只抢这一片场地。
+  </div>
+</div>
+
+<div class="col-md-6">
+  <label class="form-label">锁定展示名</label>
+  <input class="form-control" name="display_name" value="{{ display_name }}" placeholder="留空 = 不锁定具体场地">
+  <div class="form-text">
+    例如“1号场”“羽毛球3号场”等。若不确定，建议留空。
+  </div>
+</div>
+
+<div class="col-md-3">
+  <label class="form-label">锁定 code_name</label>
+  <input class="form-control" name="code_name" placeholder="留空">
+  <div class="form-text">
+    高级筛选项，一般不用填写。
+  </div>
+</div>
+
+<div class="col-md-3">
+  <label class="form-label">锁定 num</label>
+  <input class="form-control" name="num" placeholder="如 3；留空则不锁定">
+  <div class="form-text">
+    如果只想抢某个编号场地，可填写编号。
+  </div>
+</div>
+          <div class="col-12">
+            <label class="form-label">候选场地优先级</label>
+            <input class="form-control"
+                  name="field_priority"
+                  placeholder="例如：3,4,2,1；留空则按系统默认顺序">
+            <div class="form-text">
+              仅在不锁定具体场地时生效。填写场地编号，用英文逗号分隔。
+              例如填写 3,4,2,1 表示优先尝试 3 号场，再尝试 4 号场。
+            </div>
           </div>
           <div class="col-12">
             <div class="form-check">
               <input class="form-check-input" id="forceRelogin" type="checkbox" name="force_relogin">
-              <label class="form-check-label" for="forceRelogin">执行抢场前强制重登</label>
+              <label class="form-check-label" for="forceRelogin">执行抢场前强制刷新登录状态</label>
+            </div>
+            <div class="form-text">
+              建议在长期未使用系统或重要预约前勾选。若学校端触发短信验证码，后台任务无法自动完成短信验证，需要提前在页面完成登录刷新。
             </div>
           </div>
           <div class="col-12">
             <label class="form-label">备注</label>
-            <textarea class="form-control" rows="3" name="note" placeholder="写给自己看的说明"></textarea>
+            <textarea class="form-control" rows="3" name="note" placeholder="可填写用途、同行人、备选说明等，仅用于自己查看和后续排查"></textarea>
           </div>
         </div>
         <button class="btn btn-primary btn-lg mt-4">创建任务并调度</button>
@@ -53,17 +100,24 @@
   </div>
   <div class="col-lg-5">
     <div class="panel-card shadow-sm">
-      <h2 class="h6 fw-bold mb-3">设计说明</h2>
+      <h2 class="h6 fw-bold mb-3">任务执行说明</h2>
       <ul class="small text-secondary">
-        <li>不要求用户手填 advance_day，后端直接读取该场馆的 advanceday 来计算开放日。</li>
-        <li>会同时创建一个“Field 预取阶段”和一个“抢场阶段”的后台任务。</li>
-        <li>当前交付版把真实抢场运行时做成桥接层；只有你把缺失的原项目配置文件补齐后，才会真正调用网络预约。</li>
+        <li>系统会读取该场馆的提前开放天数，自动计算开放日，不需要手动填写 advance_day。</li>
+        <li>任务包含两个阶段：先预取目标日期的场次数据，再在开放日前后执行抢场。</li>
+        <li>抢场阶段会先校准学校服务器时间，并在正式提交前预先进入体育场馆应用，减少重复跳转耗时。</li>
+        <li>如果预取阶段没有拿到目标场次，系统会在开放窗口附近尝试强制刷新一次场次数据。</li>
+        <li>如果没有锁定具体场地，系统会在同一时段内按候选场地队列逐个尝试；如果锁定了具体场地，则只尝试该场地。</li>
       </ul>
     </div>
     {% if slot_preview %}
     <div class="panel-card shadow-sm mt-3">
-      <h2 class="h6 fw-bold mb-3">你点击的场次</h2>
-      <div class="small text-secondary">场地 {{ slot_preview.display_name }} / {{ slot_preview.time_no }}</div>
+      <h2 class="h6 fw-bold mb-3">你点击的具体场地</h2>
+      <div class="small text-secondary">
+        场地 {{ slot_preview.display_name }} / {{ slot_preview.time_no }}
+      </div>
+      <div class="small text-warning mt-2">
+        注意：从某个绿色格子进入本页时，系统会默认锁定这一片场地。若你希望“该时段任意场地都可以”，请清空左侧所有锁定场地字段。
+      </div>
       <div class="mt-2">
         <span class="tag">remain {{ slot_preview.remain }}</span>
         <span class="tag">field_status {{ slot_preview.field_status }}</span>

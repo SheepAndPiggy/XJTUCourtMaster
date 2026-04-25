@@ -30,7 +30,7 @@
 
     <div class="day-switcher d-flex flex-column gap-3">
       <form method="get" action="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="d-flex flex-wrap align-items-center gap-2">
-        <label for="dayPicker" class="small text-secondary">切换日期并获取场次</label>
+        <label for="dayPicker" class="small text-secondary">切换目标日期并尝试实时获取场次</label>
         <input id="dayPicker" type="date" name="day" value="{{ selected_day }}" class="form-control" style="max-width: 220px;">
         <input type="hidden" name="fetch" value="1">
         <button type="submit" class="btn btn-primary btn-sm">获取该日场次</button>
@@ -43,7 +43,9 @@
         {% endfor %}
       </div>
       {% else %}
-      <span class="text-secondary">当前数据库中还没有该场馆的历史场次数据；你可以直接选择日期并尝试获取。</span>
+      <span class="text-secondary">
+        当前数据库中还没有该场馆的历史场次数据。你可以选择目标日期并点击“获取该日场次”；如果当前不在允许获取窗口内，实时获取可能失败，但不影响你先创建预约任务。
+      </span>
       {% endif %}
     </div>
   </div>
@@ -61,6 +63,7 @@
     <thead>
       <tr>
         <th class="sticky-col">时间</th>
+        <th>本时段任意场地</th>
         {% for field_name in matrix.field_labels %}
         <th>{{ field_name }}</th>
         {% endfor %}
@@ -70,14 +73,23 @@
       {% for t in matrix.time_labels %}
       <tr>
         <th class="sticky-col">{{ t }}</th>
+        <td>
+          <a class="btn btn-sm btn-outline-primary"
+            href="{{ url_for('book_form', venue_id=venue.venue_id, day=selected_day, time_no=t) }}">
+            创建候选队列任务
+          </a>
+          <div class="small text-secondary mt-1">
+            不锁定具体场地
+          </div>
+        </td>
         {% for field_name in matrix.field_labels %}
           {% set cell = matrix.cell_map.get((t, field_name)) %}
           <td>
             {% if cell %}
               {% if cell.state == 'green' %}
               <a class="slot-box green" href="{{ url_for('book_form', venue_id=venue.venue_id, day=selected_day, time_no=t, field_id=cell.field_id, display_name=cell.display_name) }}">
-                <div class="slot-label">可预约</div>
-                <div class="slot-remain">剩余 {{ cell.remain }}</div>
+                <div class="slot-label">锁定此场地</div>
+                <div class="slot-remain">当前时段剩余 {{ cell.remain }}</div>
               </a>
 
               {% elif cell.state == 'blue' %}
@@ -115,6 +127,8 @@
   </table>
 </div>
 {% else %}
-<div class="empty-panel">当前日期没有可展示的场次矩阵；如当前处于允许时间窗口，可使用上方按钮尝试获取该日期场次。</div>
+<div class="empty-panel">
+  当前日期没有可展示的场次矩阵。你可以在上方选择日期并尝试获取该日场次；如果暂时无法实时获取，也可以先创建预约任务，系统会在抢场窗口附近尝试刷新一次目标日期场次。
+</div>
 {% endif %}
 {% endblock %}
