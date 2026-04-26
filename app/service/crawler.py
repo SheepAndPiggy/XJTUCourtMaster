@@ -807,7 +807,9 @@ class UserSessionManager:
 
         try:
             t0 = time.perf_counter()
-            response = session.post(Urls.PAY_URL, data=data, headers=headers)
+            response = session.post(
+                Urls.PAY_URL, data=data, headers=headers, timeout=(0.8, 2.0)
+            )
             timing["submit"] = time.perf_counter() - t0
         except RequestException:
             logger.error(

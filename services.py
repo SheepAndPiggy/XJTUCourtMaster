@@ -2016,9 +2016,9 @@ class LegacyBookingBridge:
             open_dt = now_local - timedelta(seconds=1)
             end_dt = now_local + timedelta(seconds=30)
         else:
-            start_dt = datetime.combine(open_day, time(8, 39, 50), tzinfo=tz)
+            start_dt = datetime.combine(open_day, time(8, 39, 52), tzinfo=tz)
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
-            end_dt = datetime.combine(open_day, time(8, 40, 30), tzinfo=tz)
+            end_dt = datetime.combine(open_day, time(8, 40, 10), tzinfo=tz)
 
         with self.runtime() as rt:
             self._ensure_login(
