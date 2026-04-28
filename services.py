@@ -1713,11 +1713,47 @@ class LegacyBookingBridge:
         )
         return any(marker in msg for marker in occupied_markers)
 
+    def _is_success_result(self, result: Optional[BookingResult]) -> bool:
+        """
+        判断“本账号已经抢到/订单已生成”。
+
+        原逻辑主要依赖 result == '1' 或 message == '未支付'，
+        但实际接口文案可能是“预约成功/预定成功/订单创建成功/待支付”。
+        更稳妥的判断顺序是：
+        1. result 为 1/true/success/ok；
+        2. 返回体里已经带 order_id 或 order.order_id；
+        3. 文案明确表示本账号成功或待支付。
+        """
+        if result is None:
+            return False
+
+        result_flag = str(result.result or "").strip().lower()
+        if result_flag in {"1", "true", "success", "ok"}:
+            return True
+
+        if result.order_id:
+            return True
+
+        if result.order is not None and getattr(result.order, "order_id", None):
+            return True
+
+        msg = self._result_message(result)
+        success_markers = (
+            "未支付",
+            "待支付",
+            "预约成功",
+            "预定成功",
+            "订单创建成功",
+            "下单成功",
+            "提交成功",
+        )
+        return any(marker in msg for marker in success_markers)
+
     def _is_terminal_result(self, result: Optional[BookingResult]) -> bool:
         if result is None:
             return False
 
-        if str(result.result) == "1":
+        if self._is_success_result(result):
             return True
 
         msg = self._result_message(result)
@@ -1746,10 +1782,7 @@ class LegacyBookingBridge:
 
         msg = self._result_message(result) or "无返回消息"
 
-        if str(result.result) == "1":
-            return "SUCCESS", msg
-
-        if "未支付" in msg:
+        if self._is_success_result(result):
             return "SUCCESS", msg
 
         if self._is_terminal_result(result):
@@ -1870,22 +1903,57 @@ class LegacyBookingBridge:
 
     @staticmethod
     def _parse_field_priority(payload: Dict[str, Any]) -> List[int]:
+        """
+        解析“候选场地优先级”。
+
+        兼容：
+        - 3,4,2,1
+        - 3，4，2，1
+        - 3号场,4号场
+        """
         raw = str(payload.get("field_priority") or "").strip()
         if not raw:
             return []
 
         result: List[int] = []
+        seen: set[int] = set()
         for item in raw.replace("，", ",").split(","):
             item = item.strip()
             if not item:
                 continue
 
-            try:
-                result.append(int(item))
-            except ValueError:
+            m = re.search(r"\d+", item)
+            if not m:
                 continue
 
+            num = int(m.group())
+            if num not in seen:
+                result.append(num)
+                seen.add(num)
+
         return result
+
+    @staticmethod
+    def _field_candidate_num(field: Field) -> Optional[int]:
+        """
+        提取候选场地编号。
+
+        很多接口数据里 Field.num 可能为空；如果只按 f.num 排序，
+        用户填写的 field_priority 会看起来“失效”。这里按以下顺序兜底：
+        num -> display_name -> code_name -> field_id 中的第一个数字。
+        """
+        if field.num is not None:
+            try:
+                return int(field.num)
+            except (TypeError, ValueError):
+                pass
+
+        for val in (field.display_name, field.code_name, field.field_id):
+            m = re.search(r"\d+", str(val or ""))
+            if m:
+                return int(m.group())
+
+        return None
 
     @staticmethod
     def _has_specific_field_selector(payload: Dict[str, Any]) -> bool:
@@ -1959,15 +2027,18 @@ class LegacyBookingBridge:
             priority_index = {num: idx for idx, num in enumerate(priority)}
 
             def sort_key(f: Field):
-                try:
-                    field_num = int(f.num)
-                except (TypeError, ValueError):
-                    field_num = None
+                field_num = self._field_candidate_num(f)
 
                 if field_num in priority_index:
-                    return (0, priority_index[field_num])
+                    return (
+                        0,
+                        priority_index[field_num],
+                        field_num or 9999,
+                        str(f.field_id),
+                    )
 
-                return (1, 9999)
+                # 未写入优先级的场地排在后面，但仍保持可解释的自然编号顺序。
+                return (1, field_num or 9999, str(f.field_id))
 
             candidates = sorted(candidates, key=sort_key)
 
@@ -2052,6 +2123,9 @@ class LegacyBookingBridge:
             last_result: Optional[BookingResult] = None
             excluded_stock_ids: set[int] = set()
             candidate_fields: List[Field] = []
+            # 某个候选场地如果返回“非终止、非占用、非登录过期”的未知结果，
+            # 不要无限卡死，但也不要因为一次验证码/网络异常就直接跳过。
+            unknown_retry_count: Dict[int, int] = {}
             field_refresh_done = False
             relogin_done = False
 
@@ -2112,9 +2186,13 @@ class LegacyBookingBridge:
                     _time.sleep(self._next_booking_wait_seconds(now_dt, open_dt))
                     continue
 
-                target_field = candidate_fields.pop(0)
+                # 先“查看”队首候选，不要一上来 pop。
+                # 只有在确认该场地已被占用/不可用时，才从候选队列移除；
+                # 如果是验证码失败、网络异常或未识别返回，应保留当前候选，避免误跳到下一个场地。
+                target_field = candidate_fields[0]
                 stock_id = self._field_stock_id(target_field)
                 if stock_id is None:
+                    candidate_fields.pop(0)
                     continue
 
                 attempt += 1
@@ -2156,8 +2234,7 @@ class LegacyBookingBridge:
                         except Exception:
                             pass
 
-                        # 这次失败来自登录态，不代表该场地不可用，放回队列最前面再试一次。
-                        candidate_fields.insert(0, target_field)
+                        # 这次失败来自登录态，不代表该场地不可用；当前候选未从队列移除，直接重试。
                         continue
 
                     except Exception as exc:
@@ -2174,6 +2251,7 @@ class LegacyBookingBridge:
                 if self._is_occupied_result(result) and not specified_field:
                     # 没有指定具体场地时，某一片场地被占用不应终止任务，直接切换候选队列。
                     excluded_stock_ids.add(stock_id)
+                    candidate_fields.pop(0)
                     continue
 
                 if self._is_terminal_result(result):
@@ -2194,6 +2272,20 @@ class LegacyBookingBridge:
                             "stock_id": stock_id,
                         },
                     }
+
+                if result is None:
+                    # 验证码失败、网络异常或 JSON 解析失败，不代表当前场地不可用，保留队首重试。
+                    import time as _time
+
+                    _time.sleep(self._next_booking_wait_seconds(_server_now(), open_dt))
+                    continue
+
+                # 走到这里说明接口有返回，但既不是成功/待支付，也不是明确占用。
+                # 非锁定场地模式下，为避免被单个异常文案卡死，对同一 stock 最多保留重试 1 次，
+                # 再切到下一个候选。锁定具体场地时则持续重试到窗口结束。
+                unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
+                if not specified_field and unknown_retry_count[stock_id] > 1:
+                    candidate_fields.pop(0)
 
                 import time as _time
 
