@@ -1,18 +1,21 @@
 """
 验证码处理算法实现
 """
-import json
-import sqlite3
+
 import base64
+import json
 import math
 import random
-from typing import List, Dict, Optional
+import sqlite3
+from typing import Dict, List, Optional
 
-import requests
-import numpy as np
 import cv2
+import numpy as np
+import requests
 
 from app import logger_set_up
+from app.config.env import env_path
+from app.config.sys_config import Urls
 
 logger = logger_set_up(__name__)
 
@@ -30,12 +33,12 @@ class CaptchaDatabase:
 
     @staticmethod
     def get_captcha_data():
-        response = requests.get("http://202.117.17.144:8080/gen")
+        response = requests.get(Urls.CAPTCHA_URL.value)
         result = response.json()
         return result
 
     @staticmethod
-    def init_db(db_path: str = "captchas.data"):
+    def init_db(db_path: str = env_path("CAPTCHA_DB_PATH", "captchas.data")):
         sql = """
         CREATE TABLE IF NOT EXISTS captchas (
           id TEXT PRIMARY KEY,
@@ -81,7 +84,9 @@ class CaptchaDatabase:
         return row
 
     @classmethod
-    def insert_many(cls, items: list, db_path: str = "captchas.data"):
+    def insert_many(
+        cls, items: list, db_path: str = env_path("CAPTCHA_DB_PATH", "captchas.data")
+    ):
         """
         批量插入；当 id 冲突时不插入（忽略）。
         """
@@ -105,7 +110,7 @@ class CaptchaDatabase:
             conn.close()
 
     @staticmethod
-    def load_many(db_path: str = "captchas.data"):
+    def load_many(db_path: str = env_path("CAPTCHA_DB_PATH", "captchas.data")):
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
         try:
@@ -166,7 +171,7 @@ class CaptchaLoader:
         coords = np.column_stack(np.where(mask))
         y_min, x_min = coords.min(axis=0)
         y_max, x_max = coords.max(axis=0)
-        sl = sl[y_min:y_max + 1, x_min:x_max + 1]
+        sl = sl[y_min : y_max + 1, x_min : x_max + 1]
 
         bg = cls.features(bg)
         sl = cls.features(sl)
@@ -197,8 +202,9 @@ class CaptchaHandler(object):
         self.slider_image_width = captcha_json_data["sliderImageWidth"]
         self.slider_image_height = captcha_json_data["sliderImageHeight"]
 
-        self.bx, self.hx = CaptchaLoader.find_slider_pos(captcha_json_data["backgroundImage"],
-                                                             captcha_json_data["sliderImage"])
+        self.bx, self.hx = CaptchaLoader.find_slider_pos(
+            captcha_json_data["backgroundImage"], captcha_json_data["sliderImage"]
+        )
 
     def get_track_old(self):
         logger.warning("⚠️警告！此方法已经弃用")
@@ -210,8 +216,12 @@ class CaptchaHandler(object):
         current_x = 0  # 设置滑动起始位置
         current_v = 0  # 设置初始速度
         current_t = random.randint(1000, 2500)  # 设置滑动起始时间
-        low_speed_threshold = distance * random.uniform(3 / 4, 4 / 5)  # 开始减速的距离阈值
-        start_sep_time = random.randint(50, 100)  # 设置开始的间隔时间，模拟人手开始滑动的慢速
+        low_speed_threshold = distance * random.uniform(
+            3 / 4, 4 / 5
+        )  # 开始减速的距离阈值
+        start_sep_time = random.randint(
+            50, 100
+        )  # 设置开始的间隔时间，模拟人手开始滑动的慢速
         current_sep_time = random.randint(10, 30)  # 设置滑动过程的间隔时间
         end_sep_time = random.randint(5, 10)  # 设置结束的间隔时间
 
@@ -229,10 +239,14 @@ class CaptchaHandler(object):
             else:
                 a = random.uniform(-2000, -1500)  # 设置减速阶段加速度
             current_t += sep_time
-            current_x += 1 / 2 * a * (sep_time / 1000) ** 2 + current_v * (sep_time / 1000)
+            current_x += 1 / 2 * a * (sep_time / 1000) ** 2 + current_v * (
+                sep_time / 1000
+            )
             current_v += a * sep_time / 1000
             track.append({"x": int(current_x), "y": 0, "type": "move", "t": current_t})
-        track.append({"x": int(current_x), "y": 0, "type": "up", "t": current_t + end_sep_time})
+        track.append(
+            {"x": int(current_x), "y": 0, "type": "up", "t": current_t + end_sep_time}
+        )
         return track
 
     @staticmethod
@@ -247,14 +261,14 @@ class CaptchaHandler(object):
         return max(lo, min(hi, v))
 
     def generate_drag_track(
-            self,
-            target_x: float,
-            source_width: float,
-            display_width: float = 260.0,
-            total_time_ms: Optional[int] = None,
-            sample_interval_ms: tuple[int, int] = (12, 22),
-            y_amplitude: float = 1.5,
-            seed: Optional[int] = None,
+        self,
+        target_x: float,
+        source_width: float,
+        display_width: float = 260.0,
+        total_time_ms: Optional[int] = None,
+        sample_interval_ms: tuple[int, int] = (12, 22),
+        y_amplitude: float = 1.5,
+        seed: Optional[int] = None,
     ) -> List[Dict[str, int | str]]:
         """
         通用拖拽轨迹生成函数（课程实验版）
@@ -377,7 +391,7 @@ class CaptchaHandler(object):
         )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     database = CaptchaDatabase()
     for pos, i in enumerate(database.load_many("../../data/captcha.db")):
         print(list(i))

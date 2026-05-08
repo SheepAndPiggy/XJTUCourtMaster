@@ -1,0 +1,82 @@
+{% if current_user_key %}
+<button
+  class="btn btn-dark ai-assistant-launch shadow"
+  type="button"
+  data-bs-toggle="offcanvas"
+  data-bs-target="#aiAssistantPanel"
+  aria-controls="aiAssistantPanel">
+  <i class="bi bi-robot me-2"></i>
+  {{ '管理员 AI' if is_admin else 'AI 助手' }}
+</button>
+
+<div
+  class="offcanvas offcanvas-end ai-assistant-panel"
+  tabindex="-1"
+  id="aiAssistantPanel"
+  aria-labelledby="aiAssistantPanelLabel"
+  data-session-url="{{ url_for('ai_assistant.ai_session') }}"
+  data-history-url="{{ url_for('ai_assistant.ai_history') }}"
+  data-chat-url="{{ url_for('ai_assistant.ai_chat') }}"
+  data-clear-url="{{ url_for('ai_assistant.ai_clear') }}"
+  data-role="{{ 'admin' if is_admin else 'user' }}"
+  data-current-user="{{ current_user_key }}"
+  data-ai-enabled="{{ '1' if ai_enabled else '0' }}"
+  data-ai-disabled-reason="{{ ai_disabled_reason or '' }}">
+  <div class="offcanvas-header border-bottom">
+    <div>
+      <h5 class="offcanvas-title mb-1" id="aiAssistantPanelLabel">
+        <i class="bi bi-stars me-2"></i>{{ '管理员 AI 助手' if is_admin else '预约 AI 助手' }}
+      </h5>
+      <div class="small text-secondary">
+        当前身份：{{ '管理员' if is_admin else '普通用户' }} ｜ 当前账号：{{ current_user_key }}
+      </div>
+    </div>
+    <button type="button" class="btn-close" data-bs-dismiss="offcanvas" aria-label="关闭"></button>
+  </div>
+
+  <div class="offcanvas-body d-flex flex-column p-0">
+    <div class="ai-assistant-toolbar border-bottom px-3 py-2 d-flex justify-content-between align-items-center gap-2">
+      <div class="small text-secondary" id="aiAssistantStatus">准备就绪</div>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="aiAssistantClearBtn">
+        <i class="bi bi-trash3 me-1"></i>清空会话
+      </button>
+    </div>
+
+    <div class="ai-assistant-suggestions px-3 py-3 border-bottom" id="aiAssistantSuggestions">
+      {% if is_admin %}
+      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我分析最近 7 天失败任务的高频原因</button>
+      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">列出任务最多的前 10 个用户</button>
+      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">为 user1,user2 从 2026-05-10 起连续 3 天预约 18:00-19:00 的 2 号场馆</button>
+      {% else %}
+      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我概括一下我最近的任务情况</button>
+      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我分析为什么我最近老抢不到场</button>
+      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我创建一个新的预约任务</button>
+      {% endif %}
+    </div>
+
+    <div class="ai-assistant-messages flex-grow-1 px-3 py-3" id="aiAssistantMessages">
+      <div class="ai-bubble ai-bubble-assistant">
+        你好，我已经接入了当前账号可访问的数据库内容和系统说明文档。你可以直接问我场馆、任务、日志、成功预约记录，
+        也可以直接让我创建、取消、立即执行任务。
+      </div>
+    </div>
+
+    <form class="ai-assistant-form border-top p-3" id="aiAssistantForm">
+      <div class="mb-2">
+        <textarea
+          class="form-control"
+          id="aiAssistantInput"
+          rows="3"
+          placeholder="输入你的问题，例如：帮我分析最近失败最多的原因；或：帮我在 2 号场馆创建 2026-05-12 18:00-19:00 的预约任务。"
+          required></textarea>
+      </div>
+      <div class="d-flex justify-content-between align-items-center gap-2">
+        <div class="small text-secondary">Enter 发送，Shift + Enter 换行</div>
+        <button type="submit" class="btn btn-dark" id="aiAssistantSendBtn">
+          <i class="bi bi-send me-1"></i>发送
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endif %}

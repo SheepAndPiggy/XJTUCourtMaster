@@ -16,6 +16,7 @@ from apscheduler.triggers.date import DateTrigger
 from requests import RequestException
 
 from app import logger_set_up
+from app.config.env import env_str
 
 from .config.sys_config import Urls
 from .data.data import BookingResult, Field, Venue
@@ -117,7 +118,7 @@ class CourtTaskScheduler:
         self,
         manager: UserSessionManager,
         *,
-        tz_name: str = "Asia/Shanghai",
+        tz_name: str = env_str("TZ_NAME", "Asia/Shanghai"),
         cleanup_hour: int = 0,
         cleanup_minute: int = 5,
         cleanup_second: int = 0,

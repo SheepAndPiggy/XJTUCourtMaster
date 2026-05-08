@@ -2,19 +2,20 @@
 一些常用的工具函数
 """
 
-import os
 import base64
+import os
 import secrets
 import string
-
-import requests
-from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.backends import default_backend
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from app.config.sys_config import Urls
+import requests
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
 from app import logger_set_up
+from app.config.env import env_int, env_path
+from app.config.sys_config import Urls
 from app.service.captcha import CaptchaDatabase, CaptchaLoader
 
 logger = logger_set_up(__name__)
@@ -32,17 +33,19 @@ def get_public_key():
     return public_key_pem
 
 
-def encrypt_with_rsa(user_data: str, save_path = None):
+def encrypt_with_rsa(user_data: str, save_path=None):
     """
     对用户名和密码使用公钥进行加密
     :param user_data: 待加密的用户名或者密码
     :return: 加密后的字符串
     """
     if save_path is None:
-        save_path = "data/public_key.txt"
+        save_path = env_path("XJTU_PUBLIC_KEY_PATH", "data/public_key.txt")
+
+    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
 
     if os.path.exists(save_path):
-        with open("data/public_key.txt", "rb") as file:
+        with open(save_path, "rb") as file:
             public_key_pem = file.read()
     else:
         public_key_pem = get_public_key()
@@ -51,13 +54,9 @@ def encrypt_with_rsa(user_data: str, save_path = None):
         logger.info(f"✅成功保存XJTU APP公钥至{save_path}")
 
     public_key = serialization.load_pem_public_key(
-        public_key_pem,
-        backend=default_backend()
+        public_key_pem, backend=default_backend()
     )
-    encrypted = public_key.encrypt(
-        user_data.encode("utf-8"),
-        padding.PKCS1v15()
-    )
+    encrypted = public_key.encrypt(user_data.encode("utf-8"), padding.PKCS1v15())
     return "__RSA__" + base64.b64encode(encrypted).decode("utf-8")
 
 
@@ -76,11 +75,13 @@ def gen_device_id(length: int = 24) -> str:
     return first + s[1:]
 
 
-def download_captcha(num=100, db_path="data/captcha.db", show=False):
+def download_captcha(num=100, db_path=None, show=False):
+    if db_path is None:
+        db_path = env_path("CAPTCHA_DB_PATH", "data/captcha.db")
     d = CaptchaDatabase()
     items = range(num)
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=env_int("CAPTCHA_FETCH_WORKERS", 8)) as ex:
         results = list(ex.map(lambda i: d.get_captcha_data(), items))
     d.insert_many(results, db_path=db_path)
 

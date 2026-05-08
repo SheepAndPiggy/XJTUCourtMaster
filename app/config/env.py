@@ -1,0 +1,111 @@
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+DEFAULT_BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+def env_str(name: str, default: Optional[str] = None) -> Optional[str]:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value != "" else default
+
+
+def env_int(name: str, default: int) -> int:
+    value = env_str(name)
+    if value is None:
+        return int(default)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"环境变量 {name} 必须是整数，当前值={value!r}") from exc
+
+
+def env_float(name: str, default: float) -> float:
+    value = env_str(name)
+    if value is None:
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"环境变量 {name} 必须是数字，当前值={value!r}") from exc
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    value = env_str(name)
+    if value is None:
+        return bool(default)
+    return value.lower() in {"1", "true", "yes", "y", "on"}
+
+
+def env_path(name: str, default: str | Path) -> str:
+    raw = env_str(name, str(default))
+    return str(Path(raw).expanduser())
+
+
+def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
+    base_path = Path(base_dir or DEFAULT_BASE_DIR).resolve()
+    data_dir = base_path / "data"
+
+    xjtu_login_host = env_str("XJTU_LOGIN_HOST", "https://login.xjtu.edu.cn")
+    xjtu_org_host = env_str("XJTU_ORG_HOST", "http://org.xjtu.edu.cn")
+    xjtu_app_host = env_str("XJTU_APP_HOST", "http://202.117.17.144:8080")
+
+    return {
+        "SECRET_KEY": env_str("SECRET_KEY", "change-me-in-production"),
+        "ADMIN_USERNAME": env_str("ADMIN_USERNAME", "admin"),
+        "ADMIN_PASSWORD": env_str("ADMIN_PASSWORD", "admin"),
+        "TZ_NAME": env_str("TZ_NAME", "Asia/Shanghai"),
+        "DB_HOST": env_str("DB_HOST", "127.0.0.1"),
+        "DB_PORT": env_int("DB_PORT", 3306),
+        "DB_USER": env_str("DB_USER", "root"),
+        "DB_PASSWORD": env_str("DB_PASSWORD", "admin"),
+        "DB_NAME": env_str("DB_NAME", "xjtu_court_credict"),
+        "AUTO_IMPORT_XLSX": env_bool("AUTO_IMPORT_XLSX", False),
+        "VENUE_XLSX": env_path("VENUE_XLSX", data_dir / "venue.xlsx"),
+        "FIELD_XLSX": env_path("FIELD_XLSX", data_dir / "field.xlsx"),
+        "SCHEDULER_WORKERS": env_int("SCHEDULER_WORKERS", 12),
+        "APP_HOST": env_str("APP_HOST", "0.0.0.0"),
+        "PORT": env_int("PORT", 5000),
+        "FLASK_DEBUG": env_bool("FLASK_DEBUG", False),
+        "XJTU_LOGIN_HOST": xjtu_login_host,
+        "XJTU_ORG_HOST": xjtu_org_host,
+        "XJTU_APP_HOST": xjtu_app_host,
+        "XJTU_IMAGE_PREFIX": env_str(
+            "XJTU_IMAGE_PREFIX",
+            f"{xjtu_app_host.rstrip('/')}/web/upload/image",
+        ),
+        "XJTU_PUBLIC_KEY_PATH": env_path(
+            "XJTU_PUBLIC_KEY_PATH",
+            data_dir / "public_key.txt",
+        ),
+        "CAPTCHA_DB_PATH": env_path(
+            "CAPTCHA_DB_PATH",
+            data_dir / "captchas.data",
+        ),
+        "CAPTCHA_FETCH_WORKERS": env_int("CAPTCHA_FETCH_WORKERS", 8),
+        "COURT_CLIENT_USER_AGENT": env_str(
+            "COURT_CLIENT_USER_AGENT",
+            "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
+        ),
+        "COURT_DEFAULT_TIMEOUT": env_float("COURT_DEFAULT_TIMEOUT", 10.0),
+        "COURT_REQUEST_RETRIES": env_int("COURT_REQUEST_RETRIES", 5),
+        "COURT_REQUEST_BACKOFF": env_float("COURT_REQUEST_BACKOFF", 0.3),
+        "COURT_VERIFY_SSL": env_bool("COURT_VERIFY_SSL", True),
+        "COURT_CLIENT_APP_ID": env_str("COURT_CLIENT_APP_ID", "com.supwisdom.xjtu"),
+        "COURT_BOOKING_APP_ID": env_int("COURT_BOOKING_APP_ID", 1659),
+        "COURT_X_REQUESTED_WITH": env_str(
+            "COURT_X_REQUESTED_WITH",
+            env_str("COURT_CLIENT_APP_ID", "com.supwisdom.xjtu"),
+        ),
+        "COURT_REDIRECT_URI": env_str(
+            "COURT_REDIRECT_URI",
+            f"{xjtu_app_host.rstrip('/')}/web/cas/oauth2url.html",
+        ),
+        "COURT_PAY_TOKEN_SUFFIX": env_str(
+            "COURT_PAY_TOKEN_SUFFIX",
+            "synjoneshttp://202.117.17.144:8071",
+        ),
+    }

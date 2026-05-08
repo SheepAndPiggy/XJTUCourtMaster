@@ -1,4 +1,5 @@
 # virtual env
+.env
 .venv/
 
 # python cache

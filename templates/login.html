@@ -139,7 +139,7 @@
           <div class="input-glow-wrap">
             <i class="bi bi-person-circle input-icon"></i>
             <input class="form-control form-control-lg input-rich" type="text" name="username"
-                   value="{{ username or '' }}" placeholder="普通用户账号或 admin" required>
+                   value="{{ username or '' }}" placeholder="普通用户账号或 {{ admin_username }}" required>
           </div>
         </div>
 
@@ -158,7 +158,7 @@
         <div class="login-tip-list mt-4">
           <div class="login-tip-item">
             <i class="bi bi-check-circle-fill"></i>
-            <span>管理员账号固定为 <code>admin</code></span>
+            <span>管理员账号为 <code>{{ admin_username }}</code></span>
           </div>
           <div class="login-tip-item">
             <i class="bi bi-check-circle-fill"></i>

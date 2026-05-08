@@ -17,8 +17,12 @@ from flask import (
     url_for,
 )
 
+from app.config.env import build_app_config
 from app.service.crawler import MFARequiredError, UserSession
 from app.service.utils import gen_device_id
+from llm_model.config import DeepSeekConfig
+from llm_model.router import register_ai_routes
+from llm_model.tools import create_openai_client
 from services import (
     BackgroundJobManager,
     Database,
@@ -41,19 +45,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 def create_app() -> Flask:
     app = Flask(__name__)
-    app.config["SECRET_KEY"] = "change-me-in-production"
-    app.config["ADMIN_USERNAME"] = "admin"
-    app.config["ADMIN_PASSWORD"] = "admin"
-    app.config["TZ_NAME"] = "Asia/Shanghai"
-
-    app.config["DB_HOST"] = "127.0.0.1"
-    app.config["DB_PORT"] = 3306
-    app.config["DB_USER"] = "root"
-    app.config["DB_PASSWORD"] = "admin"
-    app.config["DB_NAME"] = "xjtu_court_credict"
-
-    app.config["AUTO_IMPORT_XLSX"] = False
-    app.config["SCHEDULER_WORKERS"] = 12
+    app.config.update(build_app_config(BASE_DIR))
 
     ensure_app_tables(app.config)
     if app.config["AUTO_IMPORT_XLSX"]:
@@ -67,6 +59,48 @@ def create_app() -> Flask:
         bridge=LegacyBookingBridge(base_dir=BASE_DIR),
     )
     app.extensions["job_manager"] = job_manager
+
+    try:
+        ai_config = DeepSeekConfig.from_env()
+        ai_client = create_openai_client(ai_config)
+        app.extensions["ai_enabled"] = True
+        app.extensions["ai_config"] = ai_config
+        app.extensions["ai_client"] = ai_client
+        app.logger.info("DeepSeek AI assistant enabled.")
+    except Exception as exc:
+        app.extensions["ai_enabled"] = False
+        app.extensions["ai_disabled_reason"] = str(exc)
+        app.logger.warning(f"DeepSeek AI assistant disabled: {exc}")
+
+    def _ensure_venue_catalog(user_key: str, *, force: bool = False) -> None:
+        if not user_key:
+            return
+
+        # 管理员不需要拉体育场馆目录
+        if session.get("is_admin"):
+            return
+
+        try:
+            count = g.db.count_venues()
+        except Exception as e:
+            app.logger.warning(f"统计 venue 表失败，尝试直接补齐场馆目录：{e}")
+            count = 0
+
+        if count > 0 and not force:
+            return
+
+        try:
+            result = job_manager.bridge.fetch_venues(user_key, force_relogin=False)
+            if result.get("ok"):
+                app.logger.info(
+                    f"已自动补齐场馆目录：count={result.get('count', 0)} user={user_key}"
+                )
+            else:
+                app.logger.warning(
+                    f"自动补齐场馆目录失败：{result.get('message', '未知原因')}"
+                )
+        except Exception as e:
+            app.logger.warning(f"自动补齐场馆目录异常：{e}")
 
     def _is_ajax_request() -> bool:
         return request.headers.get("X-Requested-With") == "XMLHttpRequest"
@@ -90,6 +124,9 @@ def create_app() -> Flask:
             "current_user_key": session.get("user_key"),
             "is_admin": session.get("is_admin", False),
             "today_str": date.today().isoformat(),
+            "admin_username": app.config["ADMIN_USERNAME"],
+            "ai_enabled": app.extensions.get("ai_enabled", False),
+            "ai_disabled_reason": app.extensions.get("ai_disabled_reason", ""),
         }
 
     def login_required(fn):
@@ -332,6 +369,12 @@ def create_app() -> Flask:
                 session.clear()
                 session["user_key"] = username
                 session["is_admin"] = False
+
+                try:
+                    _ensure_venue_catalog(username)
+                except Exception:
+                    pass
+
                 flash("登录成功。", "success")
                 return redirect(next_url or url_for("home"))
 
@@ -355,6 +398,12 @@ def create_app() -> Flask:
                 session.clear()
                 session["user_key"] = username
                 session["is_admin"] = False
+
+                try:
+                    _ensure_venue_catalog(username)
+                except Exception:
+                    pass
+
                 flash("首次登录成功，已保存登录凭证。", "success")
                 return redirect(next_url or url_for("home"))
 
@@ -893,6 +942,8 @@ def create_app() -> Flask:
         flash(f"{username} 的允许登录状态已切换。", "success")
         return redirect(url_for("admin_allowlist"))
 
+    register_ai_routes(app, base_dir=BASE_DIR)
+
     @app.errorhandler(403)
     def forbidden(e):
         return (
@@ -912,8 +963,8 @@ app = create_app()
 
 if __name__ == "__main__":
     app.run(
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", "5000")),
-        debug=True,
+        host=app.config["APP_HOST"],
+        port=int(app.config["PORT"]),
+        debug=bool(app.config["FLASK_DEBUG"]),
         use_reloader=False,
     )

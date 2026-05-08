@@ -4,11 +4,13 @@
 
 import enum
 
+from app.config.env import env_str
+
 
 class Urls(str, enum.Enum):
-    _LOGIN_HOST = "https://login.xjtu.edu.cn"
-    _ORG_HOST = "http://org.xjtu.edu.cn"
-    _APP_HOST = "http://202.117.17.144:8080"
+    _LOGIN_HOST = env_str("XJTU_LOGIN_HOST", "https://login.xjtu.edu.cn")
+    _ORG_HOST = env_str("XJTU_ORG_HOST", "http://org.xjtu.edu.cn")
+    _APP_HOST = env_str("XJTU_APP_HOST", "http://202.117.17.144:8080")
 
     # 获取客户端公钥的网址（防止公钥改变，虽然一般不会）
     PUBLIC_KEY_URL = f"{_LOGIN_HOST}/token/jwt/publicKey"
@@ -40,4 +42,3 @@ class Urls(str, enum.Enum):
     IF_LOGIN_URL = f"{_LOGIN_HOST}/token/login/userOnlineDetect"
     # 获取学校服务器时间
     TIME_URL = f"{_APP_HOST}/web/index.html"
-

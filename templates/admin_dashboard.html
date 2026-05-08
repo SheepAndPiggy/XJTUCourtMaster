@@ -110,7 +110,7 @@
 
           <td>
             <div class="d-flex gap-2 flex-wrap">
-              {% if row.username != 'admin' %}
+              {% if row.username != admin_username %}
               <form method="post"
                     action="{{ url_for('admin_impersonate_user', username=row.username) }}"
                     onsubmit="return confirm('确定要切换到用户 {{ row.username }} 的视角吗？');">

@@ -316,8 +316,7 @@ class Database:
         return f"{s[:head]}...{s[-tail:]}"
 
     def list_users_for_admin(self) -> List[Dict[str, Any]]:
-        rows = self._fetchall(
-            """
+        rows = self._fetchall("""
             SELECT
                 u.username,
                 u.device_id,
@@ -378,8 +377,7 @@ class Database:
                 ON b.user_key = u.username
 
             ORDER BY u.username ASC
-            """
-        )
+            """)
 
         for row in rows:
             row["allowed_enabled"] = bool(int(row.get("allowed_enabled") or 0))
@@ -391,8 +389,7 @@ class Database:
         return rows
 
     def list_users_with_booked_slot_summary(self) -> List[Dict[str, Any]]:
-        rows = self._fetchall(
-            """
+        rows = self._fetchall("""
             SELECT
                 s.user_key AS username,
                 COALESCE(a.note, '') AS user_note,
@@ -402,8 +399,7 @@ class Database:
             LEFT JOIN allowed_site_user a ON a.username = s.user_key
             GROUP BY s.user_key, a.note
             ORDER BY s.user_key ASC
-            """
-        )
+            """)
         for row in rows:
             row["booked_count"] = int(row.get("booked_count") or 0)
         return rows
@@ -839,13 +835,11 @@ class Database:
         return rows
 
     def list_pending_jobs_for_reschedule(self) -> List[Dict[str, Any]]:
-        rows = self._fetchall(
-            """
+        rows = self._fetchall("""
             SELECT * FROM booking_job
             WHERE status IN ('SCHEDULED', 'PREPARED', 'PREPARING', 'BOOKING')
             ORDER BY booking_run_at ASC, job_id ASC
-            """
-        )
+            """)
         for row in rows:
             if row.get("payload_json"):
                 try:
@@ -881,6 +875,10 @@ class Database:
             """,
             (status, message, job_id),
         )
+
+    def count_venues(self) -> int:
+        row = self._fetchone("SELECT COUNT(*) AS c FROM venue")
+        return int((row or {}).get("c") or 0)
 
     def add_job_log(
         self,
@@ -1176,6 +1174,52 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 KEY idx_pending_mfa_expire (expire_at),
                 KEY idx_pending_mfa_user (username),
                 KEY idx_pending_mfa_purpose (purpose)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ai_chat_session (
+                session_id       VARCHAR(128) NOT NULL,
+                owner_user_key   VARCHAR(128) NOT NULL,
+                owner_role       VARCHAR(16) NOT NULL,
+                title            VARCHAR(255) NULL,
+                created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (session_id),
+                KEY idx_ai_session_owner (owner_user_key, owner_role),
+                KEY idx_ai_session_updated (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ai_chat_message (
+                message_id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                session_id         VARCHAR(128) NOT NULL,
+                role               VARCHAR(16) NOT NULL,
+                content            LONGTEXT NULL,
+                reasoning_content  LONGTEXT NULL,
+                tool_calls_json    LONGTEXT NULL,
+                tool_call_id       VARCHAR(128) NULL,
+                created_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (message_id),
+                KEY idx_ai_message_session (session_id),
+                KEY idx_ai_message_role (role)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS ai_tool_audit_log (
+                audit_id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                session_id       VARCHAR(128) NOT NULL,
+                user_key         VARCHAR(128) NOT NULL,
+                role_type        VARCHAR(16) NOT NULL,
+                tool_name        VARCHAR(128) NOT NULL,
+                arguments_json   LONGTEXT NULL,
+                result_json      LONGTEXT NULL,
+                ok               TINYINT NOT NULL DEFAULT 1,
+                error_message    VARCHAR(255) NULL,
+                created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (audit_id),
+                KEY idx_ai_audit_session (session_id),
+                KEY idx_ai_audit_user (user_key),
+                KEY idx_ai_audit_tool (tool_name)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
         ]
@@ -1936,11 +1980,9 @@ class LegacyBookingBridge:
     @staticmethod
     def _field_candidate_num(field: Field) -> Optional[int]:
         """
-        提取候选场地编号。
-
-        很多接口数据里 Field.num 可能为空；如果只按 f.num 排序，
-        用户填写的 field_priority 会看起来“失效”。这里按以下顺序兜底：
-        num -> display_name -> code_name -> field_id 中的第一个数字。
+        只从真正可能表示“场地编号”的字段里取编号：
+        num -> display_name -> code_name
+        不再从 field_id 猜编号，避免主键数字误伤优先级匹配。
         """
         if field.num is not None:
             try:
@@ -1948,7 +1990,7 @@ class LegacyBookingBridge:
             except (TypeError, ValueError):
                 pass
 
-        for val in (field.display_name, field.code_name, field.field_id):
+        for val in (field.display_name, field.code_name):
             m = re.search(r"\d+", str(val or ""))
             if m:
                 return int(m.group())
@@ -2026,21 +2068,23 @@ class LegacyBookingBridge:
         if priority:
             priority_index = {num: idx for idx, num in enumerate(priority)}
 
-            def sort_key(f: Field):
+            grouped: Dict[int, List[Field]] = {}
+            rest: List[Field] = []
+
+            for f in candidates:
                 field_num = self._field_candidate_num(f)
+                idx = priority_index.get(field_num)
+                if idx is None:
+                    rest.append(f)
+                else:
+                    grouped.setdefault(idx, []).append(f)
 
-                if field_num in priority_index:
-                    return (
-                        0,
-                        priority_index[field_num],
-                        field_num or 9999,
-                        str(f.field_id),
-                    )
+            ordered: List[Field] = []
+            for idx in range(len(priority)):
+                ordered.extend(grouped.get(idx, []))
 
-                # 未写入优先级的场地排在后面，但仍保持可解释的自然编号顺序。
-                return (1, field_num or 9999, str(f.field_id))
-
-            candidates = sorted(candidates, key=sort_key)
+            ordered.extend(rest)
+            candidates = ordered
 
         return candidates
 

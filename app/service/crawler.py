@@ -21,6 +21,7 @@ from urllib3.util.retry import Retry
 
 from app import logger_set_up
 
+from ..config.env import env_bool, env_float, env_int, env_str
 from ..config.sys_config import Urls
 from ..data.data import BookingResult, Field, UserManagedSession, Venue
 from ..data.db import FieldStore, UserCredictStore, UserSessionStore, VenueStore
@@ -28,6 +29,25 @@ from ..service.captcha import CaptchaHandler
 from .utils import encrypt_with_rsa, gen_device_id
 
 logger = logger_set_up(__name__)
+DEFAULT_USER_AGENT = env_str(
+    "COURT_CLIENT_USER_AGENT",
+    "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
+)
+DEFAULT_TIMEOUT = env_float("COURT_DEFAULT_TIMEOUT", 10.0)
+DEFAULT_RETRIES = env_int("COURT_REQUEST_RETRIES", 5)
+DEFAULT_BACKOFF = env_float("COURT_REQUEST_BACKOFF", 0.3)
+DEFAULT_VERIFY_SSL = env_bool("COURT_VERIFY_SSL", True)
+COURT_CLIENT_APP_ID = env_str("COURT_CLIENT_APP_ID", "com.supwisdom.xjtu")
+COURT_BOOKING_APP_ID = env_int("COURT_BOOKING_APP_ID", 1659)
+COURT_REDIRECT_URI = env_str(
+    "COURT_REDIRECT_URI",
+    f"{env_str('XJTU_APP_HOST', 'http://202.117.17.144:8080').rstrip('/')}/web/cas/oauth2url.html",
+)
+COURT_X_REQUESTED_WITH = env_str("COURT_X_REQUESTED_WITH", COURT_CLIENT_APP_ID)
+COURT_PAY_TOKEN_SUFFIX = env_str(
+    "COURT_PAY_TOKEN_SUFFIX",
+    "synjoneshttp://202.117.17.144:8071",
+)
 
 
 class MFARequiredError(Exception):
@@ -46,11 +66,11 @@ class UserSession(requests.Session):
     def __init__(
         self,
         *,
-        default_timeout: float = 10.0,
-        user_agent: str = "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
-        retries: int = 5,
-        backoff: float = 0.3,
-        verify: bool = True,
+        default_timeout: float = DEFAULT_TIMEOUT,
+        user_agent: str = DEFAULT_USER_AGENT,
+        retries: int = DEFAULT_RETRIES,
+        backoff: float = DEFAULT_BACKOFF,
+        verify: bool = DEFAULT_VERIFY_SSL,
         proxies: Optional[Mapping[str, str]] = None,
     ):
         super().__init__()
@@ -248,10 +268,10 @@ class UserSession(requests.Session):
                 "username": cry_username,
                 "password": cry_password,
                 "deviceId": device_id,
-                "appId": "com.supwisdom.xjtu",
+                "appId": COURT_CLIENT_APP_ID,
                 "mfaState": mfa_state,
             },
-            timeout=10,
+            timeout=DEFAULT_TIMEOUT,
         )
 
         if response.status_code == 200:
@@ -368,7 +388,7 @@ class UserSession(requests.Session):
     def if_login(self, user_key, credict_store):
         user_credict_dict = credict_store.load(user_key)
         params = {
-            "appId": "com.supwisdom.xjtu",
+            "appId": COURT_CLIENT_APP_ID,
             "deviceId": user_credict_dict["device_id"],
             "username": user_credict_dict["username"],
         }
@@ -406,15 +426,15 @@ class UserSession(requests.Session):
         params = {
             "responseType": "code",
             "scope": "user_info",
-            "appId": 1659,  # 体育场馆预约的appId
+            "appId": COURT_BOOKING_APP_ID,  # 体育场馆预约的appId
             "state": 1234,
-            "redirectUri": "http://202.117.17.144:8080/web/cas/oauth2url.html",
+            "redirectUri": COURT_REDIRECT_URI,
         }
         if id_token := user_credict_dict.get("id_token"):
             headers = {
                 "connection": "keep-alive",
                 "x-id-token": id_token,
-                "X-Requested-With": "com.supwisdom.xjtu",
+                "X-Requested-With": COURT_X_REQUESTED_WITH,
             }
             try:
                 self.get(
@@ -711,7 +731,9 @@ class UserSessionManager:
             response.encoding = "utf-8"
             html_text = response.text
             if "<title>未到可预订时间</title>" in html_text:
-                logger.warning("⚠️未到可预订时间(08:40-21:40)！无法获取场馆和场次信息！")
+                logger.warning(
+                    "⚠️未到可预订时间(08:40-21:40)！无法获取场馆和场次信息！"
+                )
                 return None
             logger.error(
                 f"❌获取{date}时间{court_id}场馆的场次信息失败！(无法解析返回数据)"
@@ -779,7 +801,7 @@ class UserSessionManager:
         end_iso = end_time.isoformat(timespec="milliseconds")
 
         # 生成paytoken
-        pay_token = "synjones" + str(captcha_id) + "synjoneshttp://202.117.17.144:8071"
+        pay_token = "synjones" + str(captcha_id) + COURT_PAY_TOKEN_SUFFIX
         stock_detail = {str(stock_id): str(field_id)}
         param = {
             "stockdetail": stock_detail,

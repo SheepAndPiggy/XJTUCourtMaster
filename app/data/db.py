@@ -12,7 +12,29 @@ import pymysql
 from pymysql.connections import Connection
 from pymysql.cursors import DictCursor
 
+from app.config.env import env_int, env_str
+
 from .data import Field
+
+
+def _default_db_host() -> str:
+    return env_str("DB_HOST", "127.0.0.1")
+
+
+def _default_db_port() -> int:
+    return env_int("DB_PORT", 3306)
+
+
+def _default_db_user() -> str:
+    return env_str("DB_USER", "root")
+
+
+def _default_db_password() -> str:
+    return env_str("DB_PASSWORD", "password")
+
+
+def _default_db_name() -> str:
+    return env_str("DB_NAME", "xjtu_court_credict")
 
 
 class UserCredictStore:
@@ -20,11 +42,11 @@ class UserCredictStore:
 
     def __init__(self):
         self.conn: Connection = pymysql.connect(
-            host="127.0.0.1",
-            port=3306,
-            user="root",
-            password="password",
-            database="xjtu_court_credict",
+            host=_default_db_host(),
+            port=_default_db_port(),
+            user=_default_db_user(),
+            password=_default_db_password(),
+            database=_default_db_name(),
             charset="utf8mb4",
             cursorclass=DictCursor,
             autocommit=True,
@@ -199,11 +221,11 @@ class UserSessionStore:
 
     def __init__(self):
         self.conn: Connection = pymysql.connect(
-            host="127.0.0.1",
-            port=3306,
-            user="root",
-            password="password",
-            database="xjtu_court_credict",
+            host=_default_db_host(),
+            port=_default_db_port(),
+            user=_default_db_user(),
+            password=_default_db_password(),
+            database=_default_db_name(),
             charset="utf8mb4",
             cursorclass=DictCursor,
             autocommit=True,
@@ -307,14 +329,20 @@ class VenueStore:
     def __init__(
         self,
         *,
-        host: str = "127.0.0.1",
-        port: int = 3306,
-        user: str = "root",
-        password: str = "password",
-        database: str = "xjtu_court_credict",
+        host: str | None = None,
+        port: int | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        database: str | None = None,
         charset: str = "utf8mb4",
         autocommit: bool = True,
     ):
+        host = host or _default_db_host()
+        port = _default_db_port() if port is None else port
+        user = user or _default_db_user()
+        password = _default_db_password() if password is None else password
+        database = database or _default_db_name()
+
         self.conn: Connection = pymysql.connect(
             host=host,
             port=port,
@@ -729,14 +757,20 @@ class FieldStore:
     def __init__(
         self,
         *,
-        host: str = "127.0.0.1",
-        port: int = 3306,
-        user: str = "root",
-        password: str = "password",
-        database: str = "xjtu_court_credict",
+        host: str | None = None,
+        port: int | None = None,
+        user: str | None = None,
+        password: str | None = None,
+        database: str | None = None,
         charset: str = "utf8mb4",
         autocommit: bool = True,
     ):
+        host = host or _default_db_host()
+        port = _default_db_port() if port is None else port
+        user = user or _default_db_user()
+        password = _default_db_password() if password is None else password
+        database = database or _default_db_name()
+
         self.conn: Connection = pymysql.connect(
             host=host,
             port=port,
