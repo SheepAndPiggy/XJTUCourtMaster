@@ -7,6 +7,7 @@
   const sessionUrl = panel.dataset.sessionUrl;
   const historyUrl = panel.dataset.historyUrl;
   const chatUrl = panel.dataset.chatUrl;
+  const streamUrl = panel.dataset.streamUrl || chatUrl;
   const clearUrl = panel.dataset.clearUrl;
 
   const messagesEl = document.getElementById("aiAssistantMessages");
@@ -16,6 +17,15 @@
   const sendBtn = document.getElementById("aiAssistantSendBtn");
   const clearBtn = document.getElementById("aiAssistantClearBtn");
   const suggestionsEl = document.getElementById("aiAssistantSuggestions");
+  const quickTaskListEl = document.getElementById("aiQuickTaskList");
+  const quickTaskEmptyEl = document.getElementById("aiQuickTaskEmpty");
+  const quickTaskEditorEl = document.getElementById("aiQuickTaskEditor");
+  const quickTaskTextarea = document.getElementById("aiQuickTaskTextarea");
+  const quickTaskEditBtn = document.getElementById("aiQuickTaskEditBtn");
+  const quickTaskResetBtn = document.getElementById("aiQuickTaskResetBtn");
+  const quickTaskCancelBtn = document.getElementById("aiQuickTaskCancelBtn");
+  const quickTaskSaveBtn = document.getElementById("aiQuickTaskSaveBtn");
+  const quickTaskStorageKey = `ai_assistant_quick_tasks:${panel.dataset.role || "user"}:${panel.dataset.currentUser || "anonymous"}`;
 
   let sessionReady = false;
   let loading = false;
@@ -87,12 +97,87 @@
     if (!bubbleObj || !bubbleObj.inner) return;
     const suffix = options.streaming ? '<span class="ai-stream-cursor">▍</span>' : "";
     bubbleObj.inner.innerHTML = renderMarkdown(content || "") + suffix;
+    if (bubbleObj.wrapper) {
+      bubbleObj.wrapper.classList.toggle("ai-bubble-streaming", !!options.streaming);
+    }
     scrollToBottom();
   }
 
   function appendBubble(role, content) {
     return createBubble(role, content);
   }
+  function normalizeQuickTasks(tasks) {
+  return Array.from(new Set((tasks || [])
+    .map((item) => String(item || "").trim())
+    .filter(Boolean)))
+    .slice(0, 12);
+}
+
+function loadQuickTasks() {
+  try {
+    const raw = window.localStorage.getItem(quickTaskStorageKey);
+    if (!raw) return [];
+    return normalizeQuickTasks(JSON.parse(raw));
+  } catch (err) {
+    return [];
+  }
+}
+
+function saveQuickTasks(tasks) {
+  const normalized = normalizeQuickTasks(tasks);
+  try {
+    if (!normalized.length) {
+      window.localStorage.removeItem(quickTaskStorageKey);
+    } else {
+      window.localStorage.setItem(quickTaskStorageKey, JSON.stringify(normalized));
+    }
+  } catch (err) {
+    // ignore storage write errors silently
+  }
+  return normalized;
+}
+
+function renderQuickTasks(tasks) {
+  if (!quickTaskListEl || !quickTaskEmptyEl) return;
+
+  const normalized = normalizeQuickTasks(tasks);
+  quickTaskListEl.innerHTML = "";
+
+  if (!normalized.length) {
+    quickTaskEmptyEl.classList.remove("d-none");
+    return;
+  }
+
+  quickTaskEmptyEl.classList.add("d-none");
+  normalized.forEach((task) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm btn-outline-dark ai-suggestion-chip";
+    btn.textContent = task;
+    btn.title = task;
+    quickTaskListEl.appendChild(btn);
+  });
+}
+
+function openQuickTaskEditor() {
+  if (!quickTaskEditorEl || !quickTaskTextarea) return;
+  quickTaskTextarea.value = loadQuickTasks().join("\n");
+  quickTaskEditorEl.classList.remove("d-none");
+  quickTaskTextarea.focus();
+  quickTaskTextarea.setSelectionRange(quickTaskTextarea.value.length, quickTaskTextarea.value.length);
+}
+
+function closeQuickTaskEditor() {
+  if (!quickTaskEditorEl) return;
+  quickTaskEditorEl.classList.add("d-none");
+}
+
+function persistQuickTaskEditor() {
+  if (!quickTaskTextarea) return;
+  const tasks = saveQuickTasks((quickTaskTextarea.value || "").split(/\r?\n/));
+  renderQuickTasks(tasks);
+  closeQuickTaskEditor();
+}
 
   function renderHistory(history) {
     messagesEl.innerHTML = "";
@@ -154,30 +239,119 @@
     renderHistory(data.history || []);
   }
 
-  async function animateAssistantMessage(finalText) {
+    function createStreamingBubbleController() {
     const bubble = createBubble("assistant", "", { streaming: true });
-    const text = String(finalText || "");
+    let text = "";
+    let finished = false;
+    let renderQueued = false;
 
-    if (!text) {
-      updateBubble(bubble, "（本轮回复为空）", { streaming: false });
-      return;
+    const flush = (forceDone = false) => {
+      renderQueued = false;
+      updateBubble(bubble, text, { streaming: !(finished || forceDone) });
+    };
+
+    const queueFlush = () => {
+      if (renderQueued) return;
+      renderQueued = true;
+      window.requestAnimationFrame(() => flush());
+    };
+
+    return {
+      append(delta) {
+        if (!delta) return;
+        text += String(delta);
+        queueFlush();
+      },
+      set(newText) {
+        text = String(newText || "");
+        queueFlush();
+      },
+      finish(fallbackText) {
+        finished = true;
+        if (!text && fallbackText) {
+          text = String(fallbackText);
+        }
+        flush(true);
+      },
+      hasContent() {
+        return !!text;
+      },
+      getText() {
+        return text;
+      }
+    };
+  }
+
+  function parseSSEBlock(block) {
+    const lines = String(block || "").split(/\r?\n/);
+    let eventName = "message";
+    const dataLines = [];
+
+    for (const line of lines) {
+      if (!line) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim() || "message";
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
     }
 
-    let i = 0;
-    const step = () => {
-      const next = Math.min(i + 8, text.length);
-      i = next;
-      updateBubble(bubble, text.slice(0, i), { streaming: i < text.length });
+    let payload = {};
+    const dataText = dataLines.join("\n");
+    if (dataText) {
+      try {
+        payload = JSON.parse(dataText);
+      } catch (err) {
+        payload = { raw: dataText };
+      }
+    }
 
-      if (i < text.length) {
-        const delay = i < 180 ? 12 : i < 700 ? 8 : 5;
-        window.setTimeout(step, delay);
-      } else {
-        updateBubble(bubble, text, { streaming: false });
+    return { eventName, payload };
+  }
+
+  async function consumeSSE(response, handlers) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const emitBlock = (rawBlock) => {
+      if (!rawBlock || !rawBlock.trim()) return;
+      const { eventName, payload } = parseSSEBlock(rawBlock);
+      const handler = handlers[eventName] || handlers.message;
+      if (handler) handler(payload, eventName);
+    };
+
+    const processBuffer = (flush = false) => {
+      while (true) {
+        let boundaryIndex = buffer.indexOf("\n\n");
+        let separatorLength = 2;
+        if (boundaryIndex === -1) {
+          boundaryIndex = buffer.indexOf("\r\n\r\n");
+          separatorLength = 4;
+        }
+        if (boundaryIndex === -1) break;
+
+        const rawBlock = buffer.slice(0, boundaryIndex);
+        buffer = buffer.slice(boundaryIndex + separatorLength);
+        emitBlock(rawBlock);
+      }
+
+      if (flush) {
+        emitBlock(buffer);
+        buffer = "";
       }
     };
 
-    step();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        processBuffer(true);
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      processBuffer(false);
+    }
   }
 
   async function sendMessage(message) {
@@ -185,30 +359,75 @@
     if (!(await ensureSession())) return;
 
     appendBubble("user", message);
+    const streamingBubble = createStreamingBubbleController();
     setSendingState(true);
     setStatus("AI 正在分析数据库、说明文档并准备回复...");
 
     try {
-      const resp = await fetch(chatUrl, {
+      const resp = await fetch(streamUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Requested-With": "XMLHttpRequest"
+          "X-Requested-With": "XMLHttpRequest",
+          Accept: "text/event-stream"
         },
         body: JSON.stringify({ message })
       });
 
-      const data = await parseJsonSafe(resp);
-      if (!resp.ok || !data.ok) {
-        appendBubble("assistant", data.message || "AI 对话失败");
+      if (!resp.ok || !resp.body) {
+        const data = await parseJsonSafe(resp);
+        streamingBubble.finish(data.message || "AI 对话失败");
         setStatus(data.message || "AI 对话失败");
         return;
       }
 
-      await animateAssistantMessage(data.answer || "");
-      setStatus("已完成本轮处理");
+      let sawError = false;
+      let sawDone = false;
+
+      await consumeSSE(resp, {
+        ready(data) {
+          if (data && data.current_user && data.role) {
+            setStatus(`已连接：${data.current_user}（${data.role === "admin" ? "管理员" : "普通用户"}）`);
+          }
+        },
+        status(data) {
+          setStatus((data && data.message) || "AI 正在处理中...");
+        },
+        content(data) {
+          streamingBubble.append(data && data.delta ? data.delta : "");
+        },
+        tool_start(data) {
+          const toolName = (data && data.tool_name) || "未知工具";
+          setStatus(`AI 正在调用工具：${toolName}`);
+        },
+        tool_result(data) {
+          const toolName = (data && data.tool_name) || "未知工具";
+          setStatus(`工具执行完成：${toolName}`);
+        },
+        done(data) {
+          sawDone = true;
+          streamingBubble.finish((data && data.answer) || "（本轮回复为空）");
+          setStatus("已完成本轮处理");
+        },
+        error(data) {
+          sawError = true;
+          streamingBubble.finish((data && data.message) || "AI 对话失败");
+          setStatus((data && data.message) || "AI 对话失败");
+        },
+        history() {
+          // 当前轮已经在前端实时渲染，避免再刷新一次造成闪烁或重复感。
+        },
+        message() {
+          // ignore
+        }
+      });
+
+      if (!sawError && !sawDone) {
+        streamingBubble.finish(streamingBubble.hasContent() ? streamingBubble.getText() : "（本轮回复为空）");
+        setStatus("已完成本轮处理");
+      }
     } catch (err) {
-      appendBubble("assistant", "请求失败，请稍后重试。");
+      streamingBubble.finish("请求失败，请稍后重试。");
       setStatus("请求失败");
     } finally {
       setSendingState(false);
@@ -216,9 +435,10 @@
         input.value = "";
         input.focus();
       }
-      setTimeout(() => refreshHistory(), 80);
     }
   }
+
+  renderQuickTasks(loadQuickTasks());
 
   panel.addEventListener("shown.bs.offcanvas", async function () {
     await ensureSession();
@@ -269,13 +489,49 @@
     });
   }
 
-  if (suggestionsEl) {
-    suggestionsEl.addEventListener("click", function (e) {
-      const btn = e.target.closest(".ai-suggestion-chip");
-      if (!btn) return;
-      const text = (btn.textContent || "").trim();
-      if (input) input.value = text;
-      sendMessage(text);
-    });
-  }
+  if (quickTaskEditBtn) {
+  quickTaskEditBtn.addEventListener("click", function () {
+    openQuickTaskEditor();
+  });
+}
+
+if (quickTaskCancelBtn) {
+  quickTaskCancelBtn.addEventListener("click", function () {
+    closeQuickTaskEditor();
+  });
+}
+
+if (quickTaskSaveBtn) {
+  quickTaskSaveBtn.addEventListener("click", function () {
+    persistQuickTaskEditor();
+  });
+}
+
+if (quickTaskTextarea) {
+  quickTaskTextarea.addEventListener("keydown", function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      persistQuickTaskEditor();
+    }
+  });
+}
+
+if (quickTaskResetBtn) {
+  quickTaskResetBtn.addEventListener("click", function () {
+    if (!window.confirm("确定要清空当前账号在本浏览器保存的快捷任务吗？")) return;
+    saveQuickTasks([]);
+    renderQuickTasks([]);
+    closeQuickTaskEditor();
+  });
+}
+
+if (suggestionsEl) {
+  suggestionsEl.addEventListener("click", function (e) {
+    const btn = e.target.closest(".ai-suggestion-chip");
+    if (!btn) return;
+    const text = (btn.textContent || "").trim();
+    if (input) input.value = text;
+    sendMessage(text);
+  });
+}
 })();

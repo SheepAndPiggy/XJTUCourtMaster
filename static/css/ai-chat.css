@@ -25,12 +25,49 @@
 }
 
 .ai-assistant-suggestions{
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  padding: 1rem 1rem 1.15rem !important;
+}
+
+.ai-quick-task-card{
+  width: 100%;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 18px;
+  padding: 1rem 1rem 1.1rem;
+  box-shadow: 0 10px 24px rgba(15,23,42,.05);
+}
+
+.ai-quick-task-list{
   display: flex;
-  gap: .5rem;
+  gap: .65rem;
   flex-wrap: wrap;
-  background: #fff;
-  max-height: 120px;
-  overflow: auto;
+  min-height: 52px;
+}
+
+.ai-quick-task-empty{
+  padding: .85rem 1rem;
+  border: 1px dashed #cbd5e1;
+  border-radius: 14px;
+  background: rgba(148,163,184,.07);
+}
+
+.ai-quick-task-editor{
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px dashed #cbd5e1;
+}
+
+.ai-quick-task-editor textarea{
+  resize: vertical;
+  min-height: 150px;
+  max-height: 280px;
+}
+
+.ai-suggestion-chip{
+  border-radius: 999px;
+  padding: .5rem .85rem;
+  line-height: 1.45;
 }
 
 .ai-assistant-messages{
@@ -194,8 +231,16 @@
     width: 100vw !important;
   }
 
-  .ai-bubble{
+    .ai-bubble{
     max-width: 96%;
     font-size: .94rem;
+  }
+
+  .ai-quick-task-card{
+    padding: .9rem;
+  }
+
+  .ai-quick-task-list{
+    gap: .5rem;
   }
 }

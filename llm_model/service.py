@@ -70,15 +70,15 @@ class DeepSeekChatService:
         messages = self.session_store.get_messages(session_id)
 
         response = self.client.chat.completions.create(
-            model=self.config.model,
-            messages=messages,
-            stream=True,
-            stream_options={"include_usage": True},
-            extra_body=self._extra_body_kwargs(
+            **self._build_chat_request_kwargs(
                 session_id=session_id,
+                messages=messages,
+                stream=True,
+                stream_options={"include_usage": True},
+                max_tokens=max_tokens,
                 thinking_enabled=thinking_enabled,
                 reasoning_effort=reasoning_effort,
-            ),
+            )
         )
 
         reasoning_content = ""
@@ -207,15 +207,14 @@ class DeepSeekChatService:
         for _ in range(max_tool_rounds):
             messages = self.session_store.get_messages(session_id)
             response = self.client.chat.completions.create(
-                model=self.config.model,
-                messages=messages,
-                tools=self.tool_registry.as_deepseek_tools(),
-                tool_choice=tool_choice,
-                extra_body=self._extra_body_kwargs(
+                **self._build_chat_request_kwargs(
                     session_id=session_id,
+                    messages=messages,
+                    tools=self.tool_registry.as_deepseek_tools(),
+                    tool_choice=tool_choice,
                     thinking_enabled=thinking_enabled,
                     reasoning_effort=reasoning_effort,
-                ),
+                )
             )
 
             message = response.choices[0].message
@@ -254,6 +253,244 @@ class DeepSeekChatService:
 
         raise RuntimeError("超过最大工具调用轮数，可能出现了循环调用。")
 
+    def chat_with_auto_tools_stream(
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        system_prompt: Optional[str] = None,
+        tool_choice: str | Dict[str, Any] = "auto",
+        max_tool_rounds: int = 8,
+        thinking_enabled: Optional[bool] = None,
+        reasoning_effort: Optional[str] = None,
+        tool_context: Any = None,
+        stream_reasoning: bool = False,
+    ) -> Generator[Dict[str, Any], None, None]:
+        self.session_store.ensure_session(session_id)
+        if system_prompt:
+            self.append_system_prompt(session_id, system_prompt)
+
+        self.session_store.append_message(
+            session_id, {"role": "user", "content": user_text}
+        )
+
+        if not self.tool_registry.has_tools():
+            raise ValueError("当前没有注册任何工具，无法进行自动函数调用。")
+
+        for round_no in range(1, max_tool_rounds + 1):
+            messages = self.session_store.get_messages(session_id)
+            yield {
+                "type": "status",
+                "session_id": session_id,
+                "message": (
+                    "AI 正在准备回复..."
+                    if round_no == 1
+                    else "AI 正在结合工具结果继续生成回复..."
+                ),
+                "round": round_no,
+            }
+
+            response = self.client.chat.completions.create(
+                **self._build_chat_request_kwargs(
+                    session_id=session_id,
+                    messages=messages,
+                    tools=self.tool_registry.as_deepseek_tools(),
+                    tool_choice=tool_choice,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    thinking_enabled=thinking_enabled,
+                    reasoning_effort=reasoning_effort,
+                )
+            )
+
+            streamed = self._collect_streamed_assistant_message(
+                response,
+                session_id=session_id,
+                stream_reasoning=stream_reasoning,
+            )
+            for event in streamed["events"]:
+                yield event
+
+            assistant_message = streamed["message"]
+            usage = streamed["usage"]
+            self.session_store.append_message(session_id, assistant_message)
+            yield {
+                "type": "message_saved",
+                "session_id": session_id,
+                "message": assistant_message,
+                "usage": usage,
+            }
+
+            tool_calls = assistant_message.get("tool_calls")
+            if not tool_calls:
+                yield {
+                    "type": "done",
+                    "session_id": session_id,
+                    "answer": str(assistant_message.get("content", "") or ""),
+                    "reasoning_content": str(
+                        assistant_message.get("reasoning_content", "") or ""
+                    ),
+                    "usage": usage,
+                }
+                return
+
+            yield {
+                "type": "status",
+                "session_id": session_id,
+                "message": "AI 正在调用工具并整理结果...",
+                "round": round_no,
+                "tool_count": len(tool_calls),
+            }
+
+            for tool_call in tool_calls:
+                function_name = tool_call["function"].get("name", "")
+                raw_arguments = tool_call["function"].get("arguments", "")
+                arguments = self._loads_tool_arguments(raw_arguments)
+                yield {
+                    "type": "tool_start",
+                    "session_id": session_id,
+                    "tool_name": function_name,
+                }
+                tool_result = self.tool_registry.execute(
+                    function_name,
+                    arguments,
+                    ctx=tool_context,
+                )
+                self.session_store.append_message(
+                    session_id,
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call["id"],
+                        "content": tool_result,
+                    },
+                )
+                yield {
+                    "type": "tool_result",
+                    "session_id": session_id,
+                    "tool_name": function_name,
+                }
+
+        raise RuntimeError("超过最大工具调用轮数，可能出现了循环调用。")
+
+    def _collect_streamed_assistant_message(
+        self,
+        response: Any,
+        *,
+        session_id: str,
+        stream_reasoning: bool = False,
+    ) -> Dict[str, Any]:
+        reasoning_content = ""
+        content = ""
+        tool_call_buffers: Dict[int, Dict[str, Any]] = {}
+        usage: Optional[Dict[str, Any]] = None
+        events: List[Dict[str, Any]] = []
+
+        for chunk in response:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                maybe_usage = getattr(chunk, "usage", None)
+                if maybe_usage is not None:
+                    usage = self._usage_to_dict(maybe_usage)
+                    events.append(
+                        {
+                            "type": "usage",
+                            "session_id": session_id,
+                            "usage": usage,
+                        }
+                    )
+                continue
+
+            choice = choices[0]
+            delta = getattr(choice, "delta", None)
+            if delta is None:
+                continue
+
+            reasoning_delta = getattr(delta, "reasoning_content", None)
+            if reasoning_delta:
+                reasoning_content += reasoning_delta
+                if stream_reasoning:
+                    events.append(
+                        {
+                            "type": "reasoning",
+                            "session_id": session_id,
+                            "delta": reasoning_delta,
+                        }
+                    )
+
+            content_delta = getattr(delta, "content", None)
+            if content_delta:
+                content += content_delta
+                events.append(
+                    {
+                        "type": "content",
+                        "session_id": session_id,
+                        "delta": content_delta,
+                    }
+                )
+
+            tool_calls_delta = getattr(delta, "tool_calls", None)
+            if tool_calls_delta:
+                for tool_call_delta in tool_calls_delta:
+                    index = getattr(tool_call_delta, "index", 0) or 0
+                    tool_call = tool_call_buffers.setdefault(
+                        index,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if getattr(tool_call_delta, "id", None):
+                        tool_call["id"] = tool_call_delta.id
+                    if getattr(tool_call_delta, "type", None):
+                        tool_call["type"] = tool_call_delta.type
+                    function_delta = getattr(tool_call_delta, "function", None)
+                    if function_delta is not None:
+                        if getattr(function_delta, "name", None):
+                            tool_call["function"]["name"] += function_delta.name
+                        if getattr(function_delta, "arguments", None):
+                            tool_call["function"][
+                                "arguments"
+                            ] += function_delta.arguments
+
+            finish_reason = getattr(choice, "finish_reason", None)
+            if finish_reason is not None:
+                events.append(
+                    {
+                        "type": "finish",
+                        "session_id": session_id,
+                        "finish_reason": finish_reason,
+                    }
+                )
+
+            maybe_usage = getattr(chunk, "usage", None)
+            if maybe_usage is not None:
+                usage = self._usage_to_dict(maybe_usage)
+                events.append(
+                    {
+                        "type": "usage",
+                        "session_id": session_id,
+                        "usage": usage,
+                    }
+                )
+
+        assistant_message: Message = {
+            "role": "assistant",
+            "content": content,
+        }
+        if reasoning_content:
+            assistant_message["reasoning_content"] = reasoning_content
+        if tool_call_buffers:
+            assistant_message["tool_calls"] = [
+                tool_call_buffers[index] for index in sorted(tool_call_buffers)
+            ]
+
+        return {
+            "message": assistant_message,
+            "usage": usage,
+            "events": events,
+        }
+
     def _build_user_id(self, session_id: str) -> str:
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id)
         return safe[:512] or "default_session"
@@ -273,23 +510,42 @@ class DeepSeekChatService:
             payload["reasoning_effort"] = reasoning_effort
         return payload
 
-    def _extra_body_kwargs(
+    def _build_chat_request_kwargs(
         self,
         *,
         session_id: str,
+        messages: List[Message],
         thinking_enabled: Optional[bool] = None,
         reasoning_effort: Optional[str] = None,
+        stream: bool = False,
+        stream_options: Optional[Dict[str, Any]] = None,
+        max_tokens: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[str | Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        extra_body: Dict[str, Any] = {
-            "user_id": self._build_user_id(session_id),
+        kwargs: Dict[str, Any] = {
+            "model": self.config.model,
+            "messages": messages,
+            "user": self._build_user_id(session_id),
         }
-        extra_body.update(
-            self._thinking_kwargs(
-                thinking_enabled=thinking_enabled,
-                reasoning_effort=reasoning_effort,
-            )
+        if stream:
+            kwargs["stream"] = True
+            if stream_options is not None:
+                kwargs["stream_options"] = stream_options
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if tools:
+            kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+
+        extra_body = self._thinking_kwargs(
+            thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort,
         )
-        return extra_body
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        return kwargs
 
     @staticmethod
     def _loads_tool_arguments(raw_arguments: str) -> Dict[str, Any]:

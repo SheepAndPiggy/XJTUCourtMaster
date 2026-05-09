@@ -17,6 +17,7 @@
   data-session-url="{{ url_for('ai_assistant.ai_session') }}"
   data-history-url="{{ url_for('ai_assistant.ai_history') }}"
   data-chat-url="{{ url_for('ai_assistant.ai_chat') }}"
+  data-stream-url="{{ url_for('ai_assistant.ai_chat_stream') }}"
   data-clear-url="{{ url_for('ai_assistant.ai_clear') }}"
   data-role="{{ 'admin' if is_admin else 'user' }}"
   data-current-user="{{ current_user_key }}"
@@ -43,16 +44,53 @@
     </div>
 
     <div class="ai-assistant-suggestions px-3 py-3 border-bottom" id="aiAssistantSuggestions">
-      {% if is_admin %}
-      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我分析最近 7 天失败任务的高频原因</button>
-      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">列出任务最多的前 10 个用户</button>
-      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">为 user1,user2 从 2026-05-10 起连续 3 天预约 18:00-19:00 的 2 号场馆</button>
-      {% else %}
-      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我概括一下我最近的任务情况</button>
-      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我分析为什么我最近老抢不到场</button>
-      <button type="button" class="btn btn-sm btn-outline-dark ai-suggestion-chip">帮我创建一个新的预约任务</button>
-      {% endif %}
+  <div class="ai-quick-task-card">
+    <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap">
+      <div>
+        <div class="fw-semibold text-dark">快捷任务</div>
+        <div class="small text-secondary mt-1">
+          点击下方任务可直接提问。你可以把常用问题、常用建任务指令维护在这里。
+        </div>
+      </div>
+      <div class="d-flex align-items-center gap-2 flex-wrap">
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="aiQuickTaskEditBtn">
+          <i class="bi bi-pencil-square me-1"></i>编辑
+        </button>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="aiQuickTaskResetBtn">
+          <i class="bi bi-x-circle me-1"></i>清空
+        </button>
+      </div>
     </div>
+
+    <div class="ai-quick-task-list mt-3" id="aiQuickTaskList"></div>
+    <div class="ai-quick-task-empty small text-secondary" id="aiQuickTaskEmpty">
+      暂无快捷任务。点击右上角“编辑”，即可添加你自己的常用提问或预约指令。
+    </div>
+
+    <div class="ai-quick-task-editor d-none" id="aiQuickTaskEditor">
+      <label for="aiQuickTaskTextarea" class="form-label small text-secondary mb-2">
+        每行填写一条快捷任务。保存后会记录在当前浏览器中，并按当前账号区分。
+      </label>
+      <textarea
+        class="form-control"
+        id="aiQuickTaskTextarea"
+        rows="6"
+        placeholder="例如：
+帮我概括一下我最近的任务情况
+帮我分析为什么我最近老抢不到场
+帮我创建一个新的预约任务"></textarea>
+      <div class="d-flex justify-content-between align-items-center gap-2 flex-wrap mt-3">
+        <div class="small text-secondary">建议保留 4 - 8 条最常用的任务，便于快速点击。</div>
+        <div class="d-flex align-items-center gap-2">
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="aiQuickTaskCancelBtn">取消</button>
+          <button type="button" class="btn btn-sm btn-dark" id="aiQuickTaskSaveBtn">
+            <i class="bi bi-check2 me-1"></i>保存快捷任务
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
     <div class="ai-assistant-messages flex-grow-1 px-3 py-3" id="aiAssistantMessages">
       <div class="ai-bubble ai-bubble-assistant">

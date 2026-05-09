@@ -142,16 +142,29 @@ def should_skip_prepare(prepare_run_at: Any, booking_run_at: Any) -> bool:
 class Database:
     def __init__(self, config: Dict[str, Any]):
         self.config = dict(config)
-        self.conn = pymysql.connect(
-            host=_cfg(config, "DB_HOST", "127.0.0.1"),
-            port=int(_cfg(config, "DB_PORT", 3306)),
-            user=_cfg(config, "DB_USER", "root"),
-            password=_cfg(config, "DB_PASSWORD", ""),
-            database=_cfg(config, "DB_NAME", "xjtu_court_credict"),
+        self.conn = self._connect()
+
+    def _connect(self):
+        return pymysql.connect(
+            host=_cfg(self.config, "DB_HOST", "127.0.0.1"),
+            port=int(_cfg(self.config, "DB_PORT", 3306)),
+            user=_cfg(self.config, "DB_USER", "root"),
+            password=_cfg(self.config, "DB_PASSWORD", ""),
+            database=_cfg(self.config, "DB_NAME", "xjtu_court_credict"),
             charset="utf8mb4",
             cursorclass=DictCursor,
             autocommit=True,
         )
+
+    def _ensure_conn(self) -> None:
+        try:
+            self.conn.ping(reconnect=True)
+        except Exception:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = self._connect()
 
     def close(self) -> None:
         try:
@@ -162,6 +175,7 @@ class Database:
     def _fetchone(
         self, sql: str, params: Sequence[Any] | None = None
     ) -> Optional[Dict[str, Any]]:
+        self._ensure_conn()
         with self.conn.cursor() as cur:
             cur.execute(sql, params or ())
             return cur.fetchone()
@@ -169,28 +183,39 @@ class Database:
     def _fetchall(
         self, sql: str, params: Sequence[Any] | None = None
     ) -> List[Dict[str, Any]]:
+        self._ensure_conn()
         with self.conn.cursor() as cur:
             cur.execute(sql, params or ())
             return list(cur.fetchall())
 
     def _execute(self, sql: str, params: Sequence[Any] | None = None) -> int:
+        self._ensure_conn()
         try:
             with self.conn.cursor() as cur:
                 affected = cur.execute(sql, params or ())
             self.conn.commit()
             return int(affected)
         except Exception:
-            self.conn.rollback()
+            try:
+                if getattr(self.conn, "open", False):
+                    self.conn.rollback()
+            except Exception:
+                pass
             raise
 
     def _executemany(self, sql: str, params_list: Sequence[Sequence[Any]]) -> int:
+        self._ensure_conn()
         try:
             with self.conn.cursor() as cur:
                 affected = cur.executemany(sql, params_list)
             self.conn.commit()
             return int(affected)
         except Exception:
-            self.conn.rollback()
+            try:
+                if getattr(self.conn, "open", False):
+                    self.conn.rollback()
+            except Exception:
+                pass
             raise
 
     # ---------------------------
