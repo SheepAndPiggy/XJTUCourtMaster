@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -132,6 +132,177 @@ def should_skip_prepare(prepare_run_at: Any, booking_run_at: Any) -> bool:
         return False
     # 只要预热已经被推迟到抢场当天，或者更晚，就直接跳过
     return p.date() >= b.date()
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _time_no_start_hour(time_no: str) -> Optional[int]:
+    s = str(time_no or "").strip()
+    if not s:
+        return None
+    m = re.match(r"^(\d{1,2}):(\d{2})", s)
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def _target_weekday(target_day: date | str) -> int:
+    return _parse_date(target_day).weekday()
+
+
+@dataclass(frozen=True)
+class BookingStrategyProfile:
+    tier: str
+    hot_score: int
+    hot_reasons: List[str]
+    executor_name: str
+    captcha_low: int
+    captcha_high: int
+    captcha_max_age_seconds: float
+    prefetch_lead_seconds: float
+    refresh_offsets: List[float]
+    refresh_budget: int
+    retry_before_open: Tuple[Tuple[float, float, float], ...]
+    retry_after_open: Tuple[Tuple[float, float, float], ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "hot_score": self.hot_score,
+            "hot_reasons": list(self.hot_reasons),
+            "executor_name": self.executor_name,
+            "captcha_low": self.captcha_low,
+            "captcha_high": self.captcha_high,
+            "captcha_max_age_seconds": self.captcha_max_age_seconds,
+            "prefetch_lead_seconds": self.prefetch_lead_seconds,
+            "refresh_offsets": list(self.refresh_offsets),
+            "refresh_budget": self.refresh_budget,
+        }
+
+
+def build_booking_strategy_profile(
+    db: Optional["Database"],
+    config: Dict[str, Any],
+    *,
+    venue_id: int,
+    target_day: str | date,
+    time_no: str,
+) -> BookingStrategyProfile:
+    score = 0
+    reasons: List[str] = []
+    start_hour = _time_no_start_hour(time_no)
+    weekday = _target_weekday(target_day)
+
+    if start_hour is not None:
+        if 18 <= start_hour <= 21:
+            score += 38
+            reasons.append("晚间黄金时段")
+        elif 16 <= start_hour < 18:
+            score += 18
+            reasons.append("傍晚热门时段")
+        elif 7 <= start_hour <= 9:
+            score += 8
+            reasons.append("早间集中时段")
+
+    if weekday in (4, 5, 6):
+        score += 14
+        reasons.append("周末/周五需求更高")
+
+    if db is not None:
+        recent_jobs = db.count_recent_similar_jobs(
+            int(venue_id),
+            weekday=weekday,
+            time_no=str(time_no),
+            days=21,
+        )
+        if recent_jobs:
+            delta = min(20, recent_jobs * 3)
+            score += delta
+            reasons.append(f"近 21 天同类任务较多（{recent_jobs} 条）")
+
+        stat = db.get_booking_slot_profile_stat(
+            int(venue_id),
+            weekday=weekday,
+            time_no=str(time_no),
+        )
+        total_count = _safe_int((stat or {}).get("total_count"))
+        if total_count >= 3:
+            occupied_count = _safe_int((stat or {}).get("occupied_count"))
+            null_count = _safe_int((stat or {}).get("null_result_count"))
+            success_count = _safe_int((stat or {}).get("success_count"))
+            occupied_ratio = occupied_count / max(total_count, 1)
+            null_ratio = null_count / max(total_count, 1)
+            success_ratio = success_count / max(total_count, 1)
+
+            if occupied_ratio > 0:
+                delta = min(25, round(occupied_ratio * 25))
+                if delta > 0:
+                    score += delta
+                    reasons.append(
+                        f"历史占用竞争高（占用率约 {occupied_ratio:.0%}）"
+                    )
+
+            if null_ratio >= 0.2:
+                delta = min(12, round(null_ratio * 12))
+                if delta > 0:
+                    score += delta
+                    reasons.append("历史上验证码/网络抖动较多")
+
+            if total_count >= 5 and success_ratio <= 0.25:
+                score += 8
+                reasons.append("历史成功率偏低，建议更激进策略")
+
+    score = max(0, min(100, int(score)))
+
+    if score >= 72:
+        return BookingStrategyProfile(
+            tier="HOT",
+            hot_score=score,
+            hot_reasons=reasons or ["综合竞争度高"],
+            executor_name="hot",
+            captcha_low=2,
+            captcha_high=4,
+            captcha_max_age_seconds=6.0,
+            prefetch_lead_seconds=3.8,
+            refresh_offsets=[-3.8, 1.2],
+            refresh_budget=2,
+            retry_before_open=((12.0, 8.0, 1.4), (8.0, 4.0, 0.7), (4.0, 0.0, 0.16)),
+            retry_after_open=((4.0, 0.0, 0.16), (8.0, 4.0, 0.75)),
+        )
+    if score >= 42:
+        return BookingStrategyProfile(
+            tier="WARM",
+            hot_score=score,
+            hot_reasons=reasons or ["综合竞争度中等"],
+            executor_name="default",
+            captcha_low=1,
+            captcha_high=2,
+            captcha_max_age_seconds=5.0,
+            prefetch_lead_seconds=2.8,
+            refresh_offsets=[-2.8],
+            refresh_budget=1,
+            retry_before_open=((12.0, 8.0, 1.7), (8.0, 4.0, 0.9), (4.0, 0.0, 0.24)),
+            retry_after_open=((4.0, 0.0, 0.24), (8.0, 4.0, 0.9)),
+        )
+    return BookingStrategyProfile(
+        tier="NORMAL",
+        hot_score=score,
+        hot_reasons=reasons or ["综合竞争度常规"],
+        executor_name="default",
+        captcha_low=1,
+        captcha_high=1,
+        captcha_max_age_seconds=4.0,
+        prefetch_lead_seconds=1.8,
+        refresh_offsets=[-1.8],
+        refresh_budget=1,
+        retry_before_open=((12.0, 8.0, 1.9), (8.0, 4.0, 1.0), (4.0, 0.0, 0.32)),
+        retry_after_open=((4.0, 0.0, 0.32), (8.0, 4.0, 1.0)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -651,6 +822,92 @@ class Database:
         params = [venue_id, day, *ACTIVE_BOOKING_JOB_STATUSES]
         return self._fetchall(sql, tuple(params))
 
+    def count_recent_similar_jobs(
+        self,
+        venue_id: int,
+        *,
+        weekday: int,
+        time_no: str,
+        days: int = 21,
+    ) -> int:
+        row = self._fetchone(
+            """
+            SELECT COUNT(*) AS c
+            FROM booking_job
+            WHERE venue_id = %s
+              AND time_no = %s
+              AND WEEKDAY(target_day) = %s
+              AND created_at >= DATE_SUB(NOW(), INTERVAL %s DAY)
+            """,
+            (int(venue_id), str(time_no), int(weekday), int(days)),
+        )
+        return int((row or {}).get("c") or 0)
+
+    def get_booking_slot_profile_stat(
+        self, venue_id: int, *, weekday: int, time_no: str
+    ) -> Optional[Dict[str, Any]]:
+        return self._fetchone(
+            """
+            SELECT *
+            FROM booking_slot_profile_stat
+            WHERE venue_id = %s AND weekday = %s AND time_no = %s
+            LIMIT 1
+            """,
+            (int(venue_id), int(weekday), str(time_no)),
+        )
+
+    def record_booking_slot_profile_outcome(
+        self,
+        *,
+        venue_id: int,
+        target_day: str | date,
+        time_no: str,
+        status: str,
+        message: str,
+        attempt_counters: Optional[Dict[str, Any]] = None,
+        immediate: bool = False,
+    ) -> None:
+        target = _parse_date(target_day)
+        weekday = target.weekday()
+        counters = dict(attempt_counters or {})
+        self._execute(
+            """
+            INSERT INTO booking_slot_profile_stat (
+                venue_id, weekday, time_no,
+                total_count, success_count, finished_count,
+                occupied_count, login_expired_count, null_result_count,
+                unknown_count, immediate_count,
+                last_status, last_message
+            ) VALUES (%s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                total_count = total_count + 1,
+                success_count = success_count + VALUES(success_count),
+                finished_count = finished_count + VALUES(finished_count),
+                occupied_count = occupied_count + VALUES(occupied_count),
+                login_expired_count = login_expired_count + VALUES(login_expired_count),
+                null_result_count = null_result_count + VALUES(null_result_count),
+                unknown_count = unknown_count + VALUES(unknown_count),
+                immediate_count = immediate_count + VALUES(immediate_count),
+                last_status = VALUES(last_status),
+                last_message = VALUES(last_message),
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                int(venue_id),
+                int(weekday),
+                str(time_no),
+                1 if str(status).upper() == "SUCCESS" else 0,
+                1 if str(status).upper() == "FINISHED" else 0,
+                int(counters.get("occupied") or 0),
+                int(counters.get("login_expired") or 0),
+                int(counters.get("null_result") or 0),
+                int(counters.get("unknown") or 0),
+                1 if immediate else 0,
+                str(status or ""),
+                str(message or "")[:255],
+            ),
+        )
+
     # ---------------------------
     # booking jobs
     # ---------------------------
@@ -1145,6 +1402,26 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 PRIMARY KEY (log_id),
                 KEY idx_log_job (job_id),
                 KEY idx_log_stage (stage)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS booking_slot_profile_stat (
+                venue_id            BIGINT UNSIGNED NOT NULL,
+                weekday             TINYINT NOT NULL,
+                time_no             VARCHAR(64) NOT NULL,
+                total_count         INT NOT NULL DEFAULT 0,
+                success_count       INT NOT NULL DEFAULT 0,
+                finished_count      INT NOT NULL DEFAULT 0,
+                occupied_count      INT NOT NULL DEFAULT 0,
+                login_expired_count INT NOT NULL DEFAULT 0,
+                null_result_count   INT NOT NULL DEFAULT 0,
+                unknown_count       INT NOT NULL DEFAULT 0,
+                immediate_count     INT NOT NULL DEFAULT 0,
+                last_status         VARCHAR(32) NULL,
+                last_message        VARCHAR(255) NULL,
+                updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (venue_id, weekday, time_no),
+                KEY idx_slot_profile_updated (updated_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             """
@@ -1721,10 +1998,96 @@ class LegacyBookingBridge:
         self.base_dir = Path(base_dir)
         self.config: Dict[str, Any] = dict(config or {})
         self._bind_lock = threading.Lock()
+        self._runtime_snapshot_lock = threading.Lock()
+        self._runtime_snapshots: Dict[int, Dict[str, Any]] = {}
 
     def bind_config(self, config: Dict[str, Any]) -> None:
         with self._bind_lock:
             self.config = dict(config)
+
+    def _set_runtime_snapshot(
+        self, job_id: Optional[int], snapshot: Optional[Dict[str, Any]]
+    ) -> None:
+        if job_id is None:
+            return
+        with self._runtime_snapshot_lock:
+            if snapshot is None:
+                self._runtime_snapshots.pop(int(job_id), None)
+                return
+            merged = dict(self._runtime_snapshots.get(int(job_id)) or {})
+            merged.update(snapshot)
+            merged["job_id"] = int(job_id)
+            merged["updated_at"] = datetime.now(
+                ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+            ).isoformat()
+            self._runtime_snapshots[int(job_id)] = merged
+
+    def get_runtime_snapshot(
+        self, *, job_id: Optional[int] = None, user_key: str = ""
+    ) -> Dict[str, Any]:
+        with self._runtime_snapshot_lock:
+            snapshots = [dict(v) for v in self._runtime_snapshots.values()]
+        if job_id is not None:
+            for snapshot in snapshots:
+                if int(snapshot.get("job_id") or 0) == int(job_id):
+                    return snapshot
+            return {}
+        user_key = str(user_key or "").strip()
+        if user_key:
+            matched = [s for s in snapshots if s.get("user_key") == user_key]
+            matched.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+            return matched[0] if matched else {}
+        snapshots.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return {"snapshots": snapshots}
+
+    def analyze_booking_strategy_payload(
+        self, payload: Dict[str, Any]
+    ) -> BookingStrategyProfile:
+        venue_id = _safe_int(payload.get("court_id") or payload.get("venue_id"), 0)
+        target_day = str(payload.get("target_day") or "").strip()
+        time_no = str(payload.get("time_no") or "").strip()
+        if not venue_id or not target_day or not time_no:
+            return BookingStrategyProfile(
+                tier="NORMAL",
+                hot_score=0,
+                hot_reasons=["缺少完整场次参数，已回退到标准策略"],
+                executor_name="default",
+                captcha_low=1,
+                captcha_high=1,
+                captcha_max_age_seconds=4.0,
+                prefetch_lead_seconds=1.8,
+                refresh_offsets=[-1.8],
+                refresh_budget=1,
+                retry_before_open=((12.0, 8.0, 1.9), (8.0, 4.0, 1.0), (4.0, 0.0, 0.32)),
+                retry_after_open=((4.0, 0.0, 0.32), (8.0, 4.0, 1.0)),
+            )
+        db = Database(self.config)
+        try:
+            return build_booking_strategy_profile(
+                db,
+                self.config,
+                venue_id=venue_id,
+                target_day=target_day,
+                time_no=time_no,
+            )
+        finally:
+            db.close()
+
+    def analyze_booking_strategy(
+        self, *, venue_id: int, target_day: str, time_no: str
+    ) -> Dict[str, Any]:
+        db = Database(self.config)
+        try:
+            profile = build_booking_strategy_profile(
+                db,
+                self.config,
+                venue_id=int(venue_id),
+                target_day=target_day,
+                time_no=time_no,
+            )
+            return profile.to_dict()
+        finally:
+            db.close()
 
     def is_available(self) -> bool:
         return (self.base_dir / "app" / "__init__.py").exists()
@@ -1859,13 +2222,33 @@ class LegacyBookingBridge:
 
         return "FAILED", msg
 
-    def _next_booking_wait_seconds(self, now_dt: datetime, open_dt: datetime) -> float:
+    def _next_booking_wait_seconds(
+        self,
+        now_dt: datetime,
+        open_dt: datetime,
+        profile: Optional[BookingStrategyProfile] = None,
+    ) -> float:
         """
         核心策略：
         - 开窗前后 4 秒最密
         - 前后 8 秒次密
         """
         delta = (open_dt - now_dt).total_seconds()
+
+        if profile is not None:
+            for upper, lower, wait_max in profile.retry_before_open:
+                if lower < delta <= upper:
+                    low = max(0.05, wait_max * 0.45)
+                    return random.uniform(low, wait_max)
+
+            after = -delta
+            for upper, lower, wait_max in profile.retry_after_open:
+                if lower <= after <= upper:
+                    low = max(0.05, wait_max * 0.45)
+                    return random.uniform(low, wait_max)
+
+            baseline = 0.9 if profile.tier == "HOT" else (1.05 if profile.tier == "WARM" else 1.2)
+            return random.uniform(max(0.1, baseline * 0.6), baseline)
 
         # 开窗前
         if 8 < delta <= 12:
@@ -1899,11 +2282,81 @@ class LegacyBookingBridge:
                 f"用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），后台任务无法自动完成"
             )
 
+    def _jump_to_booking_app_checked(
+        self,
+        rt: LegacyRuntime,
+        user_key: str,
+        *,
+        force: bool = False,
+        verify: bool = True,
+    ) -> bool:
+        """
+        兼容新旧 crawler 接口：
+        - 新版支持 jump_to_booking_app(user_key, force=..., verify=...)
+        - 旧版仅支持 jump_to_booking_app(user_key)
+        """
+        try:
+            return bool(
+                rt.manager.jump_to_booking_app(
+                    user_key,
+                    force=force,
+                    verify=verify,
+                )
+            )
+        except TypeError:
+            return bool(rt.manager.jump_to_booking_app(user_key))
+
+    def _ensure_booking_app_ready(
+        self,
+        rt: LegacyRuntime,
+        user_key: str,
+        *,
+        force_relogin: bool = False,
+        force_jump: bool = False,
+    ) -> None:
+        self._ensure_login(rt, user_key, force_relogin=force_relogin)
+
+        jump_ok = False
+        try:
+            jump_ok = self._jump_to_booking_app_checked(
+                rt,
+                user_key,
+                force=force_jump,
+                verify=True,
+            )
+        except Exception as exc:
+            logger.warning(f"⚠️预约应用预跳转异常：{exc}")
+            jump_ok = False
+
+        if jump_ok:
+            return
+
+        logger.warning(f"⚠️用户{user_key}首次进入预约应用失败，尝试强制重登后重建预约态")
+
+        self._ensure_login(rt, user_key, force_relogin=True)
+        try:
+            jump_ok = self._jump_to_booking_app_checked(
+                rt,
+                user_key,
+                force=True,
+                verify=True,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"强制重登后进入预约应用异常：{exc}")
+
+        if not jump_ok:
+            raise RuntimeError("进入体育场馆预约应用失败，未建立预约子系统登录态")
+
     def fetch_venues(
         self, user_key: str, force_relogin: bool = False
     ) -> Dict[str, Any]:
         with self.runtime() as rt:
-            self._ensure_login(rt, user_key, force_relogin=force_relogin)
+            self._ensure_booking_app_ready(
+                rt,
+                user_key,
+                force_relogin=force_relogin,
+                force_jump=False,
+            )
             venues = rt.manager.get_courts(
                 user_key=user_key, random_choice=False, save=True
             )
@@ -1930,7 +2383,12 @@ class LegacyBookingBridge:
     ) -> Dict[str, Any]:
         end_time = self._now() + timedelta(seconds=retry_window_seconds)
         with self.runtime() as rt:
-            self._ensure_login(rt, user_key, force_relogin=force_relogin)
+            self._ensure_booking_app_ready(
+                rt,
+                user_key,
+                force_relogin=force_relogin,
+                force_jump=False,
+            )
             last_count = 0
             while self._now() <= end_time:
                 fields = rt.manager.get_fields(
@@ -2140,12 +2598,15 @@ class LegacyBookingBridge:
     def book_payload(
         self, payload: Dict[str, Any], immediate: bool = False
     ) -> Dict[str, Any]:
+        payload = dict(payload or {})
         user_key = str(payload["user_key"])
         court_id = int(payload["court_id"])
         target_day = _parse_date(payload["target_day"])
         advance_day = int(payload["advance_day"])
         open_day = target_day - timedelta(days=advance_day)
         specified_field = self._has_specific_field_selector(payload)
+        booking_job_id = _safe_int(payload.get("_booking_job_id"), 0) or None
+        strategy_profile = self.analyze_booking_strategy_payload(payload)
 
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now_local = datetime.now(tz)
@@ -2160,10 +2621,56 @@ class LegacyBookingBridge:
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
             end_dt = datetime.combine(open_day, time(8, 40, 10), tzinfo=tz)
 
+        self._set_runtime_snapshot(
+            booking_job_id,
+            {
+                "active": True,
+                "stage": "booting",
+                "user_key": user_key,
+                "court_id": court_id,
+                "target_day": target_day.isoformat(),
+                "time_no": str(payload.get("time_no") or ""),
+                "immediate": immediate,
+                "strategy_profile": strategy_profile.to_dict(),
+                "attempt": 0,
+            },
+        )
+
         with self.runtime() as rt:
-            self._ensure_login(
-                rt, user_key, force_relogin=bool(payload.get("force_relogin"))
-            )
+            rt.manager.clear_captcha_pool(user_key, reset_stats=True)
+            try:
+                self._ensure_booking_app_ready(
+                    rt,
+                    user_key,
+                    force_relogin=bool(payload.get("force_relogin")),
+                    force_jump=True,
+                )
+            except Exception as exc:
+                final = {
+                    "ok": False,
+                    "status": "FAILED",
+                    "message": f"进入体育场馆预约应用失败：{exc}",
+                    "result": None,
+                    "attempts": 0,
+                    "time_sep": 0.0,
+                    "immediate": immediate,
+                    "strategy_profile": strategy_profile.to_dict(),
+                    "attempt_counters": {"login_expired": 0},
+                    "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                }
+                self._set_runtime_snapshot(
+                    booking_job_id,
+                    {
+                        "active": False,
+                        "stage": "failed",
+                        "attempt": 0,
+                        "status": "FAILED",
+                        "message": final["message"],
+                        "strategy_profile": strategy_profile.to_dict(),
+                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                    },
+                )
+                return final
 
             # 获取当前会话，并尝试读取学校服务器与本机的时间差
             time_sep = 0.0
@@ -2180,23 +2687,39 @@ class LegacyBookingBridge:
                 # 用“本机时间 + 时间差”来近似学校服务器时间
                 return datetime.now(tz) + timedelta(seconds=time_sep)
 
-            # 抢场前先跳转一次体育场馆应用，避免每次 pay_field 都重复跳转。
-            # pay_field 仍保留 do_jump=True 的默认值，其他旧调用不受影响。
-            try:
-                rt.manager.jump_to_booking_app(user_key)
-            except Exception:
-                # 不在这里直接失败：后续接口如果返回 USERNOTLOGINYET，会触发重登兜底。
-                pass
+            def _update_runtime_snapshot(**extra: Any) -> None:
+                snapshot = {
+                    "active": True,
+                    "user_key": user_key,
+                    "court_id": court_id,
+                    "target_day": target_day.isoformat(),
+                    "time_no": str(payload.get("time_no") or ""),
+                    "immediate": immediate,
+                    "strategy_profile": strategy_profile.to_dict(),
+                    "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                }
+                snapshot.update(extra)
+                self._set_runtime_snapshot(booking_job_id, snapshot)
 
             attempt = 0
             last_result: Optional[BookingResult] = None
             excluded_stock_ids: set[int] = set()
             candidate_fields: List[Field] = []
-            # 某个候选场地如果返回“非终止、非占用、非登录过期”的未知结果，
-            # 不要无限卡死，但也不要因为一次验证码/网络异常就直接跳过。
             unknown_retry_count: Dict[int, int] = {}
-            field_refresh_done = False
             relogin_done = False
+            refresh_offsets = list(strategy_profile.refresh_offsets)
+            if immediate and not refresh_offsets:
+                refresh_offsets = [-60.0]
+            refresh_index = 0
+            result_counters: Dict[str, int] = {
+                "occupied": 0,
+                "login_expired": 0,
+                "null_result": 0,
+                "unknown": 0,
+            }
+            selected_field_info: Optional[Dict[str, Any]] = None
+
+            _update_runtime_snapshot(stage="ready", attempt=0, refresh_index=refresh_index)
 
             while True:
                 now_dt = _server_now()
@@ -2204,6 +2727,7 @@ class LegacyBookingBridge:
                 if now_dt < start_dt:
                     import time as _time
 
+                    _update_runtime_snapshot(stage="waiting_open_window", attempt=attempt)
                     _time.sleep(min((start_dt - now_dt).total_seconds(), 1.0))
                     continue
 
@@ -2212,7 +2736,7 @@ class LegacyBookingBridge:
                     if last_result is None:
                         status, message = "FAILED", "抢场窗口结束，未获得有效结果"
 
-                    return {
+                    final = {
                         "ok": status == "SUCCESS",
                         "status": status,
                         "message": message,
@@ -2220,80 +2744,181 @@ class LegacyBookingBridge:
                         "attempts": attempt,
                         "time_sep": time_sep,
                         "immediate": immediate,
+                        "strategy_profile": strategy_profile.to_dict(),
+                        "attempt_counters": dict(result_counters),
+                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                     }
+                    if selected_field_info:
+                        final["selected_field"] = selected_field_info
+                    self._set_runtime_snapshot(
+                        booking_job_id,
+                        {
+                            "active": False,
+                            "stage": "finished",
+                            "attempt": attempt,
+                            "status": status,
+                            "message": message,
+                            "selected_field": selected_field_info,
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                            "strategy_profile": strategy_profile.to_dict(),
+                        },
+                    )
+                    return final
 
                 if not candidate_fields:
                     candidate_fields = self._load_target_fields_from_db(
                         rt, payload, excluded_stock_ids=excluded_stock_ids
                     )
 
-                if not candidate_fields:
-                    # 预取可能过早执行而失败：正式开窗附近允许强制刷新一次场次。
-                    # 只刷新一次，避免把“拿场次”也变成高频请求。
-                    should_refresh = immediate or now_dt >= open_dt - timedelta(
-                        seconds=3
+                while not candidate_fields and refresh_index < len(refresh_offsets):
+                    offset_seconds = refresh_offsets[refresh_index]
+                    should_refresh = immediate or now_dt >= open_dt + timedelta(
+                        seconds=offset_seconds
                     )
-                    if should_refresh and not field_refresh_done:
-                        field_refresh_done = True
-                        try:
-                            self._refresh_fields_once(
-                                rt,
-                                user_key=user_key,
-                                court_id=court_id,
-                                target_day=target_day,
-                            )
-                        except Exception:
-                            pass
-
-                        candidate_fields = self._load_target_fields_from_db(
-                            rt, payload, excluded_stock_ids=excluded_stock_ids
+                    if not should_refresh:
+                        break
+                    refresh_index += 1
+                    try:
+                        refresh_count = self._refresh_fields_once(
+                            rt,
+                            user_key=user_key,
+                            court_id=court_id,
+                            target_day=target_day,
                         )
+                        _update_runtime_snapshot(
+                            stage="refreshing_fields",
+                            attempt=attempt,
+                            refresh_index=refresh_index,
+                            last_refresh_count=refresh_count,
+                        )
+                    except Exception as exc:
+                        _update_runtime_snapshot(
+                            stage="refresh_fields_failed",
+                            attempt=attempt,
+                            refresh_index=refresh_index,
+                            last_refresh_error=str(exc),
+                        )
+
+                    candidate_fields = self._load_target_fields_from_db(
+                        rt, payload, excluded_stock_ids=excluded_stock_ids
+                    )
 
                 if not candidate_fields:
                     import time as _time
 
-                    _time.sleep(self._next_booking_wait_seconds(now_dt, open_dt))
+                    _update_runtime_snapshot(
+                        stage="waiting_candidates",
+                        attempt=attempt,
+                        refresh_index=refresh_index,
+                        excluded_stock_count=len(excluded_stock_ids),
+                    )
+                    _time.sleep(
+                        self._next_booking_wait_seconds(
+                            now_dt,
+                            open_dt,
+                            profile=strategy_profile,
+                        )
+                    )
                     continue
 
-                # 先“查看”队首候选，不要一上来 pop。
-                # 只有在确认该场地已被占用/不可用时，才从候选队列移除；
-                # 如果是验证码失败、网络异常或未识别返回，应保留当前候选，避免误跳到下一个场地。
                 target_field = candidate_fields[0]
                 stock_id = self._field_stock_id(target_field)
                 if stock_id is None:
                     candidate_fields.pop(0)
                     continue
 
+                selected_field_info = {
+                    "field_id": target_field.field_id,
+                    "display_name": target_field.display_name,
+                    "code_name": target_field.code_name,
+                    "num": target_field.num,
+                    "stock_id": stock_id,
+                }
+
+                if immediate or now_dt >= open_dt - timedelta(
+                    seconds=strategy_profile.prefetch_lead_seconds
+                ):
+                    try:
+                        rt.manager.fill_captcha_pool(
+                            user_key,
+                            low_watermark=strategy_profile.captcha_low,
+                            high_watermark=strategy_profile.captcha_high,
+                            max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                        )
+                    except Exception:
+                        pass
+
+                bundle = rt.manager.acquire_captcha_bundle(
+                    user_key,
+                    max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                )
+
                 attempt += 1
+                _update_runtime_snapshot(
+                    stage="booking",
+                    attempt=attempt,
+                    selected_field=selected_field_info,
+                    candidate_queue_size=len(candidate_fields),
+                    excluded_stock_count=len(excluded_stock_ids),
+                    refresh_index=refresh_index,
+                    captcha_bundle_source="prefetched" if bundle is not None else "sync_fallback",
+                )
+
                 raw = rt.manager.pay_field(
                     user_key,
                     court_id,
                     target_field.field_id,
                     stock_id,
                     do_jump=False,
+                    captcha_bundle=bundle,
                 )
                 result = self._normalize_booking_result(raw)
                 last_result = result
+                result_message = self._result_message(result)
 
                 if self._is_login_expired_result(result):
+                    result_counters["login_expired"] += 1
                     if relogin_done:
-                        return {
+                        final = {
                             "ok": False,
                             "status": "FAILED",
-                            "message": "重登后仍返回 USERNOTLOGINYET",
+                            "message": "重登并重建预约应用登录态后，仍返回 USERNOTLOGINYET",
                             "result": asdict(result) if result else None,
                             "attempts": attempt,
                             "time_sep": time_sep,
                             "immediate": immediate,
+                            "strategy_profile": strategy_profile.to_dict(),
+                            "attempt_counters": dict(result_counters),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                         }
+                        if selected_field_info:
+                            final["selected_field"] = selected_field_info
+                        self._set_runtime_snapshot(
+                            booking_job_id,
+                            {
+                                "active": False,
+                                "stage": "failed",
+                                "attempt": attempt,
+                                "status": "FAILED",
+                                "message": final["message"],
+                                "selected_field": selected_field_info,
+                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                                "strategy_profile": strategy_profile.to_dict(),
+                            },
+                        )
+                        return final
 
                     relogin_done = True
 
                     try:
-                        self._ensure_login(rt, user_key, force_relogin=True)
-                        rt.manager.jump_to_booking_app(user_key)
+                        self._ensure_booking_app_ready(
+                            rt,
+                            user_key,
+                            force_relogin=True,
+                            force_jump=True,
+                        )
+                        rt.manager.clear_captcha_pool(user_key, reset_stats=True)
 
-                        # 强制重登后重新取一次时间差，避免会话变化后偏差失准
                         try:
                             sess = rt.manager.get(user_key, validate=False)
                             if sess is not None:
@@ -2303,29 +2928,58 @@ class LegacyBookingBridge:
                         except Exception:
                             pass
 
-                        # 这次失败来自登录态，不代表该场地不可用；当前候选未从队列移除，直接重试。
+                        _update_runtime_snapshot(
+                            stage="relogin_done",
+                            attempt=attempt,
+                            last_result_message=result_message,
+                        )
                         continue
 
                     except Exception as exc:
-                        return {
+                        final = {
                             "ok": False,
                             "status": "FAILED",
-                            "message": f"重登失败：{exc}",
+                            "message": f"重登并重建预约应用登录态失败：{exc}",
                             "result": asdict(result) if result else None,
                             "attempts": attempt,
                             "time_sep": time_sep,
                             "immediate": immediate,
+                            "strategy_profile": strategy_profile.to_dict(),
+                            "attempt_counters": dict(result_counters),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                         }
+                        if selected_field_info:
+                            final["selected_field"] = selected_field_info
+                        self._set_runtime_snapshot(
+                            booking_job_id,
+                            {
+                                "active": False,
+                                "stage": "failed",
+                                "attempt": attempt,
+                                "status": "FAILED",
+                                "message": final["message"],
+                                "selected_field": selected_field_info,
+                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                                "strategy_profile": strategy_profile.to_dict(),
+                            },
+                        )
+                        return final
 
                 if self._is_occupied_result(result) and not specified_field:
-                    # 没有指定具体场地时，某一片场地被占用不应终止任务，直接切换候选队列。
+                    result_counters["occupied"] += 1
                     excluded_stock_ids.add(stock_id)
                     candidate_fields.pop(0)
+                    _update_runtime_snapshot(
+                        stage="switching_candidate",
+                        attempt=attempt,
+                        last_result_message=result_message,
+                        excluded_stock_count=len(excluded_stock_ids),
+                    )
                     continue
 
                 if self._is_terminal_result(result):
                     status, message = self._booking_status_from_result(result)
-                    return {
+                    final = {
                         "ok": status == "SUCCESS",
                         "status": status,
                         "message": message,
@@ -2333,32 +2987,64 @@ class LegacyBookingBridge:
                         "attempts": attempt,
                         "time_sep": time_sep,
                         "immediate": immediate,
-                        "selected_field": {
-                            "field_id": target_field.field_id,
-                            "display_name": target_field.display_name,
-                            "code_name": target_field.code_name,
-                            "num": target_field.num,
-                            "stock_id": stock_id,
-                        },
+                        "selected_field": selected_field_info,
+                        "strategy_profile": strategy_profile.to_dict(),
+                        "attempt_counters": dict(result_counters),
+                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                     }
+                    self._set_runtime_snapshot(
+                        booking_job_id,
+                        {
+                            "active": False,
+                            "stage": "finished",
+                            "attempt": attempt,
+                            "status": status,
+                            "message": message,
+                            "selected_field": selected_field_info,
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                            "strategy_profile": strategy_profile.to_dict(),
+                        },
+                    )
+                    return final
 
                 if result is None:
-                    # 验证码失败、网络异常或 JSON 解析失败，不代表当前场地不可用，保留队首重试。
+                    result_counters["null_result"] += 1
                     import time as _time
 
-                    _time.sleep(self._next_booking_wait_seconds(_server_now(), open_dt))
+                    _update_runtime_snapshot(
+                        stage="retry_current_candidate",
+                        attempt=attempt,
+                        last_result_message="<none>",
+                    )
+                    _time.sleep(
+                        self._next_booking_wait_seconds(
+                            _server_now(),
+                            open_dt,
+                            profile=strategy_profile,
+                        )
+                    )
                     continue
 
-                # 走到这里说明接口有返回，但既不是成功/待支付，也不是明确占用。
-                # 非锁定场地模式下，为避免被单个异常文案卡死，对同一 stock 最多保留重试 1 次，
-                # 再切到下一个候选。锁定具体场地时则持续重试到窗口结束。
+                result_counters["unknown"] += 1
                 unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
                 if not specified_field and unknown_retry_count[stock_id] > 1:
                     candidate_fields.pop(0)
 
                 import time as _time
 
-                _time.sleep(self._next_booking_wait_seconds(_server_now(), open_dt))
+                _update_runtime_snapshot(
+                    stage="unknown_result_retry",
+                    attempt=attempt,
+                    last_result_message=result_message,
+                    unknown_retry_count=dict(unknown_retry_count),
+                )
+                _time.sleep(
+                    self._next_booking_wait_seconds(
+                        _server_now(),
+                        open_dt,
+                        profile=strategy_profile,
+                    )
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -2371,12 +3057,17 @@ class BackgroundJobManager:
         self.config = dict(config)
         self.bridge = bridge
         self.bridge.bind_config(config)
+        total_workers = int(_cfg(config, "SCHEDULER_WORKERS", 12))
+        hot_workers = int(
+            _cfg(config, "SCHEDULER_HOT_WORKERS", max(2, min(6, total_workers // 3 or 1)))
+        )
         self.scheduler = BackgroundScheduler(
             timezone=ZoneInfo(_cfg(config, "TZ_NAME", "Asia/Shanghai")),
             executors={
                 "default": APSchedulerThreadPoolExecutor(
-                    max_workers=int(_cfg(config, "SCHEDULER_WORKERS", 12))
-                )
+                    max_workers=total_workers
+                ),
+                "hot": APSchedulerThreadPoolExecutor(max_workers=hot_workers),
             },
             job_defaults={
                 "coalesce": False,
@@ -2420,6 +3111,9 @@ class BackgroundJobManager:
                 return
             prepare_run_at = _parse_dt(row.get("prepare_run_at"))
             booking_run_at = _parse_dt(row.get("booking_run_at"))
+            payload = row.get("payload") or {}
+            strategy_profile = self.bridge.analyze_booking_strategy_payload(payload)
+            booking_executor = strategy_profile.executor_name
             if not prepare_run_at or not booking_run_at:
                 db.add_job_log(
                     booking_job_id,
@@ -2460,6 +3154,7 @@ class BackgroundJobManager:
                 args=[booking_job_id],
                 id=self._booking_job_id(booking_job_id),
                 replace_existing=True,
+                executor=booking_executor,
             )
 
             if not skip_prepare:
@@ -2467,7 +3162,14 @@ class BackgroundJobManager:
                     booking_job_id,
                     "scheduler",
                     "INFO",
-                    f"任务已调度：prepare={prepare_run_at}, booking={booking_run_at}",
+                    f"任务已调度：prepare={prepare_run_at}, booking={booking_run_at}, tier={strategy_profile.tier}, executor={booking_executor}",
+                )
+            else:
+                db.add_job_log(
+                    booking_job_id,
+                    "scheduler",
+                    "INFO",
+                    f"抢场任务执行器已选择：tier={strategy_profile.tier}, executor={booking_executor}",
                 )
         finally:
             db.close()
@@ -2499,6 +3201,7 @@ class BackgroundJobManager:
                 args=[booking_job_id, True],  # 关键：True 表示立即执行
                 id=self._booking_job_id(booking_job_id),
                 replace_existing=True,
+                executor="hot",
             )
 
             db.add_job_log(
@@ -2609,7 +3312,8 @@ class BackgroundJobManager:
                 )
                 return
 
-            payload = row.get("payload") or {}
+            payload = dict(row.get("payload") or {})
+            payload["_booking_job_id"] = int(booking_job_id)
             db.add_job_log(
                 booking_job_id,
                 "booking",
@@ -2622,6 +3326,18 @@ class BackgroundJobManager:
             status = str(result.get("status") or "FAILED")
             message = str(result.get("message") or "抢场结束")
             db.mark_booking_run(booking_job_id, status, message)
+            try:
+                db.record_booking_slot_profile_outcome(
+                    venue_id=int(payload["court_id"]),
+                    target_day=str(payload["target_day"]),
+                    time_no=str(payload["time_no"]),
+                    status=status,
+                    message=message,
+                    attempt_counters=result.get("attempt_counters") or {},
+                    immediate=bool(immediate),
+                )
+            except Exception as exc:
+                logger.exception(f"写入场次策略统计失败 job_id={booking_job_id}: {exc}")
             if status == "SUCCESS":
                 try:
                     db.save_user_booked_slot_from_job(row, result)

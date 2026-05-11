@@ -159,6 +159,11 @@ def _create_booking_job_for_user(
         "field_id": field_id,
         "display_name": display_name,
         "field_priority": field_priority,
+        "strategy_profile": ctx.job_manager.bridge.analyze_booking_strategy(
+            venue_id=int(venue_id),
+            target_day=target_day,
+            time_no=time_no,
+        ),
         "message": "预约任务已创建并加入调度。该任务可以提前布置，系统会在 open_day 自动执行，不需要等开放日当天再创建。",
     }
 
@@ -356,7 +361,24 @@ def tool_get_booking_job_detail(
         raise AIToolError(f"任务 {job_id} 不存在")
     if not ctx.is_admin and row.get("user_key") != ctx.current_user:
         raise AIToolError("无权查看该任务")
-    return {"ok": True, "job": row}
+    payload = row.get("payload") or {}
+    strategy_profile = {}
+    if payload:
+        try:
+            strategy_profile = ctx.job_manager.bridge.analyze_booking_strategy(
+                venue_id=int(payload.get("court_id") or row.get("venue_id") or 0),
+                target_day=str(payload.get("target_day") or row.get("target_day") or ""),
+                time_no=str(payload.get("time_no") or row.get("time_no") or ""),
+            )
+        except Exception:
+            strategy_profile = {}
+    runtime_snapshot = ctx.job_manager.bridge.get_runtime_snapshot(job_id=int(job_id))
+    return {
+        "ok": True,
+        "job": row,
+        "strategy_profile": strategy_profile,
+        "runtime_snapshot": runtime_snapshot,
+    }
 
 
 def tool_get_booking_job_logs(
@@ -369,6 +391,66 @@ def tool_get_booking_job_logs(
         raise AIToolError("无权查看该任务日志")
     logs = ctx.db.list_job_logs(int(job_id))[: _normalize_limit(limit, default=30)]
     return {"ok": True, "job_id": int(job_id), "logs": logs, "job": row}
+
+
+def tool_analyze_booking_strategy(
+    *,
+    ctx: AIRequestContext,
+    venue_id: int,
+    target_day: str,
+    time_no: str,
+) -> dict[str, Any]:
+    profile = ctx.job_manager.bridge.analyze_booking_strategy(
+        venue_id=int(venue_id),
+        target_day=_parse_date(target_day).isoformat(),
+        time_no=str(time_no or "").strip(),
+    )
+    suggestions: list[str] = []
+    if profile.get("tier") == "HOT":
+        suggestions.append("建议提前确认候选场地优先级，避免热门时段被单一场地卡住。")
+        suggestions.append("系统会自动启用更大的验证码预取池和热点执行器。")
+    elif profile.get("tier") == "WARM":
+        suggestions.append("建议至少给出 1 到 2 个候选场地，提升中等竞争时段成功率。")
+    else:
+        suggestions.append("该时段竞争度较常规，系统会采用标准重试与验证码策略。")
+    return {
+        "ok": True,
+        "venue_id": int(venue_id),
+        "target_day": _parse_date(target_day).isoformat(),
+        "time_no": str(time_no or "").strip(),
+        "strategy_profile": profile,
+        "suggestions": suggestions,
+    }
+
+
+def tool_get_booking_runtime_snapshot(
+    *, ctx: AIRequestContext, job_id: int = 0, user_key: str = ""
+) -> dict[str, Any]:
+    resolved_user = _resolve_user_key(ctx, user_key) if user_key else ctx.current_user
+    snapshot = ctx.job_manager.bridge.get_runtime_snapshot(
+        job_id=int(job_id) if job_id else None,
+        user_key=resolved_user if not job_id else "",
+    )
+    if job_id:
+        row = ctx.db.get_booking_job(int(job_id))
+        if not row:
+            raise AIToolError(f"任务 {job_id} 不存在")
+        if not ctx.is_admin and row.get("user_key") != ctx.current_user:
+            raise AIToolError("无权查看该任务的运行快照")
+    if not snapshot:
+        return {
+            "ok": True,
+            "job_id": int(job_id) if job_id else None,
+            "user_key": resolved_user,
+            "message": "当前没有可用的运行中快照；任务可能尚未开始或已结束。",
+            "snapshot": {},
+        }
+    return {
+        "ok": True,
+        "job_id": int(job_id) if job_id else snapshot.get("job_id"),
+        "user_key": snapshot.get("user_key") or resolved_user,
+        "snapshot": snapshot,
+    }
 
 
 def tool_list_booked_slots(

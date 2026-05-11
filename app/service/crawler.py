@@ -6,6 +6,8 @@ import json
 import random
 import re
 import time
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
@@ -48,6 +50,14 @@ COURT_PAY_TOKEN_SUFFIX = env_str(
     "COURT_PAY_TOKEN_SUFFIX",
     "synjoneshttp://202.117.17.144:8071",
 )
+
+
+@dataclass
+class CaptchaBundle:
+    captcha_id: str
+    track_list: list
+    fetched_at: datetime
+    expire_at: datetime
 
 
 class MFARequiredError(Exception):
@@ -408,6 +418,102 @@ class UserSession(requests.Session):
         else:
             return False
 
+    def _has_booking_app_cookie(self) -> bool:
+        """
+        粗略判断当前 session 是否已经拿到体育场馆预约应用相关 cookie。
+        这不是最终判据，只是一个辅助信号。
+        """
+        try:
+            for c in self.cookies:
+                domain = str(getattr(c, "domain", "") or "").lstrip(".").lower()
+                if (
+                    "202.117.17.144" in domain
+                    or "org.xjtu.edu.cn" in domain
+                    or "login.xjtu.edu.cn" in domain
+                ):
+                    return True
+        except Exception:
+            return False
+        return False
+
+    def probe_booking_app_login(self) -> bool:
+        """
+        探测“体育场馆预约应用”是否已经真正建立登录态。
+        这里不再只看统一认证是否存活，而是直接访问预约应用接口判断。
+        """
+        params = {
+            "page": 1,
+            "rows": 1,
+            "merccode": 100001,
+            "remark": "defaultProList",
+        }
+        headers = {"Accept": "*/*"}
+
+        try:
+            response = self.get(
+                Urls.PLACE_URL.value,
+                params=params,
+                headers=headers,
+                allow_redirects=True,
+                timeout=(1.0, 3.0),
+            )
+        except RequestException as e:
+            logger.warning(f"⚠️预约应用登录态探测失败：请求异常：{e}")
+            return False
+
+        final_url = str(getattr(response, "url", "") or "")
+        content_type = str(response.headers.get("Content-Type", "") or "").lower()
+
+        # 如果最后跳回统一登录/开放平台，说明预约应用态并未建立
+        if (
+            "login.xjtu.edu.cn" in final_url
+            or "openplatform/oauth/authorize" in final_url
+            or "oauth" in final_url
+            and "org.xjtu.edu.cn" in final_url
+        ):
+            logger.warning(f"⚠️预约应用登录态探测失败：被重定向到 {final_url}")
+            return False
+
+        # 先尝试按正常 JSON 解析
+        try:
+            payload = response.json()
+            # 场馆列表接口正常一般返回 list
+            if isinstance(payload, list):
+                return True
+
+            # 某些情况下也可能返回 dict，但只要不是登录页，也认为预约子系统已进来
+            if isinstance(payload, dict):
+                return True
+        except Exception:
+            pass
+
+        # 非 JSON 时，再看页面内容是否明显是登录页/认证页
+        text = ""
+        try:
+            response.encoding = "utf-8"
+            text = response.text or ""
+        except Exception:
+            text = ""
+
+        login_markers = (
+            "统一身份认证",
+            "login.xjtu.edu.cn",
+            "CAS",
+            "用户登录",
+        )
+        if any(marker in text for marker in login_markers):
+            logger.warning("⚠️预约应用登录态探测失败：返回了登录页面")
+            return False
+
+        # 如果已经拿到预约相关 cookie，且没有明显跳回认证，也可视为成功
+        if self._has_booking_app_cookie():
+            return True
+
+        logger.warning(
+            f"⚠️预约应用登录态探测失败：无法确认有效登录态，final_url={final_url}, content_type={content_type}"
+        )
+        return False
+
     def get_time_sep(self):
         """获取当前系统和学校服务器的时间差，结果为后者减去前者，单位为秒"""
         try:
@@ -426,29 +532,50 @@ class UserSession(requests.Session):
         params = {
             "responseType": "code",
             "scope": "user_info",
-            "appId": COURT_BOOKING_APP_ID,  # 体育场馆预约的appId
+            "appId": COURT_BOOKING_APP_ID,  # 体育场馆预约的 appId
             "state": 1234,
             "redirectUri": COURT_REDIRECT_URI,
         }
-        if id_token := user_credict_dict.get("id_token"):
-            headers = {
-                "connection": "keep-alive",
-                "x-id-token": id_token,
-                "X-Requested-With": COURT_X_REQUESTED_WITH,
-            }
-            try:
-                self.get(
-                    Urls.JUMP_URL.value,
-                    headers=headers,
-                    params=params,
-                    allow_redirects=True,
-                )  # 允许自动跳转
-            except:
-                logger.error("❌跳转到体育场馆预约应用失败！")
-                return False
-            return True
-        else:
+
+        if not user_credict_dict:
+            logger.error(f"❌跳转到体育场馆预约应用失败：找不到用户{user_key}凭证")
             return False
+
+        id_token = user_credict_dict.get("id_token")
+        if not id_token:
+            logger.error(f"❌跳转到体育场馆预约应用失败：用户{user_key}缺少 id_token")
+            return False
+
+        headers = {
+            "connection": "keep-alive",
+            "x-id-token": id_token,
+            "X-Requested-With": COURT_X_REQUESTED_WITH,
+        }
+
+        try:
+            response = self.get(
+                Urls.JUMP_URL.value,
+                headers=headers,
+                params=params,
+                allow_redirects=True,
+                timeout=(1.0, 5.0),
+            )
+        except Exception as e:
+            logger.error(f"❌跳转到体育场馆预约应用失败：{e}")
+            return False
+
+        final_url = str(getattr(response, "url", "") or "")
+        logger.info(f"🏸预约应用跳转完成，final_url={final_url}")
+
+        # 跳转发出去不代表成功，必须继续探测预约应用态
+        ok = self.probe_booking_app_login()
+        if not ok:
+            logger.warning(
+                f"⚠️预约应用跳转后仍未建立有效登录态：user={user_key}, final_url={final_url}"
+            )
+            return False
+
+        return True
 
 
 class UserSessionManager:
@@ -488,12 +615,169 @@ class UserSessionManager:
         self._lock = RLock()
         self._sessions: Dict[str, UserManagedSession] = {}
         self._user_locks: Dict[str, Lock] = {}
+        self._captcha_pools: Dict[str, deque[CaptchaBundle]] = {}
+        self._captcha_pool_locks: Dict[str, Lock] = {}
+        self._captcha_stats: Dict[str, Dict[str, Any]] = {}
 
     def _get_user_lock(self, user_key: str) -> Lock:
         with self._lock:
             if user_key not in self._user_locks:
                 self._user_locks[user_key] = Lock()
             return self._user_locks[user_key]
+
+    def _get_captcha_lock(self, user_key: str) -> Lock:
+        with self._lock:
+            if user_key not in self._captcha_pool_locks:
+                self._captcha_pool_locks[user_key] = Lock()
+            return self._captcha_pool_locks[user_key]
+
+    def _ensure_captcha_stats(self, user_key: str) -> Dict[str, Any]:
+        with self._lock:
+            stats = self._captcha_stats.get(user_key)
+            if stats is None:
+                stats = {
+                    "prefetched": 0,
+                    "acquired": 0,
+                    "hit": 0,
+                    "miss": 0,
+                    "expired": 0,
+                    "cleared": 0,
+                    "last_prefetched_at": None,
+                    "last_acquired_at": None,
+                }
+                self._captcha_stats[user_key] = stats
+            return stats
+
+    def _drop_expired_captcha_locked(self, user_key: str) -> int:
+        pool = self._captcha_pools.setdefault(user_key, deque())
+        now = datetime.now(timezone.utc)
+        removed = 0
+        while pool and (pool[0].expire_at <= now):
+            pool.popleft()
+            removed += 1
+        if removed:
+            stats = self._ensure_captcha_stats(user_key)
+            stats["expired"] = int(stats.get("expired") or 0) + removed
+        return removed
+
+    def clear_captcha_pool(self, user_key: str, *, reset_stats: bool = False) -> None:
+        lock = self._get_captcha_lock(user_key)
+        with lock:
+            self._captcha_pools[user_key] = deque()
+            if reset_stats:
+                with self._lock:
+                    self._captcha_stats[user_key] = {
+                        "prefetched": 0,
+                        "acquired": 0,
+                        "hit": 0,
+                        "miss": 0,
+                        "expired": 0,
+                        "cleared": 1,
+                        "last_prefetched_at": None,
+                        "last_acquired_at": None,
+                    }
+            else:
+                stats = self._ensure_captcha_stats(user_key)
+                stats["cleared"] = int(stats.get("cleared") or 0) + 1
+
+    def get_captcha_pool_snapshot(self, user_key: str) -> Dict[str, Any]:
+        lock = self._get_captcha_lock(user_key)
+        with lock:
+            self._drop_expired_captcha_locked(user_key)
+            pool = self._captcha_pools.setdefault(user_key, deque())
+            stats = dict(self._ensure_captcha_stats(user_key))
+            return {
+                "user_key": user_key,
+                "pool_size": len(pool),
+                "next_expire_at": (pool[0].expire_at.isoformat() if pool else None),
+                "captcha_stats": stats,
+            }
+
+    def prefetch_captcha_once(
+        self, user_key: str, *, max_age_seconds: float = 6.0
+    ) -> Optional[CaptchaBundle]:
+        captcha_id, track_list = self.get_captcha_result(user_key)
+        if not captcha_id or not track_list:
+            return None
+
+        now = datetime.now(timezone.utc)
+        bundle = CaptchaBundle(
+            captcha_id=str(captcha_id),
+            track_list=list(track_list),
+            fetched_at=now,
+            expire_at=now + timedelta(seconds=max(1.0, float(max_age_seconds))),
+        )
+        stats = self._ensure_captcha_stats(user_key)
+        stats["prefetched"] = int(stats.get("prefetched") or 0) + 1
+        stats["last_prefetched_at"] = now.isoformat()
+        return bundle
+
+    def fill_captcha_pool(
+        self,
+        user_key: str,
+        *,
+        low_watermark: int = 1,
+        high_watermark: int = 2,
+        max_age_seconds: float = 6.0,
+    ) -> Dict[str, Any]:
+        low_watermark = max(0, int(low_watermark))
+        high_watermark = max(low_watermark, int(high_watermark))
+        lock = self._get_captcha_lock(user_key)
+        with lock:
+            self._drop_expired_captcha_locked(user_key)
+            pool = self._captcha_pools.setdefault(user_key, deque())
+            before = len(pool)
+
+        if before >= low_watermark:
+            return self.get_captcha_pool_snapshot(user_key)
+
+        appended: list[CaptchaBundle] = []
+        while before + len(appended) < high_watermark:
+            bundle = self.prefetch_captcha_once(
+                user_key, max_age_seconds=max_age_seconds
+            )
+            if bundle is None:
+                break
+            appended.append(bundle)
+
+        if appended:
+            with lock:
+                self._drop_expired_captcha_locked(user_key)
+                pool = self._captcha_pools.setdefault(user_key, deque())
+                for bundle in appended:
+                    if bundle.expire_at > datetime.now(timezone.utc):
+                        pool.append(bundle)
+
+        return self.get_captcha_pool_snapshot(user_key)
+
+    def acquire_captcha_bundle(
+        self, user_key: str, *, max_age_seconds: float = 6.0
+    ) -> Optional[CaptchaBundle]:
+        lock = self._get_captcha_lock(user_key)
+        with lock:
+            self._drop_expired_captcha_locked(user_key)
+            pool = self._captcha_pools.setdefault(user_key, deque())
+            stats = self._ensure_captcha_stats(user_key)
+            while pool:
+                bundle = pool.popleft()
+                if bundle.expire_at <= datetime.now(timezone.utc):
+                    stats["expired"] = int(stats.get("expired") or 0) + 1
+                    continue
+                fetched_age = (
+                    datetime.now(timezone.utc) - bundle.fetched_at
+                ).total_seconds()
+                if fetched_age > max(1.0, float(max_age_seconds)):
+                    stats["expired"] = int(stats.get("expired") or 0) + 1
+                    continue
+
+                now = datetime.now(timezone.utc)
+                stats["acquired"] = int(stats.get("acquired") or 0) + 1
+                stats["hit"] = int(stats.get("hit") or 0) + 1
+                stats["last_acquired_at"] = now.isoformat()
+                return bundle
+
+            stats["miss"] = int(stats.get("miss") or 0) + 1
+            return None
 
     def set(
         self,
@@ -514,6 +798,8 @@ class UserSessionManager:
                 updated_at=now,
                 expires_at=expires_at,
             )
+
+        self.clear_captcha_pool(user_key, reset_stats=True)
 
         if persist and self._store:
             self._store.save(user_key, session.export_state())
@@ -571,6 +857,7 @@ class UserSessionManager:
     def invalidate(self, user_key: str, *, delete_persist: bool = False) -> None:
         with self._lock:
             self._sessions.pop(user_key, None)
+        self.clear_captcha_pool(user_key, reset_stats=True)
         if delete_persist and self._store:
             self._store.delete(user_key)
 
@@ -761,7 +1048,16 @@ class UserSessionManager:
         track_list = h.get_track()
         return captcha_id, track_list
 
-    def pay_field(self, user_key, court_id, field_id, stock_id, *, do_jump=True):
+    def pay_field(
+        self,
+        user_key,
+        court_id,
+        field_id,
+        stock_id,
+        *,
+        do_jump=True,
+        captcha_bundle: Optional[CaptchaBundle] = None,
+    ):
         session = self.get(user_key, validate=False)
         if session is None:
             logger.error(
@@ -774,9 +1070,15 @@ class UserSessionManager:
 
         timing = {}
 
+        do_jump = True
+
         if do_jump:
             t0 = time.perf_counter()
-            if not self.jump_to_booking_app(user_key):
+            if not self.jump_to_booking_app(user_key, force=False, verify=True):
+                logger.error(
+                    f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
+                    f"message[预约子系统登录态未建立]"
+                )
                 return BookingResult.from_dict(
                     {"result": "0", "message": "USERNOTLOGINYET"}
                 )
@@ -784,8 +1086,15 @@ class UserSessionManager:
 
         try:
             t0 = time.perf_counter()
-            captcha_id, track_list = self.get_captcha_result(user_key)
-            timing["captcha"] = time.perf_counter() - t0
+            if captcha_bundle is not None:
+                captcha_id = captcha_bundle.captcha_id
+                track_list = captcha_bundle.track_list
+                timing["captcha"] = 0.0
+                timing["captcha_source"] = "prefetched"
+            else:
+                captcha_id, track_list = self.get_captcha_result(user_key)
+                timing["captcha"] = time.perf_counter() - t0
+                timing["captcha_source"] = "sync"
         except Exception:
             return None, "100"
 
@@ -871,7 +1180,10 @@ class UserSessionManager:
             if timing:
                 logger.info(
                     "⏱️预约请求耗时："
-                    + ", ".join(f"{k}={v:.3f}s" for k, v in timing.items())
+                    + ", ".join(
+                        (f"{k}={v:.3f}s" if isinstance(v, (int, float)) else f"{k}={v}")
+                        for k, v in timing.items()
+                    )
                 )
 
             return result
@@ -883,16 +1195,39 @@ class UserSessionManager:
             )
             return None
 
-    def jump_to_booking_app(self, user_key):
+    def jump_to_booking_app(
+        self, user_key, *, force: bool = False, verify: bool = True
+    ):
         """
-        进入体育场馆预约应用。
+        进入体育场馆预约应用，并可选择是否强制重新跳转、是否校验预约子系统登录态。
 
-        抢场阶段会在循环前先调用一次，避免每次 pay_field 都重复跳转；
-        当接口返回 USERNOTLOGINYET 或重登后，再按需重新调用。
+        force=False:
+            如果当前 session 已经探测到预约应用态有效，则直接复用，不重复跳转。
+
+        verify=True:
+            跳转后必须通过 probe_booking_app_login() 校验成功才算真正成功。
         """
         session = self.get(user_key, validate=False)
         if session is None:
             logger.error(f"❌跳转体育场馆应用失败：用户{user_key}没有可用session")
             return False
 
-        return bool(session.jump_to_app(user_key, self._credict_store))
+        if verify and not force:
+            try:
+                if session.probe_booking_app_login():
+                    return True
+            except Exception:
+                pass
+
+        ok = bool(session.jump_to_app(user_key, self._credict_store))
+        if not ok:
+            return False
+
+        if verify:
+            try:
+                return bool(session.probe_booking_app_login())
+            except Exception as e:
+                logger.warning(f"⚠️预约应用登录态校验异常：{e}")
+                return False
+
+        return True

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .context import AIRequestContext
 from .tool_wrappers import (
+    tool_analyze_booking_strategy,
     tool_admin_analyze_failure_patterns,
     tool_admin_batch_create_booking_tasks,
     tool_admin_find_failed_jobs,
@@ -10,6 +11,7 @@ from .tool_wrappers import (
     tool_delete_booking_task,
     tool_get_booking_job_detail,
     tool_get_booking_job_logs,
+    tool_get_booking_runtime_snapshot,
     tool_get_site_stats,
     tool_get_slot_matrix,
     tool_get_user_summary,
@@ -172,6 +174,38 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
             required=["job_id"],
         ),
         handler=tool_get_booking_job_logs,
+        roles=("user", "admin"),
+    )
+    registry.register(
+        name="analyze_booking_strategy",
+        description="分析某个场馆、日期和时段的竞争热度，并返回系统将采用的验证码预取、重试和调度策略。适用于回答‘这个时段难不难抢’、‘为什么会走热点策略’这类问题。",
+        parameters=_basic_object_schema(
+            {
+                "venue_id": {"type": "integer", "description": "场馆 ID。"},
+                "target_day": {
+                    "type": "string",
+                    "description": "目标日期 YYYY-MM-DD。",
+                },
+                "time_no": {"type": "string", "description": "时间段。"},
+            },
+            required=["venue_id", "target_day", "time_no"],
+        ),
+        handler=tool_analyze_booking_strategy,
+        roles=("user", "admin"),
+    )
+    registry.register(
+        name="get_booking_runtime_snapshot",
+        description="读取任务运行期快照，包括当前阶段、候选场地切换、验证码池状态和热点策略信息。适用于回答‘现在任务跑到哪一步了’、‘验证码预取是否生效’这类问题。",
+        parameters=_basic_object_schema(
+            {
+                "job_id": {"type": "integer", "description": "可选。任务 ID。"},
+                "user_key": {
+                    "type": "string",
+                    "description": "可选。普通用户默认自己；管理员可指定用户，读取该用户最近一条运行快照。",
+                },
+            }
+        ),
+        handler=tool_get_booking_runtime_snapshot,
         roles=("user", "admin"),
     )
     registry.register(
