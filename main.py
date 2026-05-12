@@ -1,3 +1,7 @@
+import base64
+import io
+import json
+import mimetypes
 import os
 import secrets
 from datetime import date, datetime, timedelta
@@ -6,6 +10,7 @@ from pathlib import Path
 
 from flask import (
     Flask,
+    Response,
     abort,
     flash,
     g,
@@ -13,9 +18,20 @@ from flask import (
     redirect,
     render_template,
     request,
+    send_file,
     session,
     url_for,
 )
+
+import qrcode
+import requests
+
+try:
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import sync_playwright
+except Exception:
+    PlaywrightError = Exception
+    sync_playwright = None
 
 from app.config.env import build_app_config
 from app.service.crawler import MFARequiredError, UserSession
@@ -41,6 +57,151 @@ from services import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _json_loads_safe(payload):
+    if not payload:
+        return {}
+    try:
+        data = json.loads(payload)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _guess_payment_label(row, order_data):
+    price = row.get("detail_price") if row.get("detail_price") is not None else row.get("price")
+    try:
+        price_value = float(price or 0)
+    except Exception:
+        price_value = 0.0
+
+    for key in ("paywayname", "paytypename", "paytype", "payTypeName", "payType"):
+        value = str(order_data.get(key) or "").strip()
+        if value:
+            return value
+
+    return "无" if abs(price_value) < 1e-9 else "已支付"
+
+
+def _make_qr_data_uri(content: str) -> str:
+    qr = qrcode.QRCode(border=2, box_size=8)
+    qr.add_data(content)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _build_school_asset_url(app_host: str, asset_path: str) -> str:
+    return f"{app_host}/{asset_path.lstrip('/')}"
+
+
+def _build_order_detail_context(row, app_host: str):
+    order_source_url = f"{app_host}/web/order/myorder_view.html?id={row['order_id']}"
+
+    order_data = _json_loads_safe(row.get("raw_order_json"))
+    detail_data = _json_loads_safe(row.get("raw_detail_json"))
+    stock_data = (
+        detail_data.get("stock") if isinstance(detail_data.get("stock"), dict) else {}
+    )
+    stockdetail_data = (
+        detail_data.get("stockdetail")
+        if isinstance(detail_data.get("stockdetail"), dict)
+        else {}
+    )
+
+    service_id = str(
+        row.get("service_id")
+        or detail_data.get("serviceid")
+        or (detail_data.get("service") or {}).get("id")
+        or ""
+    ).strip()
+    merccode = str(
+        order_data.get("merccode")
+        or order_data.get("mercCode")
+        or order_data.get("mercid")
+        or order_data.get("mercId")
+        or ""
+    ).strip()
+
+    verification_code = str(
+        detail_data.get("checkcode")
+        or detail_data.get("checkCode")
+        or order_data.get("checkcode")
+        or order_data.get("checkCode")
+        or row.get("order_id")
+        or ""
+    ).strip()
+    qr_payload = str(
+        detail_data.get("qrcontent")
+        or detail_data.get("qrContent")
+        or detail_data.get("qrcode")
+        or detail_data.get("qrCode")
+        or detail_data.get("barcode")
+        or detail_data.get("barCode")
+        or order_data.get("qrcontent")
+        or order_data.get("qrContent")
+        or order_data.get("qrcode")
+        or order_data.get("qrCode")
+        or verification_code
+    ).strip()
+    if not qr_payload:
+        qr_payload = str(row.get("order_id") or "")
+
+    money_value = (
+        row.get("detail_price")
+        if row.get("detail_price") is not None
+        else (row.get("price") or 0)
+    )
+    try:
+        money_text = f"{float(money_value):.2f}"
+    except Exception:
+        money_text = "0.00"
+
+    template_data = {
+        "order_id": str(row.get("order_id") or ""),
+        "service_id": service_id,
+        "merccode": merccode,
+        "order_status_text": row.get("order_status_text") or "完成",
+        "order_success_at": row.get("order_success_at"),
+        "service_name": row.get("service_name")
+        or order_data.get("servicenames")
+        or "未命名场馆",
+        "target_day": row.get("target_day"),
+        "time_no": row.get("time_no") or stock_data.get("time_no") or "-",
+        "field_name": row.get("field_name")
+        or stockdetail_data.get("sname")
+        or stockdetail_data.get("name")
+        or "-",
+        "money_text": money_text,
+        "user_name": row.get("user_name")
+        or ((order_data.get("user") or {}).get("name") if isinstance(order_data.get("user"), dict) else "")
+        or "-",
+        "user_sno": row.get("user_sno")
+        or ((order_data.get("user") or {}).get("sno") if isinstance(order_data.get("user"), dict) else "")
+        or "-",
+        "merchant_contact": str(
+            order_data.get("mercmobile")
+            or order_data.get("mercmobilephone")
+            or order_data.get("mercphone")
+            or order_data.get("mercPhone")
+            or ""
+        ).strip(),
+        "payment_text": _guess_payment_label(row, order_data),
+        "verification_code": verification_code,
+        "qr_data_uri": _make_qr_data_uri(qr_payload),
+        "school_home_url": f"{app_host}/web/",
+        "school_showprocess_url": f"{app_host}/web/order/showprocess.html?orderid={row['order_id']}",
+        "school_product_url": (
+            f"{app_host}/web/product/show.html?id={service_id}"
+            if service_id
+            else order_source_url
+        ),
+    }
+    return template_data, order_source_url
 
 
 def create_app() -> Flask:
@@ -907,8 +1068,190 @@ def create_app() -> Flask:
     @app.get("/my-courts")
     @login_required
     def my_courts():
-        rows = g.db.list_user_booked_slots(session["user_key"])
+        rows = g.db.list_user_order_sync_rows(session["user_key"])
         return render_template("my_courts.html", rows=rows)
+
+    @app.post("/my-courts/sync")
+    @login_required
+    def sync_my_courts():
+        if session.get("is_admin"):
+            flash("管理员账号不支持同步个人订单。", "warning")
+            return redirect(url_for("admin_dashboard"))
+
+        try:
+            result = job_manager.bridge.sync_user_orders(session["user_key"])
+            flash(str(result.get("message") or "订单同步完成"), "success")
+        except Exception as e:
+            flash(f"订单同步失败：{e}", "danger")
+        return redirect(url_for("my_courts"))
+
+    def _school_proxy_url(asset_path: str, **query) -> str:
+        return url_for("school_asset_proxy", asset_path=asset_path.lstrip("/"), **query)
+
+    @app.get("/school-proxy/<path:asset_path>")
+    @login_required
+    def school_asset_proxy(asset_path: str):
+        normalized = asset_path.lstrip("/")
+        if not normalized.startswith("web/"):
+            abort(404)
+
+        app_host = app.config.get("XJTU_APP_HOST", "http://202.117.17.144:8080").rstrip("/")
+        target_url = f"{app_host}/{normalized}"
+
+        try:
+            upstream = requests.get(
+                target_url,
+                params=request.args,
+                timeout=(3.0, 15.0),
+                headers={"User-Agent": request.headers.get("User-Agent", "Mozilla/5.0")},
+            )
+        except requests.RequestException as exc:
+            app.logger.warning(f"代理学校静态资源失败：{target_url} -> {exc}")
+            return Response("upstream unavailable", status=502, mimetype="text/plain")
+
+        content_type = upstream.headers.get("Content-Type")
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(normalized)
+            content_type = guessed or "application/octet-stream"
+
+        headers = {
+            "Content-Type": content_type,
+            "Cache-Control": "public, max-age=3600",
+        }
+        return Response(upstream.content, status=upstream.status_code, headers=headers)
+
+    @app.get("/my-courts/<int:sync_id>")
+    @login_required
+    def my_court_detail(sync_id: int):
+        row = g.db.get_user_order_sync_row(sync_id, session["user_key"])
+        if not row:
+            abort(404)
+
+        app_host = app.config.get("XJTU_APP_HOST", "http://202.117.17.144:8080").rstrip("/")
+        template_data, order_source_url = _build_order_detail_context(row, app_host)
+
+        return render_template(
+            "my_court_detail.html",
+            row=row,
+            order_source_url=order_source_url,
+            school_asset_url=_school_proxy_url,
+            detail=template_data,
+            download_page_url=url_for(
+                "download_my_court_screenshot", sync_id=sync_id, view="page"
+            ),
+            download_qr_url=url_for(
+                "download_my_court_screenshot", sync_id=sync_id, view="qr"
+            ),
+            show_qr_initial=(request.args.get("view") == "qr"),
+            capture_backend=False,
+        )
+
+    @app.get("/my-courts/<int:sync_id>/screenshot")
+    @login_required
+    def download_my_court_screenshot(sync_id: int):
+        row = g.db.get_user_order_sync_row(sync_id, session["user_key"])
+        if not row:
+            abort(404)
+
+        view_mode = (request.args.get("view") or "page").strip().lower()
+        if view_mode not in {"page", "qr"}:
+            view_mode = "page"
+
+        if sync_playwright is None:
+            return (
+                "当前环境未安装 Playwright。请先执行：python -m pip install playwright && python -m playwright install chromium",
+                500,
+                {"Content-Type": "text/plain; charset=utf-8"},
+            )
+
+        app_host = app.config.get("XJTU_APP_HOST", "http://202.117.17.144:8080").rstrip("/")
+        template_data, order_source_url = _build_order_detail_context(row, app_host)
+
+        html = render_template(
+            "my_court_detail.html",
+            row=row,
+            order_source_url=order_source_url,
+            school_asset_url=lambda asset_path, **query: _build_school_asset_url(
+                app_host, asset_path
+            ),
+            detail=template_data,
+            download_page_url="",
+            download_qr_url="",
+            show_qr_initial=(view_mode == "qr"),
+            capture_backend=True,
+        )
+
+        viewport = {"width": 430, "height": 1200}
+        output = io.BytesIO()
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                try:
+                    context = browser.new_context(
+                        viewport=viewport,
+                        device_scale_factor=2,
+                        is_mobile=True,
+                        has_touch=True,
+                        locale="zh-CN",
+                        user_agent=(
+                            "Mozilla/5.0 (Linux; Android 12; ANG-AN00 Build/HUAWEIANG-AN00; wv) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.196 "
+                            "Mobile Safari/537.36 SuperApp"
+                        ),
+                    )
+                    try:
+                        page = context.new_page()
+                        page.set_content(html, wait_until="networkidle")
+                        page.evaluate(
+                            "() => document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()"
+                        )
+                        page.wait_for_timeout(350)
+
+                        if view_mode == "qr":
+                            locator = page.locator("#qrModal")
+                            filename = f"court-order-qr-{row['order_id']}.png"
+                        else:
+                            locator = page.locator("#pageWrapper")
+                            filename = f"court-order-{row['order_id']}.png"
+
+                        image_bytes = locator.screenshot(
+                            type="png", animations="disabled"
+                        )
+                        output.write(image_bytes)
+                        output.seek(0)
+                    finally:
+                        context.close()
+                finally:
+                    browser.close()
+        except PlaywrightError:
+            app.logger.warning(
+                f"Playwright 截图失败：sync_id={sync_id} view={view_mode}"
+            )
+            return (
+                "截图失败。若是首次启用，请先执行：python -m playwright install chromium",
+                500,
+                {"Content-Type": "text/plain; charset=utf-8"},
+            )
+        except Exception as exc:
+            app.logger.exception(
+                f"生成订单截图失败：sync_id={sync_id} view={view_mode}"
+            )
+            return (
+                f"截图失败：{exc}",
+                500,
+                {"Content-Type": "text/plain; charset=utf-8"},
+            )
+
+        return send_file(
+            output,
+            mimetype="image/png",
+            as_attachment=True,
+            download_name=filename,
+            max_age=0,
+        )
 
     @app.get("/admin")
     @admin_required

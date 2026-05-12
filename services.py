@@ -65,6 +65,7 @@ def _bootstrap_legacy_app_package() -> Path:
 LEGACY_APP_DIR = _bootstrap_legacy_app_package()
 
 from app import logger_set_up  # type: ignore  # noqa: E402
+from app.config.sys_config import Urls  # type: ignore  # noqa: E402
 from app.data.data import BookingResult, Field, Venue  # type: ignore  # noqa: E402
 from app.data.db import FieldStore, VenueStore  # type: ignore  # noqa: E402
 from app.scheduler import Court, CourtTaskScheduler  # type: ignore  # noqa: E402
@@ -106,6 +107,39 @@ def _parse_dt(v: Any) -> Optional[datetime]:
         except ValueError:
             pass
     return None
+
+
+def _parse_date_safe(v: Any) -> Optional[date]:
+    if not v:
+        return None
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v).strip()[:10])
+    except Exception:
+        return None
+
+
+def _to_float_or_none(v: Any) -> Optional[float]:
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+def _order_status_text(status: Any) -> str:
+    mapping = {
+        1: "完成",
+        0: "待处理",
+        2: "已取消",
+        3: "处理中",
+    }
+    try:
+        return mapping.get(int(status), str(status or "未知"))
+    except Exception:
+        return str(status or "未知")
 
 
 def compute_booking_open_day(target_day: str, advanceday: int) -> str:
@@ -243,9 +277,7 @@ def build_booking_strategy_profile(
                 delta = min(25, round(occupied_ratio * 25))
                 if delta > 0:
                     score += delta
-                    reasons.append(
-                        f"历史占用竞争高（占用率约 {occupied_ratio:.0%}）"
-                    )
+                    reasons.append(f"历史占用竞争高（占用率约 {occupied_ratio:.0%}）")
 
             if null_ratio >= 0.2:
                 delta = min(12, round(null_ratio * 12))
@@ -1116,6 +1148,108 @@ class Database:
         )
         return rows
 
+    def upsert_user_order_sync_rows(
+        self, user_key: str, rows: Sequence[Dict[str, Any]]
+    ) -> int:
+        if not rows:
+            return 0
+
+        sql = """
+            INSERT INTO user_order_sync (
+                user_key, order_id, order_detail_item_id, order_status, order_status_text,
+                merchant_name, service_id, service_name, target_day, time_no, field_name,
+                order_created_at, order_success_at, pay_expire_at, price, detail_price,
+                user_name, user_sno, stock_id, stockdetail_id, raw_order_json, raw_detail_json
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                order_status = VALUES(order_status),
+                order_status_text = VALUES(order_status_text),
+                merchant_name = VALUES(merchant_name),
+                service_id = VALUES(service_id),
+                service_name = VALUES(service_name),
+                target_day = VALUES(target_day),
+                time_no = VALUES(time_no),
+                field_name = VALUES(field_name),
+                order_created_at = VALUES(order_created_at),
+                order_success_at = VALUES(order_success_at),
+                pay_expire_at = VALUES(pay_expire_at),
+                price = VALUES(price),
+                detail_price = VALUES(detail_price),
+                user_name = VALUES(user_name),
+                user_sno = VALUES(user_sno),
+                stock_id = VALUES(stock_id),
+                stockdetail_id = VALUES(stockdetail_id),
+                raw_order_json = VALUES(raw_order_json),
+                raw_detail_json = VALUES(raw_detail_json),
+                synced_at = CURRENT_TIMESTAMP
+        """
+
+        params_list = []
+        for row in rows:
+            params_list.append(
+                (
+                    user_key,
+                    row.get("order_id"),
+                    row.get("order_detail_item_id"),
+                    row.get("order_status"),
+                    row.get("order_status_text"),
+                    row.get("merchant_name"),
+                    row.get("service_id"),
+                    row.get("service_name"),
+                    row.get("target_day"),
+                    row.get("time_no"),
+                    row.get("field_name"),
+                    row.get("order_created_at"),
+                    row.get("order_success_at"),
+                    row.get("pay_expire_at"),
+                    row.get("price"),
+                    row.get("detail_price"),
+                    row.get("user_name"),
+                    row.get("user_sno"),
+                    row.get("stock_id"),
+                    row.get("stockdetail_id"),
+                    row.get("raw_order_json"),
+                    row.get("raw_detail_json"),
+                )
+            )
+
+        return self._executemany(sql, params_list)
+
+    def list_user_order_sync_rows(self, user_key: str) -> List[Dict[str, Any]]:
+        return self._fetchall(
+            """
+            SELECT *
+            FROM user_order_sync
+            WHERE user_key = %s
+            ORDER BY target_day DESC, order_created_at DESC, sync_id DESC
+            """,
+            (user_key,),
+        )
+
+    def get_user_order_sync_row(
+        self, sync_id: int, user_key: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if user_key:
+            return self._fetchone(
+                """
+                SELECT *
+                FROM user_order_sync
+                WHERE sync_id = %s AND user_key = %s
+                LIMIT 1
+                """,
+                (sync_id, user_key),
+            )
+        return self._fetchone(
+            """
+            SELECT *
+            FROM user_order_sync
+            WHERE sync_id = %s
+            LIMIT 1
+            """,
+            (sync_id,),
+        )
+
     def list_pending_jobs_for_reschedule(self) -> List[Dict[str, Any]]:
         rows = self._fetchall("""
             SELECT * FROM booking_job
@@ -1455,6 +1589,40 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 KEY idx_booked_user (user_key),
                 KEY idx_booked_day (target_day),
                 KEY idx_booked_venue (venue_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS user_order_sync (
+                sync_id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                user_key              VARCHAR(128) NOT NULL,
+                order_id              VARCHAR(128) NOT NULL,
+                order_detail_item_id  VARCHAR(128) NOT NULL,
+                order_status          INT NULL,
+                order_status_text     VARCHAR(64) NULL,
+                merchant_name         VARCHAR(255) NULL,
+                service_id            VARCHAR(64) NULL,
+                service_name          VARCHAR(255) NULL,
+                target_day            DATE NULL,
+                time_no               VARCHAR(64) NULL,
+                field_name            VARCHAR(128) NULL,
+                order_created_at      DATETIME NULL,
+                order_success_at      DATETIME NULL,
+                pay_expire_at         DATETIME NULL,
+                price                 DECIMAL(10,2) NULL,
+                detail_price          DECIMAL(10,2) NULL,
+                user_name             VARCHAR(128) NULL,
+                user_sno              VARCHAR(64) NULL,
+                stock_id              BIGINT NULL,
+                stockdetail_id        BIGINT NULL,
+                raw_order_json        LONGTEXT NULL,
+                raw_detail_json       LONGTEXT NULL,
+                synced_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                created_at            TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (sync_id),
+                UNIQUE KEY uk_user_order_detail (user_key, order_id, order_detail_item_id),
+                KEY idx_sync_user (user_key),
+                KEY idx_sync_day (target_day),
+                KEY idx_sync_order (order_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             """
@@ -2247,7 +2415,11 @@ class LegacyBookingBridge:
                     low = max(0.05, wait_max * 0.45)
                     return random.uniform(low, wait_max)
 
-            baseline = 0.9 if profile.tier == "HOT" else (1.05 if profile.tier == "WARM" else 1.2)
+            baseline = (
+                0.9
+                if profile.tier == "HOT"
+                else (1.05 if profile.tier == "WARM" else 1.2)
+            )
             return random.uniform(max(0.1, baseline * 0.6), baseline)
 
         # 开窗前
@@ -2331,7 +2503,9 @@ class LegacyBookingBridge:
         if jump_ok:
             return
 
-        logger.warning(f"⚠️用户{user_key}首次进入预约应用失败，尝试强制重登后重建预约态")
+        logger.warning(
+            f"⚠️用户{user_key}首次进入预约应用失败，尝试强制重登后重建预约态"
+        )
 
         self._ensure_login(rt, user_key, force_relogin=True)
         try:
@@ -2346,6 +2520,178 @@ class LegacyBookingBridge:
 
         if not jump_ok:
             raise RuntimeError("进入体育场馆预约应用失败，未建立预约子系统登录态")
+
+    def _flatten_order_sync_rows(
+        self, user_key: str, orders: Sequence[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        for order in orders or []:
+            if not isinstance(order, dict):
+                continue
+            order_id = str(order.get("orderid") or "").strip()
+            if not order_id:
+                continue
+
+            user = order.get("user") or {}
+            order_details = order.get("orderdetail") or []
+            if not isinstance(order_details, list):
+                order_details = []
+
+            for index, detail in enumerate(order_details or [None], start=1):
+                detail = detail if isinstance(detail, dict) else {}
+                detail_item_id = str(detail.get("id") or f"{order_id}:{index}").strip()
+                dedup_key = (order_id, detail_item_id)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
+                service = detail.get("service") or {}
+                stock = detail.get("stock") or {}
+                stockdetail = detail.get("stockdetail") or {}
+
+                target_day = (
+                    _parse_date_safe(stock.get("s_date"))
+                    or _parse_date_safe(order.get("stockDate"))
+                    or _parse_date_safe(order.get("stockSDate"))
+                )
+
+                rows.append(
+                    {
+                        "user_key": user_key,
+                        "order_id": order_id,
+                        "order_detail_item_id": detail_item_id,
+                        "order_status": _safe_int(order.get("status"), 0),
+                        "order_status_text": _order_status_text(order.get("status")),
+                        "merchant_name": str(order.get("mercname") or "").strip()
+                        or None,
+                        "service_id": str(
+                            detail.get("serviceid") or service.get("id") or ""
+                        ).strip()
+                        or None,
+                        "service_name": str(
+                            service.get("name") or order.get("servicenames") or ""
+                        ).strip()
+                        or None,
+                        "target_day": target_day,
+                        "time_no": str(stock.get("time_no") or "").strip() or None,
+                        "field_name": str(
+                            stockdetail.get("sname")
+                            or stockdetail.get("name")
+                            or detail.get("display_name")
+                            or ""
+                        ).strip()
+                        or None,
+                        "order_created_at": _parse_dt(order.get("createdate")),
+                        "order_success_at": _parse_dt(order.get("successdate")),
+                        "pay_expire_at": _parse_dt(order.get("payexpdate")),
+                        "price": _to_float_or_none(order.get("price")),
+                        "detail_price": _to_float_or_none(detail.get("price")),
+                        "user_name": str(user.get("name") or "").strip() or None,
+                        "user_sno": str(user.get("sno") or "").strip() or None,
+                        "stock_id": _safe_int(
+                            detail.get("stockid") or stock.get("id") or 0
+                        )
+                        or None,
+                        "stockdetail_id": _safe_int(detail.get("stockdetailid") or 0)
+                        or None,
+                        "raw_order_json": json.dumps(
+                            order, ensure_ascii=False, default=_json_default
+                        ),
+                        "raw_detail_json": json.dumps(
+                            detail, ensure_ascii=False, default=_json_default
+                        ),
+                    }
+                )
+
+        return rows
+
+    def sync_user_orders(
+        self,
+        user_key: str,
+        *,
+        force_relogin: bool = False,
+        page_size: int = 10,
+        max_pages: int = 3,
+    ) -> Dict[str, Any]:
+        all_orders: List[Dict[str, Any]] = []
+        flat_rows: List[Dict[str, Any]] = []
+
+        with self.runtime() as rt:
+            self._ensure_booking_app_ready(
+                rt,
+                user_key,
+                force_relogin=force_relogin,
+                force_jump=True,
+            )
+            session = rt.manager.get(user_key, validate=False)
+            if session is None:
+                raise RuntimeError(f"用户 {user_key} 没有可用会话，无法同步订单")
+
+            headers = {
+                "Accept": "application/json, text/plain, */*",
+                "X-Requested-With": _cfg(
+                    self.config, "COURT_X_REQUESTED_WITH", "com.supwisdom.xjtu"
+                ),
+                "Referer": f"{_cfg(self.config, 'XJTU_APP_HOST', 'http://202.117.17.144:8080').rstrip('/')}/web/order/orderlist.html",
+            }
+
+            for page in range(1, max_pages + 1):
+                response = session.get(
+                    Urls.RESULT_URL.value,
+                    params={
+                        "page": page,
+                        "rows": page_size,
+                        "status": "",
+                        "iscomment": "",
+                        "stockSDate": "",
+                        "stockEDate": "",
+                    },
+                    headers=headers,
+                    allow_redirects=True,
+                    timeout=(1.0, 5.0),
+                )
+
+                final_url = str(getattr(response, "url", "") or "")
+                if (
+                    "login.xjtu.edu.cn" in final_url
+                    or "org.xjtu.edu.cn/openplatform/oauth" in final_url
+                ):
+                    raise RuntimeError(
+                        "同步订单时会话被重定向回认证链，预约子系统登录态已失效"
+                    )
+
+                try:
+                    payload = response.json()
+                except Exception as exc:
+                    response.encoding = "utf-8"
+                    raise RuntimeError(
+                        f"同步订单失败：无法解析 searchorder 返回值，HTTP={response.status_code}，片段={(response.text or '')[:180]}"
+                    ) from exc
+
+                if not isinstance(payload, list):
+                    raise RuntimeError("同步订单失败：searchorder 接口未返回数组")
+
+                all_orders.extend(payload)
+                flat_rows.extend(self._flatten_order_sync_rows(user_key, payload))
+
+                if len(payload) < page_size:
+                    break
+
+        db = Database(self.config)
+        try:
+            saved = db.upsert_user_order_sync_rows(user_key, flat_rows)
+        finally:
+            db.close()
+
+        return {
+            "ok": True,
+            "orders": len(all_orders),
+            "details": len(flat_rows),
+            "saved": int(saved or 0),
+            "message": f"订单同步完成：读取 {len(all_orders)} 条订单、解析 {len(flat_rows)} 条场次明细",
+        }
 
     def fetch_venues(
         self, user_key: str, force_relogin: bool = False
@@ -2719,7 +3065,9 @@ class LegacyBookingBridge:
             }
             selected_field_info: Optional[Dict[str, Any]] = None
 
-            _update_runtime_snapshot(stage="ready", attempt=0, refresh_index=refresh_index)
+            _update_runtime_snapshot(
+                stage="ready", attempt=0, refresh_index=refresh_index
+            )
 
             while True:
                 now_dt = _server_now()
@@ -2727,7 +3075,9 @@ class LegacyBookingBridge:
                 if now_dt < start_dt:
                     import time as _time
 
-                    _update_runtime_snapshot(stage="waiting_open_window", attempt=attempt)
+                    _update_runtime_snapshot(
+                        stage="waiting_open_window", attempt=attempt
+                    )
                     _time.sleep(min((start_dt - now_dt).total_seconds(), 1.0))
                     continue
 
@@ -2759,7 +3109,9 @@ class LegacyBookingBridge:
                             "status": status,
                             "message": message,
                             "selected_field": selected_field_info,
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                user_key
+                            ),
                             "strategy_profile": strategy_profile.to_dict(),
                         },
                     )
@@ -2861,7 +3213,9 @@ class LegacyBookingBridge:
                     candidate_queue_size=len(candidate_fields),
                     excluded_stock_count=len(excluded_stock_ids),
                     refresh_index=refresh_index,
-                    captcha_bundle_source="prefetched" if bundle is not None else "sync_fallback",
+                    captcha_bundle_source=(
+                        "prefetched" if bundle is not None else "sync_fallback"
+                    ),
                 )
 
                 raw = rt.manager.pay_field(
@@ -2889,7 +3243,9 @@ class LegacyBookingBridge:
                             "immediate": immediate,
                             "strategy_profile": strategy_profile.to_dict(),
                             "attempt_counters": dict(result_counters),
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                user_key
+                            ),
                         }
                         if selected_field_info:
                             final["selected_field"] = selected_field_info
@@ -2902,7 +3258,9 @@ class LegacyBookingBridge:
                                 "status": "FAILED",
                                 "message": final["message"],
                                 "selected_field": selected_field_info,
-                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                    user_key
+                                ),
                                 "strategy_profile": strategy_profile.to_dict(),
                             },
                         )
@@ -2946,7 +3304,9 @@ class LegacyBookingBridge:
                             "immediate": immediate,
                             "strategy_profile": strategy_profile.to_dict(),
                             "attempt_counters": dict(result_counters),
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                user_key
+                            ),
                         }
                         if selected_field_info:
                             final["selected_field"] = selected_field_info
@@ -2959,7 +3319,9 @@ class LegacyBookingBridge:
                                 "status": "FAILED",
                                 "message": final["message"],
                                 "selected_field": selected_field_info,
-                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                    user_key
+                                ),
                                 "strategy_profile": strategy_profile.to_dict(),
                             },
                         )
@@ -3001,7 +3363,9 @@ class LegacyBookingBridge:
                             "status": status,
                             "message": message,
                             "selected_field": selected_field_info,
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                user_key
+                            ),
                             "strategy_profile": strategy_profile.to_dict(),
                         },
                     )
@@ -3059,14 +3423,14 @@ class BackgroundJobManager:
         self.bridge.bind_config(config)
         total_workers = int(_cfg(config, "SCHEDULER_WORKERS", 12))
         hot_workers = int(
-            _cfg(config, "SCHEDULER_HOT_WORKERS", max(2, min(6, total_workers // 3 or 1)))
+            _cfg(
+                config, "SCHEDULER_HOT_WORKERS", max(2, min(6, total_workers // 3 or 1))
+            )
         )
         self.scheduler = BackgroundScheduler(
             timezone=ZoneInfo(_cfg(config, "TZ_NAME", "Asia/Shanghai")),
             executors={
-                "default": APSchedulerThreadPoolExecutor(
-                    max_workers=total_workers
-                ),
+                "default": APSchedulerThreadPoolExecutor(max_workers=total_workers),
                 "hot": APSchedulerThreadPoolExecutor(max_workers=hot_workers),
             },
             job_defaults={
@@ -3092,6 +3456,84 @@ class BackgroundJobManager:
 
     def _booking_job_id(self, booking_job_id: int) -> str:
         return f"booking_{booking_job_id}"
+
+    def _order_sync_job_id(self, booking_job_id: int) -> str:
+        return f"order_sync_{booking_job_id}"
+
+    def _compute_order_sync_run_at(
+        self, row: Optional[Dict[str, Any]] = None
+    ) -> datetime:
+        tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+        now = datetime.now(tz)
+        booking_dt = _parse_dt((row or {}).get("booking_run_at")) or now
+        if booking_dt.tzinfo is None:
+            booking_dt = booking_dt.replace(tzinfo=tz)
+        scheduled = datetime.combine(booking_dt.date(), time(8, 50, 0), tzinfo=tz)
+        if scheduled <= now + timedelta(seconds=5):
+            scheduled = now + timedelta(seconds=60)
+        return scheduled
+
+    def schedule_order_sync_after_booking(
+        self, booking_job_id: int, row: Optional[Dict[str, Any]] = None
+    ) -> None:
+        db = self._db()
+        try:
+            row = row or db.get_booking_job(booking_job_id)
+            if not row:
+                return
+            run_at = self._compute_order_sync_run_at(row)
+            self.scheduler.add_job(
+                self.run_order_sync_job,
+                trigger="date",
+                run_date=run_at,
+                args=[booking_job_id],
+                id=self._order_sync_job_id(booking_job_id),
+                replace_existing=True,
+            )
+            db.add_job_log(
+                booking_job_id,
+                "order_sync",
+                "INFO",
+                f"订单同步任务已调度：run_at={run_at}",
+                {"run_at": run_at.isoformat()},
+            )
+        finally:
+            db.close()
+
+    def run_order_sync_job(self, booking_job_id: int) -> None:
+        db = self._db()
+        try:
+            row = db.get_booking_job(booking_job_id)
+            if not row:
+                return
+            user_key = str(row.get("user_key") or "").strip()
+            payload = row.get("payload") or {}
+            db.add_job_log(
+                booking_job_id,
+                "order_sync",
+                "INFO",
+                "开始同步 showorderlist 订单记录",
+                {"user_key": user_key},
+            )
+            result = self.bridge.sync_user_orders(
+                user_key=user_key,
+                force_relogin=bool(payload.get("force_relogin")),
+            )
+            db.add_job_log(
+                booking_job_id,
+                "order_sync",
+                "INFO",
+                str(result.get("message") or "订单同步完成"),
+                result,
+            )
+        except Exception as exc:
+            logger.exception(f"订单同步执行失败 job_id={booking_job_id}: {exc}")
+            try:
+                db.add_job_log(booking_job_id, "order_sync", "ERROR", str(exc))
+            except Exception:
+                pass
+        finally:
+            db.close()
 
     def _reschedule_pending_jobs(self) -> None:
         db = self._db()
@@ -3218,6 +3660,7 @@ class BackgroundJobManager:
         for jid in (
             self._prepare_job_id(booking_job_id),
             self._booking_job_id(booking_job_id),
+            self._order_sync_job_id(booking_job_id),
         ):
             try:
                 self.scheduler.remove_job(jid)
@@ -3293,6 +3736,7 @@ class BackgroundJobManager:
 
     def run_booking_job(self, booking_job_id: int, immediate: bool = False) -> None:
         db = self._db()
+        row: Optional[Dict[str, Any]] = None
         try:
             row = db.get_booking_job(booking_job_id)
             if not row:
@@ -3366,6 +3810,20 @@ class BackgroundJobManager:
             except Exception:
                 pass
         finally:
+            try:
+                if row:
+                    self.schedule_order_sync_after_booking(booking_job_id, row=row)
+            except Exception as exc:
+                logger.exception(f"调度订单同步失败 job_id={booking_job_id}: {exc}")
+                try:
+                    db.add_job_log(
+                        booking_job_id,
+                        "order_sync",
+                        "ERROR",
+                        f"调度订单同步失败：{exc}",
+                    )
+                except Exception:
+                    pass
             db.close()
 
 

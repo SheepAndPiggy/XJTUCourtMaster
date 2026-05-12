@@ -50,7 +50,7 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
     data_dir = base_path / "data"
 
     xjtu_login_host = env_str("XJTU_LOGIN_HOST", "https://login.xjtu.edu.cn")
-    xjtu_org_host = env_str("XJTU_ORG_HOST", "http://org.xjtu.edu.cn")
+    xjtu_org_host = env_str("XJTU_ORG_HOST", "https://org.xjtu.edu.cn")
     xjtu_app_host = env_str("XJTU_APP_HOST", "http://202.117.17.144:8080")
 
     return {

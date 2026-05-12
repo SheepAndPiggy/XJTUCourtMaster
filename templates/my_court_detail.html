@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<input type="hidden" id="contextPath" value="/web"/>
+<input type="hidden" id="ctrlSuffix" value=".html"/>
+<input type="hidden" id="userno" value="{{ detail.user_sno or '' }}"/>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="description" content="">
+<meta name="keywords" content="">
+<meta content="telephone=no" name="format-detection">
+<title>查看订单</title>
+<link rel="shortcut icon" href="{{ school_asset_url('web/favicon.ico') }}">
+<link rel="bookmark" href="{{ school_asset_url('web/favicon.ico') }}">
+<link rel="stylesheet" type="text/css" href="{{ school_asset_url('web/themes/mobile/style.css') }}" id="bscss"/>
+<link rel="stylesheet" type="text/css" href="{{ school_asset_url('web/themes/mobile/sweetalert.css') }}"/>
+<style type="text/css">
+.shopmenu-list {
+    position: absolute;
+    top:auto !important;
+    left: 0% !important;
+    width: 100% !important;
+    padding-top:1rem;
+}
+.shopmenu-list .listgroup li {
+    position: relative;
+    padding: 0 0 0 .8rem;
+}
+.local-floating-tools {
+    position: fixed;
+    right: 12px;
+    bottom: 24px;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.local-floating-tools button,
+.local-floating-tools a {
+    border: 0;
+    border-radius: 999px;
+    padding: 10px 14px;
+    background: rgba(17, 24, 39, 0.88);
+    color: #fff;
+    font-size: 14px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.18);
+    text-decoration: none;
+    cursor: pointer;
+}
+.local-floating-tools .secondary {
+    background: rgba(255,255,255,.96);
+    color: #111827;
+}
+.local-floating-tools .ghost {
+    background: rgba(0,0,0,.55);
+}
+.qrcode-view {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 9998;
+    background: #fff;
+    padding: 18px 16px 32px;
+    overflow-y: auto;
+}
+.qrcode-view.open { display: block; }
+.maskbody {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,.45);
+    z-index: 9997;
+}
+.maskbody.open { display: block; }
+.qrcode-view .close {
+    position: absolute;
+    right: 18px;
+    top: 18px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: rgba(17,24,39,.08);
+    cursor: pointer;
+}
+.qrcode-view .close::before,
+.qrcode-view .close::after {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: 7px;
+    width: 2px;
+    height: 16px;
+    background: #111827;
+}
+.qrcode-view .close::before { transform: rotate(45deg); }
+.qrcode-view .close::after { transform: rotate(-45deg); }
+.code-img img {
+    display: block;
+    width: min(280px, 90%);
+    max-width: 100%;
+    margin: 0 auto;
+}
+.capture-flash {
+    animation: captureFlash .45s ease;
+}
+@keyframes captureFlash {
+    0% { filter: brightness(1); }
+    50% { filter: brightness(1.12); }
+    100% { filter: brightness(1); }
+}
+@media print {
+    .local-floating-tools { display: none !important; }
+    .maskbody { display: none !important; }
+    .qrcode-view { position: static; inset: auto; display: block !important; }
+}
+</style>
+</head>
+<body>
+    <div class="local-floating-tools">
+        {% if not capture_backend %}<button type="button" id="captureBtn">截图保存</button>{% endif %}
+        <button type="button" id="printBtn" class="secondary">打印 / PDF</button>
+        <a href="{{ order_source_url }}" target="_blank" rel="noopener noreferrer" class="ghost">学校原页</a>
+    </div>
+
+    <div class="wrapper" id="pageWrapper">
+        <div class="toolsbar">
+            <a href="{{ url_for('my_courts') }}" class="tools-return"><em class="icon-arrow-left"> </em></a>
+            <div class="page-title">查看订单</div>
+            <div class="filter-tools">
+                <a href="{{ url_for('my_courts') }}"><em class="icon-home"></em></a>
+            </div>
+        </div>
+        <section class="order-base-info">
+            <a href="{{ detail.school_showprocess_url }}" target="_blank" rel="noopener noreferrer">
+                <div class="status-line"></div><input type="hidden" id="orderid" value="{{ detail.order_id }}"/><input type="hidden" id="serviceid" value="{{ detail.service_id }}"/>
+                <div class="status-icon"><input type="hidden" id="merccode" value="{{ detail.merccode }}"/>
+                    <em class="icon-checkbox"></em>
+                </div>
+                <h3>订单{{ detail.order_id }}</h3>
+                <dl>
+                    <dt>
+                        <span class="text-danger">{{ detail.order_status_text }}</span>
+                    </dt>
+                    <dd>
+                        <span class="text-gray">{{ detail.order_success_at or row.order_created_at or '-' }}</span>
+                    </dd>
+                </dl>
+                <dl>
+                    <dt>
+                        <span class="text-gray"></span>
+                    </dt>
+                    <dd>
+                        <span class="text-danger">更多状态<em class="icon-arrow-right"></em></span>
+                    </dd>
+                </dl>
+            </a>
+            <div class="order-action-tools">
+                <a href="{{ detail.school_product_url }}" target="_blank" rel="noopener noreferrer">再来一单</a>
+            </div>
+        </section>
+        <section class="profile-box clearfix" id="ticketMain">
+            <h3>订单明细</h3>
+            <div style="margin-top: 0;" class="shop-items-box clearfix">
+                <div class="hasitemimg">
+                    <h3>{{ detail.service_name }}</h3>
+                    <h3>{{ detail.target_day or '-' }}</h3>
+                    <div class="screenings">
+                        <dl>
+                            <dt><em class="icon-clock"></em>&nbsp;{{ detail.time_no }}</dt>
+                            <dd>{{ detail.field_name }}</dd>
+                            <dd>￥{{ detail.money_text }}</dd>
+                        </dl>
+                    </div>
+                </div>
+                <div class="shipping-info"></div>
+                <div class="shipping-info">
+                    <dl>
+                        <dt>&nbsp;</dt>
+                        <dd>订单金额</dd>
+                        <dd>
+                            <span class="text-danger"><big>￥{{ detail.money_text }}</big></span>
+                        </dd>
+                    </dl>
+                </div>
+            </div>
+            <div class="dinner-qrcode">
+                <dl onclick="showEWM('{{ detail.order_id }}')">
+                    <dt>订单号 {{ detail.order_id }}</dt>
+                    <dd>
+                        <img src="{{ school_asset_url('web/images/web0_25.jpg') }}" height="28" style="position: relative; margin-top: -6px;">
+                    </dd>
+                    <dd>
+                        <em class="icon-arrow-right"></em>
+                    </dd>
+                </dl>
+            </div>
+        </section>
+        <section class="profile-box clearfix">
+            <h3>其他信息</h3>
+            <div class="order-other-info">
+                <dl>
+                    <dd>下单人</dd>
+                    <dt>{{ detail.user_name }}<br></dt>
+                </dl>
+                <dl>
+                    <dd>学号</dd>
+                    <dt>{{ detail.user_sno }}</dt>
+                </dl>
+                <dl>
+                    <dd>商户联系方式</dd>
+                    <dt>{{ detail.merchant_contact }}</dt>
+                </dl>
+                <dl>
+                    <dd>支付方式</dd>
+                    <dt>
+                        {{ detail.payment_text }}
+                        <p style="margin: 0; line-height: normal;" class="payment-tips text-warning"></p>
+                    </dt>
+                </dl>
+            </div>
+        </section>
+    </div>
+    <div class="maskbody{% if show_qr_initial %} open{% endif %}" id="modalMask"></div>
+    <div class="qrcode-view{% if show_qr_initial %} open{% endif %}" id="qrModal" style='height:630px;overflow-y:scroll'>
+        <span onclick="hideEWM();" class="close"></span>
+        <div class="titletext">验证码：</div>
+        <h4 class="code-number" style="font-size: 30px;">{{ detail.verification_code }}</h4>
+        <p class="code-img" style="padding-left: 0; text-align: center;">
+            <img src="{{ detail.qr_data_uri }}" alt="订单二维码">
+        </p>
+        <div>
+            <div>
+                <h3>{{ detail.service_name }}</h3>
+                <h3>{{ detail.target_day or '-' }}</h3>
+                <div class="screenings">
+                    <dl>
+                        <dt><em class="icon-clock"></em>&nbsp;{{ detail.time_no }}</dt>
+                        <dd>{{ detail.field_name }}</dd>
+                    </dl>
+                </div>
+            </div>
+        </div>
+    </div>
+<script>
+(function () {
+  const qrModal = document.getElementById('qrModal');
+  const modalMask = document.getElementById('modalMask');
+  const captureBtn = document.getElementById('captureBtn');
+  const printBtn = document.getElementById('printBtn');
+  const pageDownloadUrl = {{ download_page_url|tojson }};
+  const qrDownloadUrl = {{ download_qr_url|tojson }};
+
+  window.showEWM = function () {
+    qrModal.classList.add('open');
+    modalMask.classList.add('open');
+  };
+
+  window.hideEWM = function () {
+    qrModal.classList.remove('open');
+    modalMask.classList.remove('open');
+  };
+
+  modalMask.addEventListener('click', function () {
+    hideEWM();
+  });
+
+  printBtn.addEventListener('click', function () {
+    window.print();
+  });
+
+  if (captureBtn) {
+    captureBtn.addEventListener('click', function () {
+      const oldText = captureBtn.textContent;
+      captureBtn.disabled = true;
+      captureBtn.textContent = '生成中...';
+      try {
+        const targetUrl = qrModal.classList.contains('open') ? qrDownloadUrl : pageDownloadUrl;
+        if (!targetUrl) {
+          throw new Error('截图下载地址不存在');
+        }
+        window.location.href = targetUrl;
+      } catch (err) {
+        window.alert('截图生成失败，请改用系统截图或打印保存。错误：' + (err && err.message ? err.message : err));
+      } finally {
+        setTimeout(function () {
+          captureBtn.disabled = false;
+          captureBtn.textContent = oldText;
+        }, 800);
+      }
+    });
+  }
+})();
+</script>
+</body>
+</html>

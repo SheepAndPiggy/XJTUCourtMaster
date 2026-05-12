@@ -5,6 +5,7 @@
 import json
 import random
 import re
+import secrets
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ import requests
 from requests import RequestException
 from requests.adapters import HTTPAdapter
 from requests.cookies import RequestsCookieJar
+from urllib.parse import parse_qs, urljoin, urlparse
 from urllib3.util.retry import Retry
 
 from app import logger_set_up
@@ -529,14 +531,6 @@ class UserSession(requests.Session):
     def jump_to_app(self, user_key, credict_store):
         user_credict_dict = credict_store.load(user_key)
 
-        params = {
-            "responseType": "code",
-            "scope": "user_info",
-            "appId": COURT_BOOKING_APP_ID,  # 体育场馆预约的 appId
-            "state": 1234,
-            "redirectUri": COURT_REDIRECT_URI,
-        }
-
         if not user_credict_dict:
             logger.error(f"❌跳转到体育场馆预约应用失败：找不到用户{user_key}凭证")
             return False
@@ -546,36 +540,343 @@ class UserSession(requests.Session):
             logger.error(f"❌跳转到体育场馆预约应用失败：用户{user_key}缺少 id_token")
             return False
 
-        headers = {
-            "connection": "keep-alive",
-            "x-id-token": id_token,
+        username = str(user_credict_dict.get("username") or user_key)
+        raw_password = user_credict_dict.get("password")
+        encrypted_password = None
+        if raw_password:
+            try:
+                encrypted_password = encrypt_with_rsa(raw_password)
+            except Exception as exc:
+                logger.warning(f"⚠️为 CAS 表单登录准备加密密码失败：{exc}")
+
+        state = secrets.token_hex(16)
+        app_callback = COURT_REDIRECT_URI
+        parsed_callback_base = urlparse(app_callback)
+        app_host = parsed_callback_base.netloc
+        app_home_prefix = app_callback.rsplit("/web/cas/oauth2url.html", 1)[0]
+
+        common_headers = {
+            "Connection": "keep-alive",
             "X-Requested-With": COURT_X_REQUESTED_WITH,
+            "x-id-token": id_token,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 12; Mobile) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/114.0.0.0 Mobile Safari/537.36 SuperApp"
+            ),
         }
 
-        try:
+        params = {
+            "responseType": "code",
+            "scope": "user_info",
+            "appId": COURT_BOOKING_APP_ID,
+            "state": state,
+            "redirectUri": app_callback,
+        }
+
+        def _extract_input_value(html: str, name: str, default: str = "") -> str:
+            if not html:
+                return default
+
+            patterns = [
+                rf"<input[^>]*name=[\"']{re.escape(name)}[\"'][^>]*value=[\"']([^\"']*)[\"']",
+                rf"<input[^>]*value=[\"']([^\"']*)[\"'][^>]*name=[\"']{re.escape(name)}[\"']",
+            ]
+            for pattern in patterns:
+                m = re.search(pattern, html, flags=re.IGNORECASE)
+                if m:
+                    return m.group(1)
+            return default
+
+        def _collect_chain_urls(resp):
+            urls = []
+            for r in list(getattr(resp, 'history', []) or []) + [resp]:
+                if getattr(r, 'url', None):
+                    urls.append(r.url)
+            return urls
+
+        def _parse_codes_from_chain(resp):
+            cas_code = None
+            app_code = None
+            matched_state = False
+
+            for u in _collect_chain_urls(resp):
+                p = urlparse(u)
+                qs = parse_qs(p.query)
+                cur_state = (qs.get("state") or [None])[0]
+                if cur_state == state:
+                    matched_state = True
+
+                if p.netloc == "org.xjtu.edu.cn" and p.path.endswith(
+                    "/openplatform/oauth/authorizesw"
+                ):
+                    cas_code = qs.get("code", [cas_code])[0] or cas_code
+
+                if p.netloc == app_host and p.path.endswith("/web/cas/oauth2url.html"):
+                    app_code = qs.get("code", [app_code])[0] or app_code
+
+            return cas_code, app_code, matched_state
+
+        def _ensure_app_session(final_resp):
+            final_url = str(getattr(final_resp, "url", "") or "")
+            if app_host not in final_url:
+                raise RuntimeError(f"未成功进入体育场馆系统，当前页面：{final_url}")
+
+            app_domain_cookies = [
+                c
+                for c in self.cookies
+                if c.domain and "202.117.17.144" in str(c.domain)
+            ]
+            has_app_session = any(
+                str(getattr(c, "name", "") or "").upper() == "SESSION"
+                for c in app_domain_cookies
+            )
+
+            if not app_domain_cookies:
+                raise RuntimeError("跳转已完成，但没有拿到业务系统域名下的任何 Cookie。")
+
+            if not has_app_session:
+                raise RuntimeError("跳转已完成，但没有拿到业务系统 SESSION。")
+
+            cas_code, app_code, matched_state = _parse_codes_from_chain(final_resp)
+            if not matched_state:
+                logger.warning("⚠️预约应用跳转链中未观测到预期 state，可能存在中间页兜底跳转")
+            if not app_code:
+                logger.warning("⚠️预约应用跳转完成，但未在历史链路中解析到 app callback code")
+
+            logger.info(
+                f"🏸预约应用跳转完成：cas_code={cas_code}, app_code={app_code}, final_url={final_url}"
+            )
+            return True
+
+        def _redirect_once(url, *, params=None, referer=None, expected_hosts=None):
+            headers = dict(common_headers)
+            if referer:
+                headers["Referer"] = referer
+
             response = self.get(
-                Urls.JUMP_URL.value,
-                headers=headers,
+                url,
                 params=params,
-                allow_redirects=True,
+                headers=headers,
+                allow_redirects=False,
                 timeout=(1.0, 5.0),
             )
+            if response.status_code not in (302, 303):
+                body = ""
+                try:
+                    body = (response.text or "")[:200].replace("\n", " ")
+                except Exception:
+                    body = ""
+                raise RuntimeError(
+                    f"GET {response.url} 返回 {response.status_code}，未进入预期跳转链。响应片段：{body}"
+                )
+
+            location = response.headers.get("Location")
+            if not location:
+                raise RuntimeError(f"GET {response.url} 未返回 Location")
+
+            next_url = urljoin(response.url, location)
+            next_host = urlparse(next_url).netloc
+            if expected_hosts and next_host not in expected_hosts:
+                raise RuntimeError(
+                    f"下一跳主机异常：期望 {sorted(expected_hosts)}，实际 {next_host}"
+                )
+            return response, next_url
+
+        try:
+            # 先尝试纯 OAuth 直跳链路：org authorize -> login oauth authorize -> authorizesw -> app callback
+            try:
+                r1, login_url = _redirect_once(
+                    Urls.JUMP_URL.value,
+                    params=params,
+                    expected_hosts={"login.xjtu.edu.cn"},
+                )
+                r2, sw_url = _redirect_once(
+                    login_url,
+                    referer=r1.url,
+                    expected_hosts={"org.xjtu.edu.cn"},
+                )
+
+                parsed_sw = urlparse(sw_url)
+                sw_qs = parse_qs(parsed_sw.query)
+                cas_code = (sw_qs.get("code") or [None])[0]
+                sw_state = (sw_qs.get("state") or [None])[0]
+                if (
+                    not cas_code
+                    or sw_state != state
+                    or not parsed_sw.path.endswith("/openplatform/oauth/authorizesw")
+                ):
+                    raise RuntimeError("CAS 返回的 authorizesw 地址非法，未拿到有效授权码")
+
+                r3, callback_url = _redirect_once(
+                    sw_url,
+                    referer=login_url,
+                    expected_hosts={app_host},
+                )
+
+                parsed_callback = urlparse(callback_url)
+                callback_qs = parse_qs(parsed_callback.query)
+                app_code = (callback_qs.get("code") or [None])[0]
+                callback_state = (callback_qs.get("state") or [None])[0]
+                if (
+                    not app_code
+                    or callback_state != state
+                    or not parsed_callback.path.endswith("/web/cas/oauth2url.html")
+                ):
+                    raise RuntimeError("开放平台回调地址非法，未进入业务系统 callback")
+
+                callback_resp = self.get(
+                    callback_url,
+                    headers=common_headers,
+                    allow_redirects=False,
+                    timeout=(1.0, 5.0),
+                )
+                if callback_resp.status_code not in (200, 302, 303):
+                    raise RuntimeError(
+                        f"业务系统 callback 返回异常 HTTP {callback_resp.status_code}"
+                    )
+
+                final_response = callback_resp
+                if callback_resp.status_code in (302, 303):
+                    location = callback_resp.headers.get("Location")
+                    if not location:
+                        raise RuntimeError("业务系统 callback 未返回首页跳转地址")
+                    index_url = urljoin(callback_resp.url, location)
+                    final_response = self.get(
+                        index_url,
+                        headers=common_headers,
+                        allow_redirects=True,
+                        timeout=(1.0, 5.0),
+                    )
+
+                _ensure_app_session(final_response)
+            except Exception as direct_exc:
+                logger.warning(f"⚠️纯 OAuth 直跳失败，改用兼容 CAS 表单链路：{direct_exc}")
+
+                # 兼容链路：若 login oauth authorize 直接落到 CAS 登录页，则解析隐藏字段并补做表单登录
+                r1, login_url = _redirect_once(
+                    Urls.JUMP_URL.value,
+                    params=params,
+                    expected_hosts={"login.xjtu.edu.cn"},
+                )
+
+                auto_headers = dict(common_headers)
+                auto_headers["Referer"] = r1.url
+
+                r2 = self.get(
+                    login_url,
+                    headers=auto_headers,
+                    allow_redirects=True,
+                    timeout=(1.0, 8.0),
+                )
+
+                final_url_2 = str(getattr(r2, "url", "") or "")
+                parsed_r2 = urlparse(final_url_2)
+
+                if app_host in final_url_2:
+                    _ensure_app_session(r2)
+                else:
+                    if not (
+                        parsed_r2.netloc == "login.xjtu.edu.cn"
+                        and parsed_r2.path.startswith("/cas/login")
+                    ):
+                        body = (r2.text or "")[:300].replace("\n", " ")
+                        raise RuntimeError(
+                            f"第二步未进入预期页面。final_url={final_url_2}，响应片段={body}"
+                        )
+
+                    if not encrypted_password:
+                        raise RuntimeError("进入了 CAS 登录页，但当前无法构造表单登录所需加密密码")
+
+                    login_page_html = r2.text or ""
+                    service = parse_qs(parsed_r2.query).get("service", [None])[0]
+                    if not service:
+                        service = _extract_input_value(login_page_html, "service", "")
+
+                    execution = _extract_input_value(login_page_html, "execution", "")
+                    mfa_state = _extract_input_value(login_page_html, "mfaState", "")
+                    fp_visitor_id = _extract_input_value(login_page_html, "fpVisitorId", "")
+                    current_menu = _extract_input_value(login_page_html, "currentMenu", "1")
+                    fail_n = _extract_input_value(login_page_html, "failN", "0")
+                    geolocation = _extract_input_value(login_page_html, "geolocation", "")
+                    trust_agent = _extract_input_value(login_page_html, "trustAgent", "")
+                    submit1 = _extract_input_value(login_page_html, "submit1", "Login1")
+
+                    if not service:
+                        raise RuntimeError("CAS 登录页中未找到 service 参数。")
+                    if not execution:
+                        raise RuntimeError("CAS 登录页中未找到 execution 字段，无法提交表单登录。")
+
+                    form_data = {
+                        "service": service,
+                        "username": username,
+                        "password": encrypted_password,
+                        "captcha": "",
+                        "currentMenu": current_menu or "1",
+                        "failN": fail_n or "0",
+                        "mfaState": mfa_state,
+                        "execution": execution,
+                        "_eventId": "submit",
+                        "geolocation": geolocation,
+                        "fpVisitorId": fp_visitor_id,
+                        "trustAgent": trust_agent,
+                        "submit1": submit1 or "Login1",
+                    }
+
+                    post_headers = dict(common_headers)
+                    post_headers.update(
+                        {
+                            "Referer": r2.url,
+                            "Origin": "https://login.xjtu.edu.cn",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        }
+                    )
+
+                    r3 = self.post(
+                        r2.url,
+                        headers=post_headers,
+                        data=form_data,
+                        allow_redirects=True,
+                        timeout=(1.0, 15.0),
+                    )
+
+                    final_url_3 = str(getattr(r3, "url", "") or "")
+                    parsed_r3 = urlparse(final_url_3)
+
+                    if parsed_r3.netloc == "login.xjtu.edu.cn" and parsed_r3.path.startswith(
+                        "/cas/login"
+                    ):
+                        body = (r3.text or "")[:500].replace("\n", " ")
+                        raise RuntimeError(
+                            "CAS 表单登录后仍停留在登录页，可能原因：execution/mfaState 已失效、密码加密不匹配、需要验证码，"
+                            f"响应片段={body}"
+                        )
+
+                    if app_host in final_url_3:
+                        _ensure_app_session(r3)
+                    else:
+                        home_resp = self.get(
+                            f"{app_home_prefix}/web/index.html",
+                            headers=common_headers,
+                            allow_redirects=True,
+                            timeout=(1.0, 8.0),
+                        )
+                        _ensure_app_session(home_resp)
+
         except Exception as e:
             logger.error(f"❌跳转到体育场馆预约应用失败：{e}")
             return False
 
-        final_url = str(getattr(response, "url", "") or "")
-        logger.info(f"🏸预约应用跳转完成，final_url={final_url}")
-
-        # 跳转发出去不代表成功，必须继续探测预约应用态
         ok = self.probe_booking_app_login()
         if not ok:
             logger.warning(
-                f"⚠️预约应用跳转后仍未建立有效登录态：user={user_key}, final_url={final_url}"
+                f"⚠️预约应用跳转后仍未建立有效登录态：user={user_key}"
             )
             return False
 
         return True
+
 
 
 class UserSessionManager:
@@ -1069,8 +1370,6 @@ class UserSessionManager:
             )
 
         timing = {}
-
-        do_jump = True
 
         if do_jump:
             t0 = time.perf_counter()

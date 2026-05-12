@@ -26,56 +26,62 @@
 
 .ai-assistant-suggestions{
   background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
-  padding: 1rem 1rem 1.15rem !important;
+  padding: .65rem .8rem .75rem !important;
+  flex: 0 0 auto;
 }
 
 .ai-quick-task-card{
   width: 100%;
   background: #ffffff;
   border: 1px solid #e2e8f0;
-  border-radius: 18px;
-  padding: 1rem 1rem 1.1rem;
-  box-shadow: 0 10px 24px rgba(15,23,42,.05);
+  border-radius: 14px;
+  padding: .75rem .8rem .8rem;
+  box-shadow: 0 8px 18px rgba(15,23,42,.04);
 }
 
 .ai-quick-task-list{
   display: flex;
-  gap: .65rem;
+  gap: .45rem;
   flex-wrap: wrap;
-  min-height: 52px;
+  min-height: 0;
+  max-height: 92px;
+  overflow: auto;
 }
 
 .ai-quick-task-empty{
-  padding: .85rem 1rem;
+  padding: .65rem .8rem;
   border: 1px dashed #cbd5e1;
-  border-radius: 14px;
-  background: rgba(148,163,184,.07);
+  border-radius: 12px;
+  background: rgba(148,163,184,.06);
 }
 
 .ai-quick-task-editor{
-  margin-top: 1rem;
-  padding-top: 1rem;
+  margin-top: .75rem;
+  padding-top: .75rem;
   border-top: 1px dashed #cbd5e1;
 }
 
 .ai-quick-task-editor textarea{
   resize: vertical;
-  min-height: 150px;
-  max-height: 280px;
+  min-height: 96px;
+  max-height: 160px;
 }
 
 .ai-suggestion-chip{
   border-radius: 999px;
-  padding: .5rem .85rem;
-  line-height: 1.45;
+  padding: .36rem .7rem;
+  line-height: 1.35;
+  font-size: .88rem;
 }
 
 .ai-assistant-messages{
   overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
   background:
     radial-gradient(circle at top left, rgba(99,102,241,.08), transparent 24%),
     linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);
-  padding-bottom: 2rem !important;
+  padding-bottom: 1.25rem !important;
 }
 
 .ai-bubble{
@@ -237,10 +243,15 @@
   }
 
   .ai-quick-task-card{
-    padding: .9rem;
+    padding: .7rem;
   }
 
   .ai-quick-task-list{
-    gap: .5rem;
+    gap: .4rem;
+    max-height: 84px;
+  }
+
+  .ai-assistant-suggestions{
+    padding: .55rem .65rem .65rem !important;
   }
 }
