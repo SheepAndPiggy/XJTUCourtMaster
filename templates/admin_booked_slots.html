@@ -4,56 +4,67 @@
 <div class="hero-panel mb-4">
   <div>
     <div class="small text-uppercase text-secondary mb-2">Admin Console</div>
-    <h1 class="h3 fw-bold mb-2">成员成功场次汇总</h1>
-    <p class="text-secondary mb-0">按日期查看指定成员已经成功抢到的场次记录。</p>
+    <h1 class="h3 fw-bold mb-2">成员场次汇总</h1>
+    <p class="text-secondary mb-0">按日期查看指定成员的场次记录。页面支持全选、反选和快速查看详情，适合作为管理员本地数据库汇总页。</p>
   </div>
   <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_dashboard') }}">返回管理员面板</a>
 </div>
 
-<form method="get" class="panel-card shadow-sm mb-4">
+<form method="get" class="panel-card shadow-sm mb-4" id="adminBookedSlotsForm">
   <div class="row g-4">
     <div class="col-lg-3">
       <label class="form-label fw-semibold">指定日期</label>
       <input class="form-control" type="date" name="day" value="{{ selected_day }}">
-      <div class="form-text">只查询这一天的成功抢场记录。</div>
+      <div class="form-text">仅查询这一天的本地数据库场次记录。</div>
     </div>
 
     <div class="col-lg-9">
-      <div class="d-flex justify-content-between align-items-center mb-2">
+      <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
         <label class="form-label fw-semibold mb-0">选择成员（可多选）</label>
-        <div class="small text-secondary">会同时展示用户名、备注和已有成功记录数，方便辨认身份。</div>
+        <div class="d-flex gap-2 flex-wrap">
+          <button type="button" class="btn btn-sm btn-outline-dark" id="selectAllUsersBtn">全选</button>
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="invertUsersBtn">反选</button>
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="clearUsersBtn">清空</button>
+        </div>
+      </div>
+
+      <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <div class="small text-secondary">会同时展示用户名、备注和记录数，方便辨认身份。</div>
+        <div class="small">
+          已选成员：<strong id="selectedUsersCount">{{ selected_users|length }}</strong> 人
+        </div>
       </div>
 
       {% if user_options %}
-      <div class="row g-2">
+      <div class="row g-3" id="userOptionGrid">
         {% for row in user_options %}
         <div class="col-md-6 col-xl-4">
-          <label class="border rounded-3 p-3 w-100 h-100 bg-white">
-            <div class="form-check">
+          <label class="border rounded-4 p-3 w-100 h-100 bg-white shadow-sm user-pick-card">
+            <div class="form-check mb-2">
               <input
-                class="form-check-input"
+                class="form-check-input user-pick-checkbox"
                 type="checkbox"
                 name="users"
                 value="{{ row.username }}"
                 {% if row.username in selected_users %}checked{% endif %}>
               <span class="form-check-label fw-semibold">{{ row.username }}</span>
             </div>
-            <div class="small text-secondary mt-2">
-              <div>备注：{{ row.user_note or '—' }}</div>
-              <div>成功记录：{{ row.booked_count }} 条</div>
-              <div>最近日期：{{ row.last_target_day or '—' }}</div>
+            <div class="small text-secondary d-grid gap-1">
+              <div><span class="fw-semibold text-dark">备注：</span>{{ row.user_note or '—' }}</div>
+              <div><span class="fw-semibold text-dark">记录数：</span>{{ row.booked_count }} 条</div>
+              <div><span class="fw-semibold text-dark">最近日期：</span>{{ row.last_target_day or '—' }}</div>
             </div>
           </label>
         </div>
         {% endfor %}
       </div>
       {% else %}
-      <div class="empty-panel">当前还没有任何成功抢场记录可供汇总。</div>
+      <div class="empty-panel">当前还没有可供汇总的成员场次记录。</div>
       {% endif %}
     </div>
   </div>
 
-  <div class="d-flex gap-2 mt-4">
+  <div class="d-flex gap-2 mt-4 flex-wrap">
     <button class="btn btn-dark" type="submit">开始查询</button>
     <a class="btn btn-outline-secondary" href="{{ url_for('admin_booked_slots') }}">清空筛选</a>
   </div>
@@ -64,7 +75,7 @@
   <div class="text-secondary">
     查询日期：<strong>{{ selected_day }}</strong>；
     已选成员 <strong>{{ selected_users|length }}</strong> 人；
-    共找到 <strong>{{ total_count }}</strong> 条成功记录。
+    共找到 <strong>{{ total_count }}</strong> 条记录。
   </div>
 </div>
 
@@ -87,32 +98,104 @@
             <th>场馆名称</th>
             <th>场地名称</th>
             <th>时间段</th>
+            <th>状态</th>
             <th>订单号</th>
             <th>金额</th>
             <th>记录时间</th>
+            <th class="text-end">操作</th>
           </tr>
         </thead>
         <tbody>
           {% for row in group.rows %}
           <tr>
-            <td>{{ row.target_day }}</td>
-            <td>{{ row.venue_name or row.venue_id }}</td>
-            <td>{{ row.display_name or row.field_id or '-' }}</td>
-            <td>{{ row.time_no }}</td>
+            <td>{{ row.target_day or '-' }}</td>
+            <td>{{ row.service_name or row.venue_name or row.venue_id or row.service_id or '-' }}</td>
+            <td>{{ row.field_name or row.display_name or row.field_id or '-' }}</td>
+            <td>{{ row.time_no or '-' }}</td>
+            <td>
+              <span class="badge text-bg-light border">{{ row.order_status_text or row.result_message or '—' }}</span>
+            </td>
             <td><code>{{ row.order_id or '-' }}</code></td>
-            <td>{{ row.price if row.price is not none else '-' }}</td>
-            <td>{{ row.created_at }}</td>
+            <td>
+              {% if row.detail_price is not none %}
+                {{ row.detail_price }}
+              {% elif row.price is not none %}
+                {{ row.price }}
+              {% else %}
+                -
+              {% endif %}
+            </td>
+            <td>{{ row.order_created_at or row.created_at or row.synced_at or '-' }}</td>
+            <td class="text-end">
+              {% if row.sync_id %}
+              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('my_court_detail', sync_id=row.sync_id) }}">查看凭据</a>
+              {% else %}
+              <span class="text-secondary small">—</span>
+              {% endif %}
+            </td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
     {% else %}
-    <div class="empty-panel">该成员在 {{ selected_day }} 没有成功场次记录。</div>
+    <div class="empty-panel">该成员在 {{ selected_day }} 没有场次记录。</div>
     {% endif %}
   </div>
   {% endfor %}
 {% else %}
 <div class="empty-panel">请选择至少一位成员并指定日期后再查询。</div>
 {% endif %}
+
+<style>
+  .user-pick-card {
+    transition: all .18s ease;
+    cursor: pointer;
+  }
+  .user-pick-card:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 .5rem 1rem rgba(0,0,0,.08) !important;
+    border-color: rgba(13, 110, 253, .28) !important;
+  }
+</style>
+
+<script>
+  (function () {
+    const checkboxes = Array.from(document.querySelectorAll('.user-pick-checkbox'));
+    const selectedCount = document.getElementById('selectedUsersCount');
+    const selectAllBtn = document.getElementById('selectAllUsersBtn');
+    const invertBtn = document.getElementById('invertUsersBtn');
+    const clearBtn = document.getElementById('clearUsersBtn');
+
+    function refreshCount() {
+      if (!selectedCount) return;
+      selectedCount.textContent = String(checkboxes.filter(cb => cb.checked).length);
+    }
+
+    checkboxes.forEach(cb => cb.addEventListener('change', refreshCount));
+
+    if (selectAllBtn) {
+      selectAllBtn.addEventListener('click', function () {
+        checkboxes.forEach(cb => { cb.checked = true; });
+        refreshCount();
+      });
+    }
+
+    if (invertBtn) {
+      invertBtn.addEventListener('click', function () {
+        checkboxes.forEach(cb => { cb.checked = !cb.checked; });
+        refreshCount();
+      });
+    }
+
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        checkboxes.forEach(cb => { cb.checked = false; });
+        refreshCount();
+      });
+    }
+
+    refreshCount();
+  })();
+</script>
 {% endblock %}

@@ -617,16 +617,36 @@ class Database:
         return rows
 
     def list_users_with_booked_slot_summary(self) -> List[Dict[str, Any]]:
+        """
+        管理员“成员场次汇总”与“我的场次”统一使用 user_order_sync 作为来源。
+        优先展示允许登录名单中的成员；若库里已有历史订单但允许名单中已不存在，
+        也会一并展示，避免遗漏历史数据。
+        """
         rows = self._fetchall("""
-            SELECT
-                s.user_key AS username,
-                COALESCE(a.note, '') AS user_note,
-                COUNT(*) AS booked_count,
-                MAX(s.target_day) AS last_target_day
-            FROM user_booked_slot s
-            LEFT JOIN allowed_site_user a ON a.username = s.user_key
-            GROUP BY s.user_key, a.note
-            ORDER BY s.user_key ASC
+            SELECT t.username, t.user_note, t.booked_count, t.last_target_day
+            FROM (
+                SELECT
+                    a.username AS username,
+                    COALESCE(a.note, '') AS user_note,
+                    COUNT(u.sync_id) AS booked_count,
+                    MAX(u.target_day) AS last_target_day
+                FROM allowed_site_user a
+                LEFT JOIN user_order_sync u ON u.user_key = a.username
+                GROUP BY a.username, a.note
+
+                UNION ALL
+
+                SELECT
+                    u.user_key AS username,
+                    '' AS user_note,
+                    COUNT(u.sync_id) AS booked_count,
+                    MAX(u.target_day) AS last_target_day
+                FROM user_order_sync u
+                LEFT JOIN allowed_site_user a ON a.username = u.user_key
+                WHERE a.username IS NULL
+                GROUP BY u.user_key
+            ) t
+            ORDER BY t.username ASC
             """)
         for row in rows:
             row["booked_count"] = int(row.get("booked_count") or 0)
@@ -638,10 +658,14 @@ class Database:
         user_keys: Optional[Sequence[str]] = None,
         target_day: Optional[str | date] = None,
     ) -> List[Dict[str, Any]]:
+        """
+        管理员汇总页直接读取 user_order_sync，本地数据库查询，不触发任何网络请求。
+        数据口径与“我的场次”完全一致。
+        """
         sql = """
-            SELECT s.*, COALESCE(a.note, '') AS user_note
-            FROM user_booked_slot s
-            LEFT JOIN allowed_site_user a ON a.username = s.user_key
+            SELECT u.*, COALESCE(a.note, '') AS user_note
+            FROM user_order_sync u
+            LEFT JOIN allowed_site_user a ON a.username = u.user_key
         """
         params: List[Any] = []
         conditions: List[str] = []
@@ -649,11 +673,11 @@ class Database:
         cleaned_users = [str(x).strip() for x in (user_keys or []) if str(x).strip()]
         if cleaned_users:
             placeholders = ", ".join(["%s"] * len(cleaned_users))
-            conditions.append(f"s.user_key IN ({placeholders})")
+            conditions.append(f"u.user_key IN ({placeholders})")
             params.extend(cleaned_users)
 
         if target_day:
-            conditions.append("s.target_day = %s")
+            conditions.append("u.target_day = %s")
             params.append(_parse_date(target_day))
 
         if conditions:
@@ -661,11 +685,10 @@ class Database:
 
         sql += """
             ORDER BY
-                s.user_key ASC,
-                s.target_day ASC,
-                COALESCE(s.start_at, s.order_created_at, s.created_at) ASC,
-                s.time_no ASC,
-                s.booked_id ASC
+                u.user_key ASC,
+                u.target_day DESC,
+                COALESCE(u.order_success_at, u.order_created_at, u.created_at) DESC,
+                u.sync_id DESC
         """
         return self._fetchall(sql, tuple(params))
 

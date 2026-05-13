@@ -715,6 +715,7 @@ def create_app() -> Flask:
     @app.get("/admin/booked-slots")
     @admin_required
     def admin_booked_slots():
+        # 仅从本地数据库读取 user_order_sync；不在该页面触发任何网络同步。
         user_options = g.db.list_users_with_booked_slot_summary()
         user_map = {str(row.get("username") or ""): row for row in user_options}
 
@@ -735,13 +736,15 @@ def create_app() -> Flask:
         grouped_rows = []
         if selected_users:
             rows = g.db.list_booked_slots_for_admin(
-                user_keys=selected_users, target_day=selected_day
+                user_keys=selected_users,
+                target_day=selected_day,
             )
             grouped_map = {
                 username: {
                     "username": username,
                     "note": (user_map.get(username) or {}).get("user_note") or "",
                     "rows": [],
+                    "count": 0,
                 }
                 for username in selected_users
             }
@@ -752,8 +755,10 @@ def create_app() -> Flask:
                         "username": username,
                         "note": row.get("user_note") or "",
                         "rows": [],
+                        "count": 0,
                     }
                 grouped_map[username]["rows"].append(row)
+                grouped_map[username]["count"] += 1
 
             grouped_rows = [grouped_map[username] for username in selected_users]
 
@@ -1123,7 +1128,11 @@ def create_app() -> Flask:
     @app.get("/my-courts/<int:sync_id>")
     @login_required
     def my_court_detail(sync_id: int):
-        row = g.db.get_user_order_sync_row(sync_id, session["user_key"])
+        row = (
+            g.db.get_user_order_sync_row(sync_id)
+            if session.get("is_admin")
+            else g.db.get_user_order_sync_row(sync_id, session["user_key"])
+        )
         if not row:
             abort(404)
 
@@ -1149,7 +1158,11 @@ def create_app() -> Flask:
     @app.get("/my-courts/<int:sync_id>/screenshot")
     @login_required
     def download_my_court_screenshot(sync_id: int):
-        row = g.db.get_user_order_sync_row(sync_id, session["user_key"])
+        row = (
+            g.db.get_user_order_sync_row(sync_id)
+            if session.get("is_admin")
+            else g.db.get_user_order_sync_row(sync_id, session["user_key"])
+        )
         if not row:
             abort(404)
 
