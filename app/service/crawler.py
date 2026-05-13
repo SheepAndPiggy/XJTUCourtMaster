@@ -684,16 +684,47 @@ class UserSession(requests.Session):
                 )
             return response, next_url
 
+        def _is_login_authorize_url(url: str) -> bool:
+            parsed = urlparse(url)
+            return parsed.netloc == "login.xjtu.edu.cn" and parsed.path.startswith(
+                "/cas/oauth2.0/authorize"
+            )
+
+        def _is_login_cas_url(url: str) -> bool:
+            parsed = urlparse(url)
+            return parsed.netloc == "login.xjtu.edu.cn" and parsed.path.startswith(
+                "/cas/login"
+            )
+
+        def _is_org_authorize_url(url: str) -> bool:
+            parsed = urlparse(url)
+            return parsed.netloc == "org.xjtu.edu.cn" and parsed.path.startswith(
+                "/openplatform/oauth/authorize"
+            )
+
+        def _is_expected_auth_entry(url: str) -> bool:
+            parsed = urlparse(url)
+            if parsed.netloc == app_host and parsed.path.startswith("/web/"):
+                return True
+            return _is_login_authorize_url(url) or _is_login_cas_url(url) or _is_org_authorize_url(url)
+
         try:
-            # 先尝试纯 OAuth 直跳链路：org authorize -> login oauth authorize -> authorizesw -> app callback
+            # 先尝试旧版纯 OAuth 直跳链路：login oauth authorize -> authorizesw -> app callback
+            # 若学校改成 org/openplatform/oauth/authorize 作为第一跳，则自动切到兼容模式。
             try:
-                r1, login_url = _redirect_once(
+                r1, auth_url = _redirect_once(
                     Urls.JUMP_URL.value,
                     params=params,
-                    expected_hosts={"login.xjtu.edu.cn"},
+                    expected_hosts={"login.xjtu.edu.cn", "org.xjtu.edu.cn", app_host},
                 )
+
+                if not _is_login_authorize_url(auth_url):
+                    raise RuntimeError(
+                        f"第一跳进入的是新统一认证入口而非旧 login oauth authorize：{auth_url}"
+                    )
+
                 r2, sw_url = _redirect_once(
-                    login_url,
+                    auth_url,
                     referer=r1.url,
                     expected_hosts={"org.xjtu.edu.cn"},
                 )
@@ -711,7 +742,7 @@ class UserSession(requests.Session):
 
                 r3, callback_url = _redirect_once(
                     sw_url,
-                    referer=login_url,
+                    referer=auth_url,
                     expected_hosts={app_host},
                 )
 
@@ -752,20 +783,24 @@ class UserSession(requests.Session):
 
                 _ensure_app_session(final_response)
             except Exception as direct_exc:
-                logger.warning(f"⚠️纯 OAuth 直跳失败，改用兼容 CAS 表单链路：{direct_exc}")
+                logger.warning(f"⚠️纯 OAuth 直跳失败，改用兼容统一认证链路：{direct_exc}")
 
-                # 兼容链路：若 login oauth authorize 直接落到 CAS 登录页，则解析隐藏字段并补做表单登录
-                r1, login_url = _redirect_once(
+                # 兼容链路：允许第一跳先落到 org/openplatform/oauth/authorize，
+                # 再根据最终结果决定是直接进业务系统，还是补做 CAS 表单登录。
+                r1, auth_url = _redirect_once(
                     Urls.JUMP_URL.value,
                     params=params,
-                    expected_hosts={"login.xjtu.edu.cn"},
+                    expected_hosts={"login.xjtu.edu.cn", "org.xjtu.edu.cn", app_host},
                 )
+
+                if not _is_expected_auth_entry(auth_url):
+                    raise RuntimeError(f"第一跳不是预期认证入口：{auth_url}")
 
                 auto_headers = dict(common_headers)
                 auto_headers["Referer"] = r1.url
 
                 r2 = self.get(
-                    login_url,
+                    auth_url,
                     headers=auto_headers,
                     allow_redirects=True,
                     timeout=(1.0, 8.0),
@@ -782,8 +817,10 @@ class UserSession(requests.Session):
                         and parsed_r2.path.startswith("/cas/login")
                     ):
                         body = (r2.text or "")[:300].replace("\n", " ")
+                        chain_urls = " -> ".join(_collect_chain_urls(r2))
                         raise RuntimeError(
-                            f"第二步未进入预期页面。final_url={final_url_2}，响应片段={body}"
+                            f"统一认证跟跳后未进入业务系统，也未落到 CAS 登录页。final_url={final_url_2}，"
+                            f"chain={chain_urls}，响应片段={body}"
                         )
 
                     if not encrypted_password:
