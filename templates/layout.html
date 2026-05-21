@@ -24,7 +24,7 @@
 </div>
 {% endif %}
 <nav class="navbar navbar-expand-lg navbar-dark glass-nav sticky-top">
-  <div class="container">
+  <div class="container-fluid px-3 px-xl-4">
     <a class="navbar-brand fw-bold" href="{{ url_for('home') }}">
       <i class="bi bi-lightning-charge-fill me-1"></i> XJTUCourtMaster
     </a>
@@ -46,21 +46,23 @@
         <li class="nav-item"><a class="nav-link" href="{{ url_for('favorites') }}">我的收藏</a></li>
         <li class="nav-item"><a class="nav-link" href="{{ url_for('tasks') }}">我的任务</a></li>
         <li class="nav-item"><a class="nav-link" href="{{ url_for('my_courts') }}">我的场次</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('guide') }}">操作手册</a></li>
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('pending_mfa_list') }}">短信验证{% if pending_mfa_count %}<span class="badge text-bg-warning ms-1">{{ pending_mfa_count }}</span>{% endif %}</a></li>
         <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% else %}
         <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_dashboard') }}">管理员面板</a></li>
         <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_allowlist') }}">允许登录名单</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('guide') }}">操作手册</a></li>
-          <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
+            <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% endif %}
       </ul>
-      <div class="d-flex align-items-center gap-3">
+      <div class="nav-actions d-flex align-items-center gap-2 gap-xl-3 flex-nowrap ms-lg-3">
         <span class="user-pill"><i class="bi bi-person-circle me-1"></i>{{ current_user_key }}</span>
+          <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('guide') }}">
+            <i class="bi bi-journal-richtext me-1"></i>操作手册
+          </a>
           {% if session.get("user_key") and not session.get("is_admin") %}
               <button
-                class="btn btn-sm btn-outline-warning"
+                class="btn btn-sm btn-outline-warning nav-refresh-btn"
                 type="button"
                 id="forceRefreshLoginBtn"
                 data-start-url="{{ url_for('force_refresh_login') }}"
@@ -68,7 +70,7 @@
                 强制刷新登录
               </button>
             {% endif %}
-          <a class="btn btn-sm btn-outline-light" href="{{ url_for('logout') }}">退出</a>
+          <a class="btn btn-sm btn-outline-light nav-logout-btn" href="{{ url_for('logout') }}">退出</a>
       </div>
     </div>
     {% endif %}
@@ -128,6 +130,7 @@
               autocomplete="one-time-code"
               required>
             <div class="form-text" id="forceRefreshPhoneHint"></div>
+            <div class="small text-secondary mt-2">系统会同时监听 SmsForwarder 自动推送；若验证码先到，将自动继续，无需手动提交。</div>
           </div>
         </div>
 
@@ -163,6 +166,8 @@
   const phoneHint = document.getElementById("forceRefreshPhoneHint");
   const alertBox = document.getElementById("forceRefreshMfaAlert");
   const submitBtn = document.getElementById("forceRefreshMfaSubmitBtn");
+  let mfaPollTimer = null;
+  let currentStatusUrl = "";
 
   function showModalError(message) {
     alertBox.textContent = message || "操作失败";
@@ -181,6 +186,50 @@
       return { ok: false, message: "服务器返回格式异常" };
     }
   }
+
+  function stopMfaPolling() {
+    if (mfaPollTimer) {
+      window.clearInterval(mfaPollTimer);
+      mfaPollTimer = null;
+    }
+  }
+
+  async function pollMfaStatus() {
+    if (!currentStatusUrl) return;
+    try {
+      const resp = await fetch(currentStatusUrl, {
+        headers: { "X-Requested-With": "XMLHttpRequest" }
+      });
+      const data = await parseJsonSafe(resp);
+      if (!resp.ok || !data.ok) {
+        return;
+      }
+      if (data.resolved && data.status === "SUCCESS") {
+        stopMfaPolling();
+        modal.hide();
+        window.alert(data.message || "验证码已自动处理完成。");
+        if (data.redirect_url) {
+          window.location.href = data.redirect_url;
+          return;
+        }
+        window.location.reload();
+      }
+    } catch (err) {
+      // ignore poll errors
+    }
+  }
+
+  function startMfaPolling(statusUrl) {
+    stopMfaPolling();
+    currentStatusUrl = statusUrl || "";
+    if (!currentStatusUrl) return;
+    mfaPollTimer = window.setInterval(pollMfaStatus, 2000);
+  }
+
+  modalEl.addEventListener("hidden.bs.modal", function () {
+    stopMfaPolling();
+    currentStatusUrl = "";
+  });
 
   btn.addEventListener("click", async function () {
     const ok = window.confirm("这会强制重新登录学校端账号，而不是使用数据库中的恢复会话。确定继续吗？");
@@ -209,6 +258,7 @@
           ? `请输入发送到 ${data.masked_phone} 的验证码`
           : "请输入短信验证码";
         modal.show();
+        startMfaPolling(data.status_url || "");
         setTimeout(() => phoneInput.focus(), 200);
         return;
       }
@@ -256,6 +306,7 @@
         return;
       }
 
+      stopMfaPolling();
       modal.hide();
       window.alert(data.message || "验证码验证成功，已完成强制刷新登录。");
       window.location.reload();

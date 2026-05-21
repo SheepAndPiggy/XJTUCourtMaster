@@ -108,4 +108,7 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
             "COURT_PAY_TOKEN_SUFFIX",
             "synjoneshttp://202.117.17.144:8071",
         ),
+        "SMS_FORWARDER_SECRET": env_str("SMS_FORWARDER_SECRET", None),
+        "SMS_MFA_WAIT_SECONDS": env_int("SMS_MFA_WAIT_SECONDS", 180),
+        "SMS_MFA_POLL_INTERVAL": env_float("SMS_MFA_POLL_INTERVAL", 2.0),
     }

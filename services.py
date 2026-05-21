@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import importlib.util
+import fcntl
 import json
+import os
 import random
 import re
+import secrets
 import sys
 import threading
+import time as pytime
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta
@@ -299,7 +303,7 @@ def build_booking_strategy_profile(
             executor_name="hot",
             captcha_low=2,
             captcha_high=4,
-            captcha_max_age_seconds=6.0,
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 8.0)),
             prefetch_lead_seconds=3.8,
             refresh_offsets=[-3.8, 1.2],
             refresh_budget=2,
@@ -314,7 +318,7 @@ def build_booking_strategy_profile(
             executor_name="default",
             captcha_low=1,
             captcha_high=2,
-            captcha_max_age_seconds=5.0,
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 7.0)),
             prefetch_lead_seconds=2.8,
             refresh_offsets=[-2.8],
             refresh_budget=1,
@@ -328,7 +332,7 @@ def build_booking_strategy_profile(
         executor_name="default",
         captcha_low=1,
         captcha_high=1,
-        captcha_max_age_seconds=4.0,
+        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)),
         prefetch_lead_seconds=1.8,
         refresh_offsets=[-1.8],
         refresh_budget=1,
@@ -1395,9 +1399,10 @@ class Database:
             INSERT INTO pending_mfa_login (
                 challenge_id, purpose, username, password,
                 device_id, mfa_state, gid, phone, next_url, expire_at,
-                session_state
+                session_state, status, last_message, phone_code, code_source,
+                raw_sms_json, resolved_at, code_received_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', NULL, NULL, NULL, NULL, NULL, NULL)
             ON DUPLICATE KEY UPDATE
                 purpose = VALUES(purpose),
                 username = VALUES(username),
@@ -1408,7 +1413,14 @@ class Database:
                 phone = VALUES(phone),
                 next_url = VALUES(next_url),
                 expire_at = VALUES(expire_at),
-                session_state = VALUES(session_state)
+                session_state = VALUES(session_state),
+                status = 'PENDING',
+                last_message = NULL,
+                phone_code = NULL,
+                code_source = NULL,
+                raw_sms_json = NULL,
+                resolved_at = NULL,
+                code_received_at = NULL
             """,
             (
                 challenge_id,
@@ -1431,7 +1443,8 @@ class Database:
             SELECT
                 challenge_id, purpose, username, password,
                 device_id, mfa_state, gid, phone, next_url, expire_at,
-                session_state
+                session_state, status, last_message, phone_code, code_source,
+                raw_sms_json, resolved_at, code_received_at, created_at, updated_at
             FROM pending_mfa_login
             WHERE challenge_id = %s
             LIMIT 1
@@ -1455,7 +1468,139 @@ class Database:
         elif session_state_raw in (None, ""):
             row["session_state"] = None
 
+        raw_sms_json = row.get("raw_sms_json")
+        if isinstance(raw_sms_json, str) and raw_sms_json.strip():
+            try:
+                row["raw_sms_json"] = json.loads(raw_sms_json)
+            except Exception:
+                pass
+
+        row["status"] = str(row.get("status") or "PENDING").upper()
         return row
+
+
+    def list_pending_mfa_logins(
+        self,
+        *,
+        username: Optional[str] = None,
+        include_resolved: bool = False,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        sql = """
+            SELECT
+                challenge_id, purpose, username, password,
+                device_id, mfa_state, gid, phone, next_url, expire_at,
+                session_state, status, last_message, phone_code, code_source,
+                raw_sms_json, resolved_at, code_received_at, created_at, updated_at
+            FROM pending_mfa_login
+            WHERE expire_at >= %s
+        """
+        params: List[Any] = [datetime.now()]
+        if username:
+            sql += " AND username = %s"
+            params.append(username)
+        if not include_resolved:
+            sql += " AND COALESCE(status, 'PENDING') NOT IN ('SUCCESS', 'CANCELLED')"
+        sql += " ORDER BY created_at DESC LIMIT %s"
+        params.append(int(limit))
+        rows = self._fetchall(sql, tuple(params))
+        normalized: List[Dict[str, Any]] = []
+        for row in rows:
+            challenge_id = str(row.get("challenge_id") or "")
+            item = self.get_pending_mfa_login(challenge_id)
+            if item:
+                normalized.append(item)
+        return normalized
+
+    def count_pending_mfa_logins(self, username: Optional[str] = None) -> int:
+        sql = """
+            SELECT COUNT(*) AS c
+            FROM pending_mfa_login
+            WHERE expire_at >= %s
+              AND COALESCE(status, 'PENDING') NOT IN ('SUCCESS', 'CANCELLED')
+        """
+        params: List[Any] = [datetime.now()]
+        if username:
+            sql += " AND username = %s"
+            params.append(username)
+        row = self._fetchone(sql, tuple(params))
+        return int((row or {}).get("c") or 0)
+
+    def claim_pending_mfa_login(
+        self,
+        challenge_id: str,
+        *,
+        phone_code: str,
+        code_source: str,
+        raw_sms_json: Any = None,
+    ) -> bool:
+        raw_sms_json_text = (
+            json.dumps(raw_sms_json, ensure_ascii=False, default=_json_default)
+            if raw_sms_json is not None
+            else None
+        )
+        affected = self._execute(
+            """
+            UPDATE pending_mfa_login
+            SET status = 'PROCESSING',
+                phone_code = %s,
+                code_source = %s,
+                raw_sms_json = COALESCE(%s, raw_sms_json),
+                code_received_at = COALESCE(code_received_at, CURRENT_TIMESTAMP),
+                last_message = '验证码已收到，正在自动处理',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE challenge_id = %s
+              AND expire_at >= %s
+              AND COALESCE(status, 'PENDING') IN ('PENDING', 'FAILED')
+            """,
+            (
+                str(phone_code or "").strip(),
+                str(code_source or "manual")[:32],
+                raw_sms_json_text,
+                challenge_id,
+                datetime.now(),
+            ),
+        )
+        return int(affected or 0) == 1
+
+    def set_pending_mfa_login_status(
+        self,
+        challenge_id: str,
+        *,
+        status: str,
+        last_message: str = "",
+        phone_code: Optional[str] = None,
+        code_source: Optional[str] = None,
+        raw_sms_json: Any = None,
+    ) -> int:
+        raw_sms_json_text = (
+            json.dumps(raw_sms_json, ensure_ascii=False, default=_json_default)
+            if raw_sms_json is not None
+            else None
+        )
+        resolved_at_sql = "CURRENT_TIMESTAMP" if str(status or "").upper() == "SUCCESS" else "NULL"
+        sql = f"""
+            UPDATE pending_mfa_login
+            SET status = %s,
+                last_message = %s,
+                phone_code = COALESCE(%s, phone_code),
+                code_source = COALESCE(%s, code_source),
+                raw_sms_json = COALESCE(%s, raw_sms_json),
+                resolved_at = {resolved_at_sql},
+                updated_at = CURRENT_TIMESTAMP
+            WHERE challenge_id = %s
+        """
+        return self._execute(
+            sql,
+            (
+                str(status or "PENDING").upper(),
+                str(last_message or "")[:255],
+                phone_code,
+                code_source,
+                raw_sms_json_text,
+                challenge_id,
+            ),
+        )
 
     def delete_pending_mfa_login(self, challenge_id: str) -> int:
         return self._execute(
@@ -1661,12 +1806,20 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 next_url       VARCHAR(1024) NULL,
                 expire_at      DATETIME NOT NULL,
                 session_state  LONGTEXT NULL,
+                status         VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+                last_message   VARCHAR(255) NULL,
+                phone_code     VARCHAR(32) NULL,
+                code_source    VARCHAR(32) NULL,
+                raw_sms_json   LONGTEXT NULL,
+                resolved_at    DATETIME NULL,
+                code_received_at DATETIME NULL,
                 created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (challenge_id),
                 KEY idx_pending_mfa_expire (expire_at),
                 KEY idx_pending_mfa_user (username),
-                KEY idx_pending_mfa_purpose (purpose)
+                KEY idx_pending_mfa_purpose (purpose),
+                KEY idx_pending_mfa_status (status)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             """
@@ -1734,6 +1887,30 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
             db._execute(
                 "ALTER TABLE pending_mfa_login ADD COLUMN session_state LONGTEXT NULL AFTER expire_at"
             )
+
+        pending_mfa_extra_columns = {
+            "status": "ALTER TABLE pending_mfa_login ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'PENDING' AFTER session_state",
+            "last_message": "ALTER TABLE pending_mfa_login ADD COLUMN last_message VARCHAR(255) NULL AFTER status",
+            "phone_code": "ALTER TABLE pending_mfa_login ADD COLUMN phone_code VARCHAR(32) NULL AFTER last_message",
+            "code_source": "ALTER TABLE pending_mfa_login ADD COLUMN code_source VARCHAR(32) NULL AFTER phone_code",
+            "raw_sms_json": "ALTER TABLE pending_mfa_login ADD COLUMN raw_sms_json LONGTEXT NULL AFTER code_source",
+            "resolved_at": "ALTER TABLE pending_mfa_login ADD COLUMN resolved_at DATETIME NULL AFTER raw_sms_json",
+            "code_received_at": "ALTER TABLE pending_mfa_login ADD COLUMN code_received_at DATETIME NULL AFTER resolved_at",
+        }
+        for col_name, alter_sql in pending_mfa_extra_columns.items():
+            exists = db._fetchone(
+                """
+                SELECT COLUMN_NAME
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = %s
+                  AND TABLE_NAME = 'pending_mfa_login'
+                  AND COLUMN_NAME = %s
+                LIMIT 1
+                """,
+                (db.config.get("DB_NAME"), col_name),
+            )
+            if not exists:
+                db._execute(alter_sql)
     finally:
         db.close()
 
@@ -2245,7 +2422,9 @@ class LegacyBookingBridge:
                 executor_name="default",
                 captcha_low=1,
                 captcha_high=1,
-                captcha_max_age_seconds=4.0,
+                captcha_max_age_seconds=float(
+                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)
+                ),
                 prefetch_lead_seconds=1.8,
                 refresh_offsets=[-1.8],
                 refresh_budget=1,
@@ -2472,9 +2651,53 @@ class LegacyBookingBridge:
             rt.manager.get_or_login(
                 user_key, force_relogin=force_relogin, validate=False
             )
+            return
         except MFARequiredError as e:
+            db = Database(self.config)
+            try:
+                user = db.load_user_cred(user_key)
+                if not user:
+                    raise RuntimeError(f"用户 {user_key} 缺少已保存的登录凭证，无法继续短信验证")
+                challenge_id = secrets.token_urlsafe(24)
+                db.save_pending_mfa_login(
+                    challenge_id=challenge_id,
+                    purpose="booking_login",
+                    username=user_key,
+                    password=str(user.get("password") or ""),
+                    device_id=e.device_id or str(user.get("device_id") or ""),
+                    mfa_state=e.mfa_state,
+                    gid=e.gid,
+                    phone=e.phone,
+                    next_url="/mfa/pending",
+                    expire_at=datetime.now() + timedelta(minutes=5),
+                    session_state=(e.session_state if isinstance(getattr(e, "session_state", None), dict) else None),
+                )
+            finally:
+                db.close()
+
+            wait_seconds = int(_cfg(self.config, "SMS_MFA_WAIT_SECONDS", 180))
+            poll_interval = float(_cfg(self.config, "SMS_MFA_POLL_INTERVAL", 2.0))
+            logger.warning(
+                f"⚠️用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），已创建挑战 {challenge_id}，等待 SmsForwarder 或网页手动输入"
+            )
+            deadline = pytime.time() + max(5, wait_seconds)
+            while pytime.time() < deadline:
+                db = Database(self.config)
+                try:
+                    item = db.get_pending_mfa_login(challenge_id)
+                finally:
+                    db.close()
+                if not item:
+                    break
+                status = str(item.get("status") or "PENDING").upper()
+                if status == "SUCCESS":
+                    rt.manager.get_or_login(user_key, force_relogin=False, validate=False)
+                    return
+                pytime.sleep(max(0.5, poll_interval))
+
             raise RuntimeError(
-                f"用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），后台任务无法自动完成"
+                f"用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），已等待 {wait_seconds} 秒仍未完成。"
+                f"请等待 SmsForwarder 自动推送，或前往 /mfa/pending 手动输入验证码。挑战ID={challenge_id}"
             )
 
     def _jump_to_booking_app_checked(
@@ -2986,7 +3209,7 @@ class LegacyBookingBridge:
             open_dt = now_local - timedelta(seconds=1)
             end_dt = now_local + timedelta(seconds=30)
         else:
-            start_dt = datetime.combine(open_day, time(8, 39, 52), tzinfo=tz)
+            start_dt = datetime.combine(open_day, time(8, 39, 50), tzinfo=tz)
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
             end_dt = datetime.combine(open_day, time(8, 40, 10), tzinfo=tz)
 
@@ -3085,8 +3308,69 @@ class LegacyBookingBridge:
                 "login_expired": 0,
                 "null_result": 0,
                 "unknown": 0,
+                "captcha_prefetch_error": 0,
             }
             selected_field_info: Optional[Dict[str, Any]] = None
+            captcha_prefill_extra_seconds = float(
+                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 2.0)
+            )
+            submit_start_dt = (
+                now_local - timedelta(seconds=1)
+                if immediate
+                else open_dt
+                - timedelta(seconds=strategy_profile.prefetch_lead_seconds)
+            )
+            captcha_prefill_dt = (
+                now_local - timedelta(seconds=1)
+                if immediate
+                else open_dt
+                - timedelta(
+                    seconds=(
+                        strategy_profile.prefetch_lead_seconds
+                        + max(0.0, captcha_prefill_extra_seconds)
+                    )
+                )
+            )
+            captcha_prefill_done = False
+            captcha_prefill_attempts = 0
+            next_captcha_prefill_retry_at: Optional[datetime] = None
+
+            def _fill_captcha_pool_for_booking(stage: str) -> Optional[Dict[str, Any]]:
+                try:
+                    snapshot = rt.manager.fill_captcha_pool(
+                        user_key,
+                        low_watermark=strategy_profile.captcha_low,
+                        high_watermark=strategy_profile.captcha_high,
+                        max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                    )
+                    _update_runtime_snapshot(
+                        stage=stage,
+                        attempt=attempt,
+                        refresh_index=refresh_index,
+                        captcha_pool=snapshot,
+                    )
+                    pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                    if pool_size < strategy_profile.captcha_low:
+                        logger.warning(
+                            f"⚠️验证码池未达到最低水位：job_id={booking_job_id}, "
+                            f"user={user_key}, stage={stage}, pool_size={pool_size}, "
+                            f"low_watermark={strategy_profile.captcha_low}"
+                        )
+                    return snapshot
+                except Exception as exc:
+                    result_counters["captcha_prefetch_error"] += 1
+                    logger.warning(
+                        f"⚠️验证码池预取失败：job_id={booking_job_id}, "
+                        f"user={user_key}, stage={stage}, error={exc}",
+                        exc_info=True,
+                    )
+                    _update_runtime_snapshot(
+                        stage="captcha_pool_failed",
+                        attempt=attempt,
+                        refresh_index=refresh_index,
+                        last_captcha_error=str(exc),
+                    )
+                    return None
 
             _update_runtime_snapshot(
                 stage="ready", attempt=0, refresh_index=refresh_index
@@ -3103,6 +3387,23 @@ class LegacyBookingBridge:
                     )
                     _time.sleep(min((start_dt - now_dt).total_seconds(), 1.0))
                     continue
+
+                if (
+                    not captcha_prefill_done
+                    and now_dt >= captcha_prefill_dt
+                    and (
+                        next_captcha_prefill_retry_at is None
+                        or now_dt >= next_captcha_prefill_retry_at
+                    )
+                ):
+                    captcha_prefill_attempts += 1
+                    snapshot = _fill_captcha_pool_for_booking("prefilling_captcha_pool")
+                    pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                    captcha_prefill_done = pool_size >= strategy_profile.captcha_low
+                    if not captcha_prefill_done:
+                        next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
+                        if captcha_prefill_attempts >= 3:
+                            captcha_prefill_done = True
 
                 if now_dt > end_dt:
                     status, message = self._booking_status_from_result(last_result)
@@ -3145,7 +3446,7 @@ class LegacyBookingBridge:
                         rt, payload, excluded_stock_ids=excluded_stock_ids
                     )
 
-                while not candidate_fields and refresh_index < len(refresh_offsets):
+                while refresh_index < len(refresh_offsets):
                     offset_seconds = refresh_offsets[refresh_index]
                     should_refresh = immediate or now_dt >= open_dt + timedelta(
                         seconds=offset_seconds
@@ -3196,6 +3497,24 @@ class LegacyBookingBridge:
                     )
                     continue
 
+                if not immediate and now_dt < submit_start_dt:
+                    import time as _time
+
+                    _update_runtime_snapshot(
+                        stage="waiting_submit_window",
+                        attempt=attempt,
+                        refresh_index=refresh_index,
+                        candidate_queue_size=len(candidate_fields),
+                        excluded_stock_count=len(excluded_stock_ids),
+                    )
+                    _time.sleep(
+                        min(
+                            max((submit_start_dt - now_dt).total_seconds(), 0.05),
+                            0.25,
+                        )
+                    )
+                    continue
+
                 target_field = candidate_fields[0]
                 stock_id = self._field_stock_id(target_field)
                 if stock_id is None:
@@ -3213,15 +3532,7 @@ class LegacyBookingBridge:
                 if immediate or now_dt >= open_dt - timedelta(
                     seconds=strategy_profile.prefetch_lead_seconds
                 ):
-                    try:
-                        rt.manager.fill_captcha_pool(
-                            user_key,
-                            low_watermark=strategy_profile.captcha_low,
-                            high_watermark=strategy_profile.captcha_high,
-                            max_age_seconds=strategy_profile.captcha_max_age_seconds,
-                        )
-                    except Exception:
-                        pass
+                    _fill_captcha_pool_for_booking("topping_up_captcha_pool")
 
                 bundle = rt.manager.acquire_captcha_bundle(
                     user_key,
@@ -3444,6 +3755,13 @@ class BackgroundJobManager:
         self.config = dict(config)
         self.bridge = bridge
         self.bridge.bind_config(config)
+        self._scheduler_lock_file = None
+        self.scheduler = None
+        self.scheduler_enabled = self._acquire_scheduler_leadership()
+        if not self.scheduler_enabled:
+            logger.info("ℹ️当前进程不是调度主进程：后台抢场调度器不在本进程启动。")
+            return
+
         total_workers = int(_cfg(config, "SCHEDULER_WORKERS", 12))
         hot_workers = int(
             _cfg(
@@ -3464,10 +3782,57 @@ class BackgroundJobManager:
         )
         self.scheduler.start()
         self._reschedule_pending_jobs()
+        self.scheduler.add_job(
+            self._reschedule_pending_jobs,
+            trigger="interval",
+            seconds=int(_cfg(config, "SCHEDULER_RECONCILE_SECONDS", 10)),
+            id="reconcile_pending_booking_jobs",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+
+    def _acquire_scheduler_leadership(self) -> bool:
+        lock_path = str(
+            _cfg(
+                self.config,
+                "SCHEDULER_LOCK_FILE",
+                "/tmp/xjtucourtmaster_scheduler.lock",
+            )
+        )
+        try:
+            os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+            lock_file = open(lock_path, "w", encoding="utf-8")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file.seek(0)
+            lock_file.truncate()
+            lock_file.write(f"{os.getpid()}\n")
+            lock_file.flush()
+            self._scheduler_lock_file = lock_file
+            return True
+        except BlockingIOError:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+            return False
+        except Exception as exc:
+            logger.warning(f"⚠️获取调度器进程锁失败，将不启动本进程调度器：{exc}")
+            return False
+
+    def _scheduler_active(self) -> bool:
+        return bool(self.scheduler_enabled and self.scheduler is not None)
 
     def shutdown(self) -> None:
         try:
-            self.scheduler.shutdown(wait=False)
+            if self.scheduler is not None:
+                self.scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        try:
+            if self._scheduler_lock_file is not None:
+                fcntl.flock(self._scheduler_lock_file.fileno(), fcntl.LOCK_UN)
+                self._scheduler_lock_file.close()
         except Exception:
             pass
 
@@ -3505,6 +3870,19 @@ class BackgroundJobManager:
             if not row:
                 return
             run_at = self._compute_order_sync_run_at(row)
+            if not self._scheduler_active():
+                delay = max((run_at - datetime.now(run_at.tzinfo)).total_seconds(), 5.0)
+                timer = threading.Timer(delay, self.run_order_sync_job, args=[booking_job_id])
+                timer.daemon = True
+                timer.start()
+                db.add_job_log(
+                    booking_job_id,
+                    "order_sync",
+                    "INFO",
+                    f"当前进程不是调度主进程，订单同步已用本进程延迟线程兜底：run_at={run_at}",
+                    {"run_at": run_at.isoformat(), "fallback_thread": True},
+                )
+                return
             self.scheduler.add_job(
                 self.run_order_sync_job,
                 trigger="date",
@@ -3559,20 +3937,47 @@ class BackgroundJobManager:
             db.close()
 
     def _reschedule_pending_jobs(self) -> None:
+        if not self._scheduler_active():
+            return
         db = self._db()
         try:
             for row in db.list_pending_jobs_for_reschedule():
-                self.schedule_booking_pair(int(row["job_id"]), row=row)
+                booking_job_id = int(row["job_id"])
+                booking_missing = (
+                    self.scheduler.get_job(self._booking_job_id(booking_job_id))
+                    is None
+                )
+                prepare_missing = (
+                    self.scheduler.get_job(self._prepare_job_id(booking_job_id))
+                    is None
+                )
+                skip_prepare = should_skip_prepare(
+                    row.get("prepare_run_at"), row.get("booking_run_at")
+                )
+                if booking_missing or (prepare_missing and not skip_prepare):
+                    self.schedule_booking_pair(booking_job_id, row=row, quiet=True)
         finally:
             db.close()
 
     def schedule_booking_pair(
-        self, booking_job_id: int, row: Optional[Dict[str, Any]] = None
+        self,
+        booking_job_id: int,
+        row: Optional[Dict[str, Any]] = None,
+        *,
+        quiet: bool = False,
     ) -> None:
         db = self._db()
         try:
             row = row or db.get_booking_job(booking_job_id)
             if not row:
+                return
+            if not self._scheduler_active():
+                db.add_job_log(
+                    booking_job_id,
+                    "scheduler",
+                    "INFO",
+                    "当前进程不是调度主进程，任务已写入数据库，主调度器会自动扫描接管",
+                )
                 return
             prepare_run_at = _parse_dt(row.get("prepare_run_at"))
             booking_run_at = _parse_dt(row.get("booking_run_at"))
@@ -3596,12 +4001,13 @@ class BackgroundJobManager:
                 except JobLookupError:
                     pass
 
-                db.add_job_log(
-                    booking_job_id,
-                    "scheduler",
-                    "INFO",
-                    f"最近预热时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过预热，仅保留抢场任务",
-                )
+                if not quiet:
+                    db.add_job_log(
+                        booking_job_id,
+                        "scheduler",
+                        "INFO",
+                        f"最近预热时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过预热，仅保留抢场任务",
+                    )
             else:
                 self.scheduler.add_job(
                     self.run_prepare_job,
@@ -3621,6 +4027,9 @@ class BackgroundJobManager:
                 replace_existing=True,
                 executor=booking_executor,
             )
+
+            if quiet:
+                return
 
             if not skip_prepare:
                 db.add_job_log(
@@ -3651,13 +4060,29 @@ class BackgroundJobManager:
             if status_raw in ["SUCCESS", "FINISHED", "FAILED", "CANCELLED"]:
                 raise ValueError(f"任务当前状态为 {status_raw}，不能立即执行")
 
+            tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+            run_at = datetime.now(tz) + timedelta(seconds=1)
+
+            if not self._scheduler_active():
+                worker = threading.Thread(
+                    target=self.run_booking_job,
+                    args=(booking_job_id, True),
+                    daemon=True,
+                )
+                worker.start()
+                db.add_job_log(
+                    booking_job_id,
+                    "scheduler",
+                    "INFO",
+                    "当前进程不是调度主进程，已用本进程后台线程立即执行",
+                    {"immediate": True, "run_at": run_at.isoformat()},
+                )
+                return
+
             try:
                 self.scheduler.remove_job(self._booking_job_id(booking_job_id))
             except JobLookupError:
                 pass
-
-            tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
-            run_at = datetime.now(tz) + timedelta(seconds=1)
 
             self.scheduler.add_job(
                 self.run_booking_job,
@@ -3680,6 +4105,19 @@ class BackgroundJobManager:
             db.close()
 
     def cancel_booking_pair(self, booking_job_id: int) -> None:
+        if not self._scheduler_active():
+            db = self._db()
+            try:
+                db.add_job_log(
+                    booking_job_id,
+                    "scheduler",
+                    "INFO",
+                    "当前进程不是调度主进程，取消状态已写入数据库后主调度器会自动跳过",
+                )
+            finally:
+                db.close()
+            return
+
         for jid in (
             self._prepare_job_id(booking_job_id),
             self._booking_job_id(booking_job_id),

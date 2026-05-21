@@ -1060,3 +1060,75 @@ body{
   .guide-section{padding:1.05rem;}
   .guide-metric-grid{grid-template-columns:1fr 1fr;}
 }
+
+.glass-nav .navbar-brand{
+  font-size: clamp(1rem, 1.4vw, 1.35rem);
+  white-space: nowrap;
+  margin-right: 1rem;
+}
+.glass-nav .navbar-collapse{
+  min-width: 0;
+}
+.glass-nav .navbar-nav{
+  align-items: center;
+  gap: .1rem;
+}
+.glass-nav .nav-link{
+  white-space: nowrap;
+  font-size: .98rem;
+  padding: .55rem .7rem;
+}
+.nav-actions{
+  min-width: 0;
+}
+.user-pill{
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  white-space: nowrap;
+  font-size: .95rem;
+}
+.nav-guide-btn,
+.nav-refresh-btn,
+.nav-logout-btn{
+  white-space: nowrap;
+}
+@media (max-width: 1399.98px){
+  .glass-nav .navbar-brand{
+    margin-right: .6rem;
+  }
+  .glass-nav .nav-link{
+    font-size: .93rem;
+    padding: .5rem .55rem;
+  }
+  .user-pill{
+    padding: .4rem .7rem;
+    font-size: .92rem;
+  }
+}
+@media (max-width: 1199.98px){
+  .glass-nav .nav-link{
+    font-size: .9rem;
+    padding: .48rem .45rem;
+  }
+  .nav-guide-btn,
+  .nav-refresh-btn,
+  .nav-logout-btn{
+    padding-left: .6rem;
+    padding-right: .6rem;
+  }
+}
+@media (max-width: 991.98px){
+  .glass-nav .navbar-nav{
+    align-items: stretch;
+    gap: 0;
+  }
+  .glass-nav .nav-link{
+    white-space: normal;
+    padding: .6rem 0;
+  }
+  .nav-actions{
+    margin-top: .75rem;
+    flex-wrap: wrap;
+  }
+}

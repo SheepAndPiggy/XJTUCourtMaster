@@ -1,0 +1,52 @@
+{% extends "layout.html" %}
+{% block title %}短信验证队列{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">MFA Queue</div>
+    <h1 class="h3 fw-bold mb-2">待处理短信验证码</h1>
+    <p class="text-secondary mb-0">这里会显示当前账号正在等待处理的短信验证码挑战。SmsForwarder 自动推送与手动输入可同时进行，谁先成功谁生效。</p>
+  </div>
+  <a class="btn btn-outline-dark btn-lg" href="{{ url_for('home') }}">返回首页</a>
+</div>
+
+{% if rows %}
+<div class="row g-4">
+  {% for row in rows %}
+  <div class="col-12 col-xl-6">
+    <div class="panel-card shadow-sm h-100">
+      <div class="d-flex justify-content-between align-items-start mb-3 gap-3">
+        <div>
+          <div class="h5 mb-1">{{ row.purpose }}</div>
+          <div class="small text-secondary">挑战ID：<code>{{ row.challenge_id }}</code></div>
+        </div>
+        <span class="badge {% if row.status == 'SUCCESS' %}text-bg-success{% elif row.status == 'FAILED' %}text-bg-danger{% elif row.status == 'PROCESSING' %}text-bg-warning{% else %}text-bg-secondary{% endif %}">{{ row.status }}</span>
+      </div>
+
+      <div class="small text-secondary mb-3">
+        <div>手机号：{{ row.phone or '—' }}</div>
+        <div>到期时间：{{ row.expire_at }}</div>
+        <div>最近状态：{{ row.last_message or '等待接收验证码' }}</div>
+      </div>
+
+      {% if row.status != 'SUCCESS' %}
+      <form method="post" action="{{ url_for('pending_mfa_submit', challenge_id=row.challenge_id) }}" class="row g-2 align-items-end">
+        <div class="col-md-8">
+          <label class="form-label fw-semibold">手动输入验证码</label>
+          <input class="form-control" type="text" name="phone_code" placeholder="请输入短信验证码" autocomplete="one-time-code" required>
+        </div>
+        <div class="col-md-4 d-grid">
+          <button class="btn btn-primary" type="submit">提交并继续</button>
+        </div>
+      </form>
+      {% else %}
+      <div class="alert alert-success mb-0">该挑战已处理成功，无需再次输入验证码。</div>
+      {% endif %}
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty-panel">当前没有待处理的短信验证码挑战。</div>
+{% endif %}
+{% endblock %}

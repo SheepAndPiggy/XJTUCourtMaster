@@ -109,13 +109,17 @@
           <div class="input-glow-wrap">
             <i class="bi bi-shield-lock-fill input-icon"></i>
             <input class="form-control form-control-lg input-rich" type="text" name="phone_code"
-                   placeholder="请输入发送到 {{ masked_phone }} 的验证码" required>
+                   placeholder="请输入发送到 {{ masked_phone }} 的验证码" autocomplete="one-time-code" required>
           </div>
         </div>
 
-        <button class="btn btn-primary btn-lg w-100 login-btn-rich" type="submit">
+        <button class="btn btn-primary btn-lg w-100 login-btn-rich" type="submit" id="loginMfaSubmitBtn">
           <i class="bi bi-check2-circle me-2"></i>提交验证码并继续登录
         </button>
+
+        <div class="alert alert-info mt-3 mb-0">
+          系统会同时监听 SmsForwarder 推送的验证码；若验证码先自动到达，页面会自动继续登录，你仍然可以手动输入，两者互不冲突。
+        </div>
 
         <div class="login-bottom-note mt-4">
           <i class="bi bi-info-circle-fill me-2"></i>
@@ -179,4 +183,36 @@
     </div>
   </div>
 </div>
+{% if mfa_required and challenge_id %}
+<script>
+(function () {
+  const statusUrl = {{ (mfa_status_url or url_for('pending_mfa_status', challenge_id=challenge_id)) | tojson }};
+  if (!statusUrl) return;
+
+  async function parseJsonSafe(resp) {
+    try {
+      return await resp.json();
+    } catch (e) {
+      return { ok: false, message: '服务器返回格式异常' };
+    }
+  }
+
+  const timer = window.setInterval(async function () {
+    try {
+      const resp = await fetch(statusUrl, {
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      });
+      const data = await parseJsonSafe(resp);
+      if (!resp.ok || !data.ok) return;
+      if (data.resolved && data.status === 'SUCCESS') {
+        window.clearInterval(timer);
+        window.location.href = data.redirect_url || {{ url_for('home') | tojson }};
+      }
+    } catch (err) {
+      // ignore polling failure
+    }
+  }, 2000);
+})();
+</script>
+{% endif %}
 {% endblock %}

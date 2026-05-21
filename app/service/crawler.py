@@ -64,7 +64,13 @@ class CaptchaBundle:
 
 class MFARequiredError(Exception):
     def __init__(
-        self, username: str, mfa_state: str, gid: str, phone: str, device_id: str
+        self,
+        username: str,
+        mfa_state: str,
+        gid: str,
+        phone: str,
+        device_id: str,
+        session_state: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(f"用户 {username} 登录需要短信验证码")
         self.username = username
@@ -72,6 +78,7 @@ class MFARequiredError(Exception):
         self.gid = gid
         self.phone = phone
         self.device_id = device_id
+        self.session_state = session_state
 
 
 class UserSession(requests.Session):
@@ -383,11 +390,9 @@ class UserSession(requests.Session):
 
         try:
             step1 = self.begin_web_login(username, password, device_id)
-        except MFARequiredError:
-            # 后台任务/非网页上下文无法处理短信验证码，不再阻塞 input
-            raise RuntimeError(
-                f"用户 {username} 本次登录需要短信验证码，请先在网页端完成验证"
-            )
+        except MFARequiredError as e:
+            e.session_state = self.export_state()
+            raise
 
         return self._do_login_request(
             username=username,

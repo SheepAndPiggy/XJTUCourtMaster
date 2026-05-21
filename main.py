@@ -3,6 +3,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import secrets
 from datetime import date, datetime, timedelta
 from functools import wraps
@@ -93,6 +94,50 @@ def _make_qr_data_uri(content: str) -> str:
     img.save(buf, format="PNG")
     encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+def _extract_sms_message(payload) -> str:
+    if isinstance(payload, str):
+        return payload.strip()
+    if not isinstance(payload, dict):
+        return ""
+
+    queue = [payload]
+    preferred_keys = (
+        "sms",
+        "body",
+        "content",
+        "message",
+        "msg",
+        "text",
+        "data",
+    )
+    while queue:
+        cur = queue.pop(0)
+        if isinstance(cur, dict):
+            for key in preferred_keys:
+                val = cur.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            for val in cur.values():
+                if isinstance(val, dict):
+                    queue.append(val)
+                elif isinstance(val, list):
+                    queue.extend(v for v in val if isinstance(v, dict))
+    return ""
+
+
+def _extract_sms_code(message: str) -> str:
+    msg = str(message or "")
+    patterns = [
+        r"(?:验证码|校验码|动态码|动态验证码|verification code|code)[^0-9]{0,10}(\d{4,8})",
+        r"(\d{4,8})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, msg, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return ""
 
 
 def _build_school_asset_url(app_host: str, asset_path: str) -> str:
@@ -269,6 +314,103 @@ def create_app() -> Flask:
     def _cleanup_pending_mfa():
         g.db.cleanup_expired_pending_mfa_logins()
 
+    def _complete_pending_mfa_challenge(
+        challenge_id: str,
+        phone_code: str,
+        *,
+        source: str = "manual",
+        raw_payload=None,
+    ) -> dict:
+        challenge_id = str(challenge_id or "").strip()
+        phone_code = str(phone_code or "").strip()
+        if not challenge_id or not phone_code:
+            return {"ok": False, "message": "challenge_id 或验证码为空"}
+
+        item = g.db.get_pending_mfa_login(challenge_id)
+        if not item:
+            return {"ok": False, "message": "验证码会话不存在或已过期", "status": "EXPIRED"}
+
+        status = str(item.get("status") or "PENDING").upper()
+        if status == "SUCCESS":
+            return {
+                "ok": True,
+                "message": str(item.get("last_message") or "验证码已处理完成"),
+                "status": "SUCCESS",
+                "item": item,
+            }
+
+        claimed = g.db.claim_pending_mfa_login(
+            challenge_id,
+            phone_code=phone_code,
+            code_source=source,
+            raw_sms_json=raw_payload,
+        )
+        if not claimed:
+            refreshed = g.db.get_pending_mfa_login(challenge_id)
+            if refreshed and str(refreshed.get("status") or "").upper() == "SUCCESS":
+                return {
+                    "ok": True,
+                    "message": str(refreshed.get("last_message") or "验证码已处理完成"),
+                    "status": "SUCCESS",
+                    "item": refreshed,
+                }
+            return {
+                "ok": False,
+                "message": str((refreshed or {}).get("last_message") or "验证码正在被其他请求处理，请稍后刷新"),
+                "status": str((refreshed or {}).get("status") or "PROCESSING").upper(),
+                "item": refreshed,
+            }
+
+        try:
+            with LegacyRuntime(app.config) as rt:
+                session_state = item.get("session_state")
+                sess_obj = (
+                    UserSession.from_state(session_state)
+                    if isinstance(session_state, dict)
+                    else UserSession()
+                )
+                sess_obj = sess_obj.finish_web_login(
+                    username=item["username"],
+                    password=item["password"],
+                    device_id=item["device_id"],
+                    mfa_state=item["mfa_state"],
+                    gid=item["gid"],
+                    phone_code=phone_code,
+                    credict_store=rt.cred_store,
+                )
+                rt.manager.set(item["username"], sess_obj, ttl_seconds=3600, persist=True)
+        except Exception as exc:
+            message = f"验证码校验失败：{exc}"
+            g.db.set_pending_mfa_login_status(
+                challenge_id,
+                status="FAILED",
+                last_message=message,
+                phone_code=phone_code,
+                code_source=source,
+                raw_sms_json=raw_payload,
+            )
+            return {"ok": False, "message": message, "status": "FAILED", "item": item}
+
+        success_message = {
+            "login": "验证码验证成功，已完成登录并保存凭证。",
+            "force_refresh_login": "验证码验证成功，已完成强制刷新登录。",
+            "booking_login": "验证码验证成功，后台登录已恢复。",
+        }.get(str(item.get("purpose") or "").strip(), "验证码验证成功。")
+        g.db.set_pending_mfa_login_status(
+            challenge_id,
+            status="SUCCESS",
+            last_message=success_message,
+            phone_code=phone_code,
+            code_source=source,
+            raw_sms_json=raw_payload,
+        )
+        refreshed = g.db.get_pending_mfa_login(challenge_id) or item
+        refreshed["status"] = "SUCCESS"
+        refreshed["last_message"] = success_message
+        refreshed["phone_code"] = phone_code
+        refreshed["code_source"] = source
+        return {"ok": True, "message": success_message, "status": "SUCCESS", "item": refreshed}
+
     @app.before_request
     def _open_db():
         g.db = Database(app.config)
@@ -281,6 +423,12 @@ def create_app() -> Flask:
 
     @app.context_processor
     def inject_globals():
+        pending_mfa_count = 0
+        try:
+            if session.get("user_key") and not session.get("is_admin"):
+                pending_mfa_count = g.db.count_pending_mfa_logins(session.get("user_key"))
+        except Exception:
+            pending_mfa_count = 0
         return {
             "current_user_key": session.get("user_key"),
             "is_admin": session.get("is_admin", False),
@@ -288,6 +436,7 @@ def create_app() -> Flask:
             "admin_username": app.config["ADMIN_USERNAME"],
             "ai_enabled": app.extensions.get("ai_enabled", False),
             "ai_disabled_reason": app.extensions.get("ai_disabled_reason", ""),
+            "pending_mfa_count": pending_mfa_count,
         }
 
     def login_required(fn):
@@ -472,6 +621,7 @@ def create_app() -> Flask:
                                 "challenge_id": challenge_id,
                                 "masked_phone": e.phone,
                                 "username": user_key,
+                                "status_url": url_for("pending_mfa_status", challenge_id=challenge_id),
                             }
                         )
 
@@ -482,6 +632,7 @@ def create_app() -> Flask:
                         challenge_id=challenge_id,
                         masked_phone=e.phone,
                         username=user_key,
+                        mfa_status_url=url_for("pending_mfa_status", challenge_id=challenge_id),
                     )
 
         except Exception as e:
@@ -590,6 +741,7 @@ def create_app() -> Flask:
                     challenge_id=challenge_id,
                     masked_phone=e.phone,
                     username=username,
+                    mfa_status_url=url_for("pending_mfa_status", challenge_id=challenge_id),
                 )
 
             except Exception as e:
@@ -614,44 +766,28 @@ def create_app() -> Flask:
             flash("验证码会话不存在或已过期，请重新登录。", "danger")
             return redirect(url_for("login"))
 
-        try:
-            with LegacyRuntime(app.config) as rt:
-                session_state = item.get("session_state")
-                sess_obj = (
-                    UserSession.from_state(session_state)
-                    if isinstance(session_state, dict)
-                    else UserSession()
-                )
-                sess_obj = sess_obj.finish_web_login(
-                    username=item["username"],
-                    password=item["password"],
-                    device_id=item["device_id"],
-                    mfa_state=item["mfa_state"],
-                    gid=item["gid"],
-                    phone_code=phone_code,
-                    credict_store=rt.cred_store,
-                )
-                rt.manager.set(
-                    item["username"], sess_obj, ttl_seconds=3600, persist=True
-                )
-
-            g.db.delete_pending_mfa_login(challenge_id)
-
+        result = _complete_pending_mfa_challenge(
+            challenge_id,
+            phone_code,
+            source="manual",
+            raw_payload={"source": "manual_form", "route": "login_mfa"},
+        )
+        if result.get("ok"):
             session.clear()
             session["user_key"] = item["username"]
             session["is_admin"] = False
-            flash("验证码验证成功，已完成登录并保存凭证。", "success")
+            flash(str(result.get("message") or "验证码验证成功，已完成登录并保存凭证。"), "success")
             return redirect(item.get("next_url") or url_for("home"))
 
-        except Exception as e:
-            flash(f"验证码校验失败：{e}", "danger")
-            return render_template(
-                "login.html",
-                mfa_required=True,
-                challenge_id=challenge_id,
-                masked_phone=item.get("phone"),
-                username=item.get("username"),
-            )
+        flash(str(result.get("message") or "验证码校验失败"), "danger")
+        return render_template(
+            "login.html",
+            mfa_required=True,
+            challenge_id=challenge_id,
+            masked_phone=item.get("phone"),
+            username=item.get("username"),
+            mfa_status_url=url_for("pending_mfa_status", challenge_id=challenge_id),
+        )
 
     @app.post("/account/force-refresh-login/mfa")
     @login_required
@@ -682,35 +818,139 @@ def create_app() -> Flask:
                 403,
             )
 
-        try:
-            with LegacyRuntime(app.config) as rt:
-                session_state = item.get("session_state")
-                sess_obj = (
-                    UserSession.from_state(session_state)
-                    if isinstance(session_state, dict)
-                    else UserSession()
-                )
-                sess_obj = sess_obj.finish_web_login(
-                    username=item["username"],
-                    password=item["password"],
-                    device_id=item["device_id"],
-                    mfa_state=item["mfa_state"],
-                    gid=item["gid"],
-                    phone_code=phone_code,
-                    credict_store=rt.cred_store,
-                )
-                rt.manager.set(
-                    item["username"], sess_obj, ttl_seconds=3600, persist=True
-                )
+        result = _complete_pending_mfa_challenge(
+            challenge_id,
+            phone_code,
+            source="manual",
+            raw_payload={"source": "manual_form", "route": "force_refresh_login_mfa"},
+        )
+        if result.get("ok"):
+            return jsonify({"ok": True, "message": str(result.get("message") or "验证码验证成功，已完成强制刷新登录。")})
 
-            g.db.delete_pending_mfa_login(challenge_id)
+        return jsonify({"ok": False, "message": str(result.get("message") or "验证码校验失败")}), 400
 
-            return jsonify(
-                {"ok": True, "message": "验证码验证成功，已完成强制刷新登录。"}
+    @app.get("/mfa/status/<challenge_id>")
+    def pending_mfa_status(challenge_id: str):
+        _cleanup_pending_mfa()
+        item = g.db.get_pending_mfa_login(challenge_id)
+        if not item:
+            return jsonify({"ok": False, "status": "EXPIRED", "resolved": False, "message": "验证码会话不存在或已过期"}), 404
+
+        purpose = str(item.get("purpose") or "").strip()
+        status = str(item.get("status") or "PENDING").upper()
+        message = str(item.get("last_message") or "")
+        response = {
+            "ok": True,
+            "challenge_id": challenge_id,
+            "purpose": purpose,
+            "status": status,
+            "resolved": status == "SUCCESS",
+            "message": message,
+            "username": item.get("username"),
+        }
+        if status == "SUCCESS" and purpose == "login":
+            session.clear()
+            session["user_key"] = item["username"]
+            session["is_admin"] = False
+            response["redirect_url"] = item.get("next_url") or url_for("home")
+        elif status == "SUCCESS" and purpose == "force_refresh_login":
+            response["reload"] = True
+        return jsonify(response)
+
+    @app.post("/sms-forwarder/mfa")
+    def sms_forwarder_mfa():
+        payload = request.get_json(silent=True)
+        if payload is None:
+            payload = request.form.to_dict(flat=True)
+        if not payload:
+            payload = {"raw": request.get_data(as_text=True) or ""}
+
+        secret = (app.config.get("SMS_FORWARDER_SECRET") or "").strip()
+        provided_secret = (
+            request.headers.get("X-SmsForwarder-Secret")
+            or request.headers.get("X-SMS-SECRET")
+            or request.args.get("token")
+            or (payload.get("token") if isinstance(payload, dict) else None)
+            or ""
+        ).strip()
+        if secret and provided_secret != secret:
+            return jsonify({"ok": False, "message": "unauthorized"}), 403
+
+        message = _extract_sms_message(payload)
+        phone_code = str((payload or {}).get("code") or _extract_sms_code(message)).strip()
+        if not phone_code:
+            return jsonify({"ok": False, "message": "未识别到验证码", "message_text": message}), 400
+
+        challenge_id = str((payload or {}).get("challenge_id") or "").strip()
+        username = str((payload or {}).get("username") or "").strip()
+
+        if challenge_id:
+            candidates = [g.db.get_pending_mfa_login(challenge_id)]
+        else:
+            candidates = g.db.list_pending_mfa_logins(username=username or None, include_resolved=False, limit=10)
+        candidates = [item for item in (candidates or []) if item]
+        if not candidates:
+            return jsonify({"ok": True, "matched": 0, "success": 0, "message": "当前没有待处理的短信验证码挑战", "code": phone_code})
+
+        results = []
+        success_count = 0
+        for item in candidates:
+            result = _complete_pending_mfa_challenge(
+                str(item.get("challenge_id") or ""),
+                phone_code,
+                source="smsforwarder",
+                raw_payload=payload,
             )
+            results.append(
+                {
+                    "challenge_id": item.get("challenge_id"),
+                    "username": item.get("username"),
+                    "purpose": item.get("purpose"),
+                    "ok": bool(result.get("ok")),
+                    "status": result.get("status"),
+                    "message": result.get("message"),
+                }
+            )
+            if result.get("ok"):
+                success_count += 1
 
-        except Exception as e:
-            return jsonify({"ok": False, "message": f"验证码校验失败：{e}"}), 400
+        return jsonify({
+            "ok": True,
+            "code": phone_code,
+            "matched": len(candidates),
+            "success": success_count,
+            "results": results,
+        })
+
+    @app.get("/mfa/pending")
+    @login_required
+    def pending_mfa_list():
+        if session.get("is_admin"):
+            flash("管理员账号当前没有短信验证队列。", "warning")
+            return redirect(url_for("admin_dashboard"))
+        rows = g.db.list_pending_mfa_logins(username=session.get("user_key"), include_resolved=False, limit=20)
+        return render_template("mfa_pending.html", rows=rows)
+
+    @app.post("/mfa/pending/<challenge_id>/submit")
+    @login_required
+    def pending_mfa_submit(challenge_id: str):
+        if session.get("is_admin"):
+            abort(403)
+        item = g.db.get_pending_mfa_login(challenge_id)
+        if not item or item.get("username") != session.get("user_key"):
+            abort(404)
+        phone_code = (request.form.get("phone_code") or "").strip()
+        if not phone_code:
+            flash("请输入验证码。", "danger")
+            return redirect(url_for("pending_mfa_list"))
+        result = _complete_pending_mfa_challenge(
+            challenge_id,
+            phone_code,
+            source="manual",
+            raw_payload={"source": "pending_page", "route": "pending_mfa_submit"},
+        )
+        flash(str(result.get("message") or ("验证码验证成功。" if result.get("ok") else "验证码校验失败。")), "success" if result.get("ok") else "danger")
+        return redirect(url_for("pending_mfa_list"))
 
     @app.get("/admin/booked-slots")
     @admin_required
