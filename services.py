@@ -2972,9 +2972,42 @@ class LegacyBookingBridge:
         retry_window_seconds: int = 60,
         min_interval: float = 8.0,
         max_interval: float = 15.0,
+        cache_only: bool = False,
     ) -> Dict[str, Any]:
+        def _load_cached_rows(rt: LegacyRuntime) -> List[Dict[str, Any]]:
+            try:
+                return list(
+                    rt.field_store.load_all_raw(
+                        day=_parse_date(target_day),
+                        service_id=int(venue_id),
+                    )
+                    or []
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"⚠️读取数据库场次缓存失败：venue_id={venue_id}, "
+                    f"target_day={target_day}, error={exc}"
+                )
+                return []
+
         end_time = self._now() + timedelta(seconds=retry_window_seconds)
         with self.runtime() as rt:
+            if cache_only:
+                cached_rows = _load_cached_rows(rt)
+                if cached_rows:
+                    return {
+                        "ok": True,
+                        "count": len(cached_rows),
+                        "source": "database_cache",
+                        "message": f"已从数据库读取 {len(cached_rows)} 条场次，抢场预取阶段未访问网络",
+                    }
+                return {
+                    "ok": False,
+                    "count": 0,
+                    "source": "database_cache",
+                    "message": "数据库中没有该日期场次缓存，抢场预取阶段未访问网络",
+                }
+
             self._ensure_booking_app_ready(
                 rt,
                 user_key,
@@ -2995,6 +3028,7 @@ class LegacyBookingBridge:
                     return {
                         "ok": True,
                         "count": last_count,
+                        "source": "network",
                         "message": f"已获取并写入 {last_count} 条场次",
                     }
                 import time as _time
@@ -4153,13 +4187,22 @@ class BackgroundJobManager:
             if not row:
                 return
             payload = row.get("payload") or {}
-            db.update_booking_job_status(booking_job_id, "PREPARING", "开始预取场次")
-            db.add_job_log(booking_job_id, "prepare", "INFO", "开始预取场次", payload)
+            db.update_booking_job_status(
+                booking_job_id, "PREPARING", "开始从数据库读取预取场次"
+            )
+            db.add_job_log(
+                booking_job_id,
+                "prepare",
+                "INFO",
+                "开始从数据库读取预取场次",
+                payload,
+            )
             result = self.bridge.fetch_fields_for_day(
                 user_key=str(payload["user_key"]),
                 venue_id=int(payload["court_id"]),
                 target_day=str(payload["target_day"]),
                 force_relogin=bool(payload.get("force_relogin")),
+                cache_only=True,
             )
             if result.get("ok"):
                 db.mark_prepare_run(

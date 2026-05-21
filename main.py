@@ -1071,26 +1071,14 @@ def create_app() -> Flask:
 
         matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
 
-        selected_day = (request.args.get("day") or date.today().isoformat()).strip()
-        trigger_fetch = (request.args.get("fetch") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-
-        matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
-
         if trigger_fetch:
-            is_today = selected_day == date.today().isoformat()
-
             result = request_slots_for_day(
                 db=g.db,
                 venue_id=venue_id,
                 day=selected_day,
                 user_key=session["user_key"],
                 force_refresh=True,
-                strict_network=is_today,  # 只有今天才强制实时网络
+                strict_network=True,
             )
             flash(result["message"], "success" if result["ok"] else "warning")
 

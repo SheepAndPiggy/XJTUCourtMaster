@@ -28,23 +28,30 @@
       {% endif %}
     </div>
 
+    <div class="alert alert-info border-0 shadow-sm mb-3">
+      <strong>场次来源提示：</strong>
+      点击日期或切换日期只读取数据库缓存，不会访问学校网络接口；只有点击“获取当前日期”才会实时联网拉取并写入数据库。抢场任务的预取阶段也只读取数据库缓存。
+    </div>
+
     <div class="day-switcher d-flex flex-column gap-3">
-      <form method="get" action="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="d-flex flex-wrap align-items-center gap-2">
-        <label for="dayPicker" class="small text-secondary">切换目标日期并尝试实时获取场次</label>
+      <div class="d-flex flex-wrap align-items-end gap-2">
+      <form method="get" action="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="d-flex flex-wrap align-items-end gap-2">
+        <label for="dayPicker" class="small text-secondary">切换目标日期（仅读取数据库缓存）</label>
         <input id="dayPicker" type="date" name="day" value="{{ selected_day }}" class="form-control" style="max-width: 220px;">
-        <input type="hidden" name="fetch" value="1">
-        <button type="submit" class="btn btn-primary btn-sm">获取该日场次</button>
+        <button type="submit" class="btn btn-outline-secondary btn-sm">查看缓存</button>
+        <button type="submit" name="fetch" value="1" class="btn btn-primary btn-sm">获取当前日期</button>
       </form>
+      </div>
 
       {% if available_days %}
       <div class="d-flex flex-wrap gap-2">
         {% for day in available_days %}
-        <a class="day-pill {% if day == selected_day %}active{% endif %}" href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=day, fetch=1) }}">{{ day }}</a>
+        <a class="day-pill {% if day == selected_day %}active{% endif %}" href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=day) }}">{{ day }}</a>
         {% endfor %}
       </div>
       {% else %}
       <span class="text-secondary">
-        当前数据库中还没有该场馆的历史场次数据。你可以选择目标日期并点击“获取该日场次”；如果当前不在允许获取窗口内，实时获取可能失败，但不影响你先创建预约任务。
+        当前数据库中还没有该场馆的历史场次数据。你可以选择目标日期后点击“获取当前日期”联网拉取；如果当前不在允许获取窗口内，实时获取可能失败，但不影响你先创建预约任务。
       </span>
       {% endif %}
     </div>
@@ -128,7 +135,7 @@
 </div>
 {% else %}
 <div class="empty-panel">
-  当前日期没有可展示的场次矩阵。你可以在上方选择日期并尝试获取该日场次；如果暂时无法实时获取，也可以先创建预约任务，系统会在抢场窗口附近尝试刷新一次目标日期场次。
+  当前日期没有可展示的场次矩阵。切换日期只会读取数据库缓存；如果需要联网更新，请点击上方“获取当前日期”。
 </div>
 {% endif %}
 {% endblock %}
