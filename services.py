@@ -3819,7 +3819,7 @@ class BackgroundJobManager:
         self.scheduler.add_job(
             self._reschedule_pending_jobs,
             trigger="interval",
-            seconds=int(_cfg(config, "SCHEDULER_RECONCILE_SECONDS", 10)),
+            seconds=int(_cfg(config, "SCHEDULER_RECONCILE_SECONDS", 60)),
             id="reconcile_pending_booking_jobs",
             replace_existing=True,
             coalesce=True,
@@ -3977,6 +3977,9 @@ class BackgroundJobManager:
         try:
             for row in db.list_pending_jobs_for_reschedule():
                 booking_job_id = int(row["job_id"])
+                status_raw = str(row.get("status") or "").upper()
+                if status_raw == "BOOKING":
+                    continue
                 booking_missing = (
                     self.scheduler.get_job(self._booking_job_id(booking_job_id))
                     is None
@@ -3988,7 +3991,10 @@ class BackgroundJobManager:
                 skip_prepare = should_skip_prepare(
                     row.get("prepare_run_at"), row.get("booking_run_at")
                 )
-                if booking_missing or (prepare_missing and not skip_prepare):
+                should_prepare = status_raw in {"SCHEDULED", "PREPARING"}
+                if booking_missing or (
+                    prepare_missing and should_prepare and not skip_prepare
+                ):
                     self.schedule_booking_pair(booking_job_id, row=row, quiet=True)
         finally:
             db.close()
@@ -4016,6 +4022,7 @@ class BackgroundJobManager:
             prepare_run_at = _parse_dt(row.get("prepare_run_at"))
             booking_run_at = _parse_dt(row.get("booking_run_at"))
             payload = row.get("payload") or {}
+            status_raw = str(row.get("status_raw") or row.get("status") or "").upper()
             strategy_profile = self.bridge.analyze_booking_strategy_payload(payload)
             booking_executor = strategy_profile.executor_name
             if not prepare_run_at or not booking_run_at:
@@ -4028,19 +4035,28 @@ class BackgroundJobManager:
                 return
             skip_prepare = should_skip_prepare(prepare_run_at, booking_run_at)
 
-            if skip_prepare:
+            should_schedule_prepare = status_raw in {"SCHEDULED", "PREPARING"}
+
+            if skip_prepare or not should_schedule_prepare:
                 # 确保旧的 prepare job 被移除
                 try:
                     self.scheduler.remove_job(self._prepare_job_id(booking_job_id))
                 except JobLookupError:
                     pass
 
-                if not quiet:
+                if not quiet and skip_prepare:
                     db.add_job_log(
                         booking_job_id,
                         "scheduler",
                         "INFO",
                         f"最近预热时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过预热，仅保留抢场任务",
+                    )
+                elif not quiet:
+                    db.add_job_log(
+                        booking_job_id,
+                        "scheduler",
+                        "INFO",
+                        f"任务状态为 {status_raw}，不再重复调度预取任务，仅保留抢场任务",
                     )
             else:
                 self.scheduler.add_job(
@@ -4172,6 +4188,15 @@ class BackgroundJobManager:
         try:
             row = db.get_booking_job(booking_job_id)
             if not row:
+                return
+            status_raw = str(row.get("status_raw") or row.get("status") or "").upper()
+            if status_raw not in {"SCHEDULED", "PREPARING"}:
+                db.add_job_log(
+                    booking_job_id,
+                    "prepare",
+                    "INFO",
+                    f"任务状态为 {status_raw}，跳过重复预取",
+                )
                 return
             prepare_run_at = row.get("prepare_run_at")
             booking_run_at = row.get("booking_run_at")
