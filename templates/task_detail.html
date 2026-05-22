@@ -34,9 +34,9 @@
           </strong>
         </div>
         <div><span>总状态</span><strong>{{ row.status }}</strong></div>
-        <div><span>预取状态</span><strong>{{ row.prepare_status }}</strong></div>
+        <div><span>缓存校验状态</span><strong>{{ row.prepare_status }}</strong></div>
         <div><span>抢场状态</span><strong>{{ row.booking_status }}</strong></div>
-        <div><span>预取时间</span><strong>{{ row.prepare_run_at or '-' }}</strong></div>
+        <div><span>缓存校验时间</span><strong>{{ row.prepare_run_at or '-' }}</strong></div>
         <div><span>抢场时间</span><strong>{{ row.booking_run_at or '-' }}</strong></div>
       </div>
       {% if row.last_message %}

@@ -220,6 +220,8 @@ class BookingStrategyProfile:
             "prefetch_lead_seconds": self.prefetch_lead_seconds,
             "refresh_offsets": list(self.refresh_offsets),
             "refresh_budget": self.refresh_budget,
+            "slot_source_mode": "database_cache_only_during_booking",
+            "network_slot_refresh_during_booking": False,
         }
 
 
@@ -305,8 +307,8 @@ def build_booking_strategy_profile(
             captcha_high=4,
             captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 8.0)),
             prefetch_lead_seconds=3.8,
-            refresh_offsets=[-3.8, 1.2],
-            refresh_budget=2,
+            refresh_offsets=[],
+            refresh_budget=0,
             retry_before_open=((12.0, 8.0, 1.4), (8.0, 4.0, 0.7), (4.0, 0.0, 0.16)),
             retry_after_open=((4.0, 0.0, 0.16), (8.0, 4.0, 0.75)),
         )
@@ -320,8 +322,8 @@ def build_booking_strategy_profile(
             captcha_high=2,
             captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 7.0)),
             prefetch_lead_seconds=2.8,
-            refresh_offsets=[-2.8],
-            refresh_budget=1,
+            refresh_offsets=[],
+            refresh_budget=0,
             retry_before_open=((12.0, 8.0, 1.7), (8.0, 4.0, 0.9), (4.0, 0.0, 0.24)),
             retry_after_open=((4.0, 0.0, 0.24), (8.0, 4.0, 0.9)),
         )
@@ -334,8 +336,8 @@ def build_booking_strategy_profile(
         captcha_high=1,
         captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)),
         prefetch_lead_seconds=1.8,
-        refresh_offsets=[-1.8],
-        refresh_budget=1,
+        refresh_offsets=[],
+        refresh_budget=0,
         retry_before_open=((12.0, 8.0, 1.9), (8.0, 4.0, 1.0), (4.0, 0.0, 0.32)),
         retry_after_open=((4.0, 0.0, 0.32), (8.0, 4.0, 1.0)),
     )
@@ -2426,8 +2428,8 @@ class LegacyBookingBridge:
                     _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)
                 ),
                 prefetch_lead_seconds=1.8,
-                refresh_offsets=[-1.8],
-                refresh_budget=1,
+                refresh_offsets=[],
+                refresh_budget=0,
                 retry_before_open=((12.0, 8.0, 1.9), (8.0, 4.0, 1.0), (4.0, 0.0, 0.32)),
                 retry_after_open=((4.0, 0.0, 0.32), (8.0, 4.0, 1.0)),
             )
@@ -2999,13 +3001,13 @@ class LegacyBookingBridge:
                         "ok": True,
                         "count": len(cached_rows),
                         "source": "database_cache",
-                        "message": f"已从数据库读取 {len(cached_rows)} 条场次，抢场预取阶段未访问网络",
+                        "message": f"已从数据库读取 {len(cached_rows)} 条场次，缓存校验阶段未访问网络",
                     }
                 return {
                     "ok": False,
                     "count": 0,
                     "source": "database_cache",
-                    "message": "数据库中没有该日期场次缓存，抢场预取阶段未访问网络",
+                    "message": "数据库中没有该日期场次缓存，缓存校验阶段未访问网络",
                 }
 
             self._ensure_booking_app_ready(
@@ -3204,22 +3206,37 @@ class LegacyBookingBridge:
         candidates = self._load_target_fields_from_db(rt, payload)
         return candidates[0] if candidates else None
 
-    def _refresh_fields_once(
-        self,
-        rt: LegacyRuntime,
-        *,
-        user_key: str,
-        court_id: int,
-        target_day: date,
-    ) -> int:
-        fields = rt.manager.get_fields(
-            user_key,
-            target_day.isoformat(),
-            court_id,
-            save=True,
-            use_cache=False,
-        )
-        return len(fields or [])
+    def summarize_cached_booking_candidates(
+        self, payload: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        payload = dict(payload or {})
+        with self.runtime() as rt:
+            candidates = self._load_target_fields_from_db(rt, payload)
+
+        preview = []
+        for field in candidates[:8]:
+            preview.append(
+                {
+                    "field_id": field.field_id,
+                    "display_name": field.display_name,
+                    "code_name": field.code_name,
+                    "num": field.num,
+                    "stock_id": self._field_stock_id(field),
+                }
+            )
+
+        return {
+            "ok": bool(candidates),
+            "count": len(candidates),
+            "source": "database_cache",
+            "network_fetch": False,
+            "preview": preview,
+            "message": (
+                f"数据库缓存中找到 {len(candidates)} 个候选场次"
+                if candidates
+                else "数据库缓存中没有找到匹配的候选场次"
+            ),
+        }
 
     def book_payload(
         self, payload: Dict[str, Any], immediate: bool = False
@@ -3258,6 +3275,8 @@ class LegacyBookingBridge:
                 "time_no": str(payload.get("time_no") or ""),
                 "immediate": immediate,
                 "strategy_profile": strategy_profile.to_dict(),
+                "slot_source_mode": "database_cache_only_during_booking",
+                "network_slot_refresh_during_booking": False,
                 "attempt": 0,
             },
         )
@@ -3322,6 +3341,8 @@ class LegacyBookingBridge:
                     "time_no": str(payload.get("time_no") or ""),
                     "immediate": immediate,
                     "strategy_profile": strategy_profile.to_dict(),
+                    "slot_source_mode": "database_cache_only_during_booking",
+                    "network_slot_refresh_during_booking": False,
                     "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                 }
                 snapshot.update(extra)
@@ -3333,16 +3354,13 @@ class LegacyBookingBridge:
             candidate_fields: List[Field] = []
             unknown_retry_count: Dict[int, int] = {}
             relogin_done = False
-            refresh_offsets = list(strategy_profile.refresh_offsets)
-            if immediate and not refresh_offsets:
-                refresh_offsets = [-60.0]
-            refresh_index = 0
             result_counters: Dict[str, int] = {
                 "occupied": 0,
                 "login_expired": 0,
                 "null_result": 0,
                 "unknown": 0,
                 "captcha_prefetch_error": 0,
+                "missing_cached_candidates": 0,
             }
             selected_field_info: Optional[Dict[str, Any]] = None
             captcha_prefill_extra_seconds = float(
@@ -3369,6 +3387,16 @@ class LegacyBookingBridge:
             captcha_prefill_attempts = 0
             next_captcha_prefill_retry_at: Optional[datetime] = None
 
+            candidate_fields = self._load_target_fields_from_db(
+                rt, payload, excluded_stock_ids=excluded_stock_ids
+            )
+            logger.info(
+                "🏸抢场阶段已从数据库缓存加载候选场次："
+                f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
+                f"target_day={target_day.isoformat()}, time_no={payload.get('time_no')}, "
+                f"candidates={len(candidate_fields)}, network_slot_refresh=False"
+            )
+
             def _fill_captcha_pool_for_booking(stage: str) -> Optional[Dict[str, Any]]:
                 try:
                     snapshot = rt.manager.fill_captcha_pool(
@@ -3380,7 +3408,6 @@ class LegacyBookingBridge:
                     _update_runtime_snapshot(
                         stage=stage,
                         attempt=attempt,
-                        refresh_index=refresh_index,
                         captcha_pool=snapshot,
                     )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
@@ -3401,13 +3428,15 @@ class LegacyBookingBridge:
                     _update_runtime_snapshot(
                         stage="captcha_pool_failed",
                         attempt=attempt,
-                        refresh_index=refresh_index,
                         last_captcha_error=str(exc),
                     )
                     return None
 
             _update_runtime_snapshot(
-                stage="ready", attempt=0, refresh_index=refresh_index
+                stage="ready",
+                attempt=0,
+                candidate_queue_size=len(candidate_fields),
+                excluded_stock_count=len(excluded_stock_ids),
             )
 
             while True:
@@ -3476,60 +3505,39 @@ class LegacyBookingBridge:
                     return final
 
                 if not candidate_fields:
-                    candidate_fields = self._load_target_fields_from_db(
-                        rt, payload, excluded_stock_ids=excluded_stock_ids
+                    result_counters["missing_cached_candidates"] += 1
+                    message = (
+                        "数据库缓存中的候选场次已全部尝试完毕，抢场阶段不会联网刷新场次"
+                        if excluded_stock_ids
+                        else "数据库缓存中没有匹配的候选场次，抢场阶段不会联网拉取场次"
                     )
-
-                while refresh_index < len(refresh_offsets):
-                    offset_seconds = refresh_offsets[refresh_index]
-                    should_refresh = immediate or now_dt >= open_dt + timedelta(
-                        seconds=offset_seconds
+                    final = {
+                        "ok": False,
+                        "status": "FAILED",
+                        "message": message,
+                        "result": asdict(last_result) if last_result else None,
+                        "attempts": attempt,
+                        "time_sep": time_sep,
+                        "immediate": immediate,
+                        "strategy_profile": strategy_profile.to_dict(),
+                        "attempt_counters": dict(result_counters),
+                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                    }
+                    logger.warning(
+                        f"⚠️{message}：job_id={booking_job_id}, user={user_key}, "
+                        f"court_id={court_id}, target_day={target_day.isoformat()}, "
+                        f"time_no={payload.get('time_no')}, excluded_stock_count={len(excluded_stock_ids)}"
                     )
-                    if not should_refresh:
-                        break
-                    refresh_index += 1
-                    try:
-                        refresh_count = self._refresh_fields_once(
-                            rt,
-                            user_key=user_key,
-                            court_id=court_id,
-                            target_day=target_day,
-                        )
-                        _update_runtime_snapshot(
-                            stage="refreshing_fields",
-                            attempt=attempt,
-                            refresh_index=refresh_index,
-                            last_refresh_count=refresh_count,
-                        )
-                    except Exception as exc:
-                        _update_runtime_snapshot(
-                            stage="refresh_fields_failed",
-                            attempt=attempt,
-                            refresh_index=refresh_index,
-                            last_refresh_error=str(exc),
-                        )
-
-                    candidate_fields = self._load_target_fields_from_db(
-                        rt, payload, excluded_stock_ids=excluded_stock_ids
-                    )
-
-                if not candidate_fields:
-                    import time as _time
-
                     _update_runtime_snapshot(
-                        stage="waiting_candidates",
+                        stage="failed",
                         attempt=attempt,
-                        refresh_index=refresh_index,
+                        active=False,
+                        status="FAILED",
+                        message=message,
                         excluded_stock_count=len(excluded_stock_ids),
+                        candidate_queue_size=0,
                     )
-                    _time.sleep(
-                        self._next_booking_wait_seconds(
-                            now_dt,
-                            open_dt,
-                            profile=strategy_profile,
-                        )
-                    )
-                    continue
+                    return final
 
                 if not immediate and now_dt < submit_start_dt:
                     import time as _time
@@ -3537,7 +3545,6 @@ class LegacyBookingBridge:
                     _update_runtime_snapshot(
                         stage="waiting_submit_window",
                         attempt=attempt,
-                        refresh_index=refresh_index,
                         candidate_queue_size=len(candidate_fields),
                         excluded_stock_count=len(excluded_stock_ids),
                     )
@@ -3580,10 +3587,17 @@ class LegacyBookingBridge:
                     selected_field=selected_field_info,
                     candidate_queue_size=len(candidate_fields),
                     excluded_stock_count=len(excluded_stock_ids),
-                    refresh_index=refresh_index,
                     captcha_bundle_source=(
                         "prefetched" if bundle is not None else "sync_fallback"
                     ),
+                )
+
+                logger.info(
+                    "🚀提交预约请求："
+                    f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
+                    f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                    f"captcha_source={'prefetched' if bundle is not None else 'sync_fallback'}, "
+                    "slot_source=database_cache"
                 )
 
                 raw = rt.manager.pay_field(
@@ -4049,14 +4063,14 @@ class BackgroundJobManager:
                         booking_job_id,
                         "scheduler",
                         "INFO",
-                        f"最近预热时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过预热，仅保留抢场任务",
+                        f"缓存校验时间已推迟到抢场当天（prepare={prepare_run_at}, booking={booking_run_at}），已跳过校验，仅保留抢场任务",
                     )
                 elif not quiet:
                     db.add_job_log(
                         booking_job_id,
                         "scheduler",
                         "INFO",
-                        f"任务状态为 {status_raw}，不再重复调度预取任务，仅保留抢场任务",
+                        f"任务状态为 {status_raw}，不再重复调度缓存校验任务，仅保留抢场任务",
                     )
             else:
                 self.scheduler.add_job(
@@ -4086,7 +4100,7 @@ class BackgroundJobManager:
                     booking_job_id,
                     "scheduler",
                     "INFO",
-                    f"任务已调度：prepare={prepare_run_at}, booking={booking_run_at}, tier={strategy_profile.tier}, executor={booking_executor}",
+                    f"任务已调度：cache_check={prepare_run_at}, booking={booking_run_at}, tier={strategy_profile.tier}, executor={booking_executor}",
                 )
             else:
                 db.add_job_log(
@@ -4195,7 +4209,7 @@ class BackgroundJobManager:
                     booking_job_id,
                     "prepare",
                     "INFO",
-                    f"任务状态为 {status_raw}，跳过重复预取",
+                    f"任务状态为 {status_raw}，跳过重复缓存校验",
                 )
                 return
             prepare_run_at = row.get("prepare_run_at")
@@ -4206,20 +4220,20 @@ class BackgroundJobManager:
                     booking_job_id,
                     "prepare",
                     "INFO",
-                    f"预热时间已推迟到抢场当天，跳过执行：prepare={prepare_run_at}, booking={booking_run_at}",
+                    f"缓存校验时间已推迟到抢场当天，跳过执行：prepare={prepare_run_at}, booking={booking_run_at}",
                 )
                 return
             if not row:
                 return
             payload = row.get("payload") or {}
             db.update_booking_job_status(
-                booking_job_id, "PREPARING", "开始从数据库读取预取场次"
+                booking_job_id, "PREPARING", "开始校验数据库缓存场次"
             )
             db.add_job_log(
                 booking_job_id,
                 "prepare",
                 "INFO",
-                "开始从数据库读取预取场次",
+                "开始校验数据库缓存场次，不访问学校网络接口",
                 payload,
             )
             result = self.bridge.fetch_fields_for_day(
@@ -4231,30 +4245,30 @@ class BackgroundJobManager:
             )
             if result.get("ok"):
                 db.mark_prepare_run(
-                    booking_job_id, str(result.get("message") or "预取成功")
+                    booking_job_id, str(result.get("message") or "缓存校验成功")
                 )
                 db.add_job_log(
                     booking_job_id,
                     "prepare",
                     "INFO",
-                    str(result.get("message") or "预取成功"),
+                    str(result.get("message") or "缓存校验成功"),
                     result,
                 )
             else:
                 db.update_booking_job_status(
                     booking_job_id,
                     "PREPARE_FAILED",
-                    str(result.get("message") or "预取失败"),
+                    str(result.get("message") or "缓存校验失败"),
                 )
                 db.add_job_log(
                     booking_job_id,
                     "prepare",
                     "WARNING",
-                    str(result.get("message") or "预取失败"),
+                    str(result.get("message") or "缓存校验失败"),
                     result,
                 )
         except Exception as exc:
-            logger.exception(f"预取任务执行失败 job_id={booking_job_id}: {exc}")
+            logger.exception(f"缓存校验任务执行失败 job_id={booking_job_id}: {exc}")
             try:
                 db.update_booking_job_status(booking_job_id, "PREPARE_FAILED", str(exc))
                 db.add_job_log(booking_job_id, "prepare", "ERROR", str(exc))
@@ -4376,6 +4390,9 @@ def request_slots_for_day(*args, **kwargs) -> Dict[str, Any]:
     force_relogin = bool(kwargs.get("force_relogin", False))
     force_refresh = bool(kwargs.get("force_refresh", False))
     strict_network = bool(kwargs.get("strict_network", False))
+    retry_window_seconds = int(kwargs.get("retry_window_seconds", 60))
+    min_interval = float(kwargs.get("min_interval", 8.0))
+    max_interval = float(kwargs.get("max_interval", 15.0))
 
     # -------- 兼容位置参数 --------
     # 模式1: (db, bridge, user_key, venue_id, target_day)
@@ -4545,6 +4562,9 @@ def request_slots_for_day(*args, **kwargs) -> Dict[str, Any]:
         venue_id=venue_id,
         target_day=day_str,
         force_relogin=force_relogin,
+        retry_window_seconds=retry_window_seconds,
+        min_interval=min_interval,
+        max_interval=max_interval,
     )
 
     latest_rows = db.list_field_rows_for_venue_day(venue_id, day_obj)

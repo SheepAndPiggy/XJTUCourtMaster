@@ -231,7 +231,7 @@
             <p>日志是最重要的排障信息。类似“窗口结束”“未获得有效结果”这类文字，往往只是总结性提示，真实原因要看更前面的执行日志。</p>
             <ul>
               <li>先看任务是没启动、没选中场地，还是请求已发出但被拒。</li>
-              <li>状态变更时间、预取时间和实际执行时间都很关键。</li>
+              <li>状态变更时间、缓存校验时间和实际执行时间都很关键。</li>
               <li>管理员排查成员问题时也应以这里为主。</li>
             </ul>
           </article>
@@ -409,13 +409,13 @@
           <div class="accordion-item">
             <h2 class="accordion-header">
               <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#faqRefreshNearOpen">
-                预取阶段没有拿到场次，任务是不是一定会失败？
+                创建任务时没有候选场次，还会继续抢场吗？
               </button>
             </h2>
             <div id="faqRefreshNearOpen" class="accordion-collapse collapse" data-bs-parent="#guideFaq">
               <div class="accordion-body">
-                不一定。当前逻辑会在抢场窗口附近检查数据库中是否已有目标场次；如果没有，系统会尝试强制刷新一次目标日期的场次数据。
-                但这只是一次兜底刷新，不代表可以无限重复获取，也不能保证学校端一定返回有效场次。
+                不会。当前逻辑会在创建任务时确认数据库里是否已有目标日期、场馆和时段的候选场次；没有候选场次时不会创建任务。
+                抢场阶段不会再联网拉取或强制刷新场次，只执行验证码池准备和预约提交。
               </div>
             </div>
           </div>

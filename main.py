@@ -13,6 +13,7 @@ from flask import (
     Flask,
     Response,
     abort,
+    current_app,
     flash,
     g,
     jsonify,
@@ -1230,6 +1231,61 @@ def create_app() -> Flask:
             "note": note,
         }
 
+        try:
+            slot_prepare_result = request_slots_for_day(
+                db=g.db,
+                venue_id=venue_id,
+                day=target_day,
+                user_key=session["user_key"],
+                force_refresh=False,
+                strict_network=False,
+                retry_window_seconds=12,
+                min_interval=2.0,
+                max_interval=2.0,
+            )
+        except Exception as exc:
+            current_app.logger.exception("创建任务时准备场次失败")
+            slot_prepare_result = {
+                "ok": False,
+                "count": 0,
+                "message": f"创建任务时准备场次失败：{exc}",
+            }
+
+        try:
+            if hasattr(job_manager.bridge, "summarize_cached_booking_candidates"):
+                candidate_summary = job_manager.bridge.summarize_cached_booking_candidates(payload)
+            else:
+                candidate_summary = {
+                    "ok": False,
+                    "count": 0,
+                    "message": "当前 bridge 不支持数据库候选场次校验",
+                }
+        except Exception as exc:
+            current_app.logger.exception("创建任务时校验数据库候选场次失败")
+            candidate_summary = {
+                "ok": False,
+                "count": 0,
+                "message": f"校验数据库候选场次失败：{exc}",
+            }
+
+        if not candidate_summary.get("ok"):
+            flash(
+                "创建任务失败：没有在数据库中找到该目标日期、场馆和时段的候选场次。"
+                "抢场阶段不会再联网拉取场次，请先在 08:40–21:40 点击“获取当前日期”或稍后重新创建任务。"
+                f"本次场次准备结果：{slot_prepare_result.get('message')}",
+                "danger",
+            )
+            return redirect(
+                url_for(
+                    "book_form",
+                    venue_id=venue_id,
+                    day=target_day,
+                    time_no=time_no,
+                    field_id=field_id or "",
+                    display_name=display_name or "",
+                )
+            )
+
         booking_job_id = g.db.create_booking_job(
             user_key=session["user_key"],
             venue_id=venue_id,
@@ -1243,9 +1299,20 @@ def create_app() -> Flask:
             booking_run_at=booking_at,
             note=note,
         )
+        g.db.add_job_log(
+            booking_job_id,
+            "create",
+            "INFO",
+            "创建任务时已完成场次准备校验，抢场阶段仅使用数据库缓存",
+            {
+                "slot_prepare_result": slot_prepare_result,
+                "candidate_summary": candidate_summary,
+                "network_slot_refresh_during_booking": False,
+            },
+        )
         job_manager.schedule_booking_pair(booking_job_id)
         flash(
-            "任务已创建：系统会先尝试预取场次，并在开放日前后按计划执行抢场任务。",
+            "任务已创建：场次信息已在创建任务时确认，抢场阶段只使用数据库缓存并直接执行验证码池和提交预约。",
             "success",
         )
         return redirect(url_for("tasks"))
