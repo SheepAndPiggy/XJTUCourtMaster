@@ -19,3 +19,6 @@ test/
 
 # captcha data
 data/captcha.db
+
+# sync sh file
+sync_code.sh

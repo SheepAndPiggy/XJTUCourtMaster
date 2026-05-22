@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -882,6 +883,97 @@ class Database:
         """
         params = [venue_id, day, *ACTIVE_BOOKING_JOB_STATUSES]
         return self._fetchall(sql, tuple(params))
+
+    @staticmethod
+    def booking_create_lock_name(
+        *,
+        user_key: str,
+        venue_id: int,
+        target_day: str | date,
+        time_no: str,
+        selector: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        selector = selector or {}
+        raw = json.dumps(
+            {
+                "user_key": str(user_key or "").strip(),
+                "venue_id": int(venue_id),
+                "target_day": _parse_date(target_day).isoformat(),
+                "time_no": str(time_no or "").strip(),
+                "field_id": str(selector.get("field_id") or "").strip(),
+                "display_name": str(selector.get("display_name") or "").strip(),
+                "code_name": str(selector.get("code_name") or "").strip(),
+                "num": "" if selector.get("num") is None else str(selector.get("num")).strip(),
+                "field_priority": str(selector.get("field_priority") or "").strip(),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+        return f"xjtu_booking_create:{digest}"
+
+    def acquire_named_lock(self, name: str, timeout_seconds: int = 2) -> bool:
+        row = self._fetchone("SELECT GET_LOCK(%s, %s) AS locked", (name, int(timeout_seconds)))
+        return int((row or {}).get("locked") or 0) == 1
+
+    def release_named_lock(self, name: str) -> None:
+        try:
+            self._fetchone("SELECT RELEASE_LOCK(%s) AS released", (name,))
+        except Exception:
+            logger.warning(f"⚠️释放数据库命名锁失败：{name}", exc_info=True)
+
+    @staticmethod
+    def _booking_selector_from_payload(payload: Dict[str, Any]) -> Dict[str, str]:
+        return {
+            "field_id": str(payload.get("field_id") or "").strip(),
+            "display_name": str(payload.get("display_name") or "").strip(),
+            "code_name": str(payload.get("code_name") or "").strip(),
+            "num": "" if payload.get("num") is None else str(payload.get("num")).strip(),
+            "field_priority": str(payload.get("field_priority") or "").strip(),
+        }
+
+    def find_active_duplicate_booking_job(
+        self,
+        *,
+        user_key: str,
+        venue_id: int,
+        target_day: str | date,
+        time_no: str,
+        selector: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        day = _parse_date(target_day)
+        duplicate_statuses = {*ACTIVE_BOOKING_JOB_STATUSES, "PREPARE_FAILED"}
+        placeholders = ", ".join(["%s"] * len(duplicate_statuses))
+        rows = self._fetchall(
+            f"""
+            SELECT *
+            FROM booking_job
+            WHERE user_key = %s
+              AND venue_id = %s
+              AND target_day = %s
+              AND time_no = %s
+              AND status IN ({placeholders})
+            ORDER BY created_at DESC, job_id DESC
+            """,
+            (
+                str(user_key or "").strip(),
+                int(venue_id),
+                day,
+                str(time_no or "").strip(),
+                *duplicate_statuses,
+            ),
+        )
+        target_selector = self._booking_selector_from_payload(selector or {})
+        for row in rows:
+            payload = {}
+            if row.get("payload_json"):
+                try:
+                    payload = json.loads(row["payload_json"])
+                except Exception:
+                    payload = {}
+            if self._booking_selector_from_payload(payload) == target_selector:
+                return self._normalize_booking_job_row(row)
+        return None
 
     def count_recent_similar_jobs(
         self,
@@ -3833,7 +3925,7 @@ class BackgroundJobManager:
         self.scheduler.add_job(
             self._reschedule_pending_jobs,
             trigger="interval",
-            seconds=int(_cfg(config, "SCHEDULER_RECONCILE_SECONDS", 60)),
+            seconds=int(_cfg(config, "SCHEDULER_RECONCILE_SECONDS", 15)),
             id="reconcile_pending_booking_jobs",
             replace_existing=True,
             coalesce=True,

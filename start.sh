@@ -7,6 +7,18 @@ cd "$PROJECT_DIR"
 MODE="${1:-flask}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 ENV_FILE="${ENV_FILE:-.env}"
+VENV_DIR="${VENV_DIR:-.venv}"
+
+activate_venv() {
+  if [[ -f "$VENV_DIR/bin/activate" ]]; then
+    log "进入虚拟环境: $VENV_DIR"
+    # shellcheck disable=SC1091
+    source "$VENV_DIR/bin/activate"
+    PYTHON_BIN="${PYTHON_BIN:-python}"
+  else
+    fail "未找到虚拟环境: $VENV_DIR。请先创建虚拟环境，例如：python3 -m venv .venv"
+  fi
+}
 
 log() {
   printf '[start.sh] %s\n' "$*"
@@ -62,6 +74,7 @@ run_gunicorn() {
 
 main() {
   check_main_file
+  activate_venv
   load_env_file
   prepare_dirs
   show_runtime_info
