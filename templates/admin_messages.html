@@ -1,0 +1,148 @@
+{% extends "layout.html" %}
+{% block title %}用户留言{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">User Notes</div>
+    <h1 class="h3 fw-bold mb-2">用户留言</h1>
+    <p class="text-secondary mb-0">给指定用户留下操作说明、账号调整记录或抢场注意事项。用户登录后会在页面顶部看到，并可确认已知晓。</p>
+  </div>
+  <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_dashboard') }}">返回管理员面板</a>
+</div>
+
+<div class="row g-4">
+  <div class="col-lg-4">
+    <div class="panel-card shadow-sm">
+      <h2 class="h5 fw-bold mb-3">新增留言</h2>
+      <form method="post" action="{{ url_for('create_admin_user_message') }}">
+        <div class="mb-3">
+          <label class="form-label">目标用户</label>
+          <input
+            class="form-control"
+            name="user_key"
+            list="adminMessageUsers"
+            value="{{ selected_user }}"
+            placeholder="例如 2223111111"
+            required>
+          <datalist id="adminMessageUsers">
+            {% for row in users %}
+              <option value="{{ row.username }}">{{ row.allow_note or row.device_id or '' }}</option>
+            {% endfor %}
+          </datalist>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label">类型</label>
+          <select class="form-select" name="category">
+            <option value="info">普通提醒</option>
+            <option value="warning">重要提醒</option>
+            <option value="success">已完成事项</option>
+            <option value="danger">需要立即注意</option>
+          </select>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label">标题</label>
+          <input class="form-control" name="title" maxlength="120" placeholder="可空，默认显示“请注意”">
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label">留言内容</label>
+          <textarea
+            class="form-control"
+            name="body"
+            rows="7"
+            placeholder="例如：我已帮你调整了 5 月 27 日 19:31-20:30 的候选场地优先级，请不要重复创建同一时段任务。"
+            required></textarea>
+        </div>
+
+        <div class="form-check mb-3">
+          <input class="form-check-input" type="checkbox" value="1" name="is_pinned" id="isPinnedMessage">
+          <label class="form-check-label" for="isPinnedMessage">标记为重要</label>
+        </div>
+
+        <button class="btn btn-primary w-100">发送留言</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="col-lg-8">
+    <div class="panel-card shadow-sm">
+      <div class="d-flex justify-content-between align-items-center gap-3 flex-wrap mb-3">
+        <div>
+          <h2 class="h5 fw-bold mb-1">留言记录</h2>
+          <div class="text-secondary small">
+            {% if selected_user %}当前筛选：{{ selected_user }}{% else %}显示最近 120 条{% endif %}
+          </div>
+        </div>
+        {% if selected_user %}
+          <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('admin_user_messages') }}">查看全部</a>
+        {% endif %}
+      </div>
+
+      <div class="table-responsive">
+        <table class="table align-middle mb-0">
+          <thead>
+            <tr>
+              <th style="min-width: 130px;">用户</th>
+              <th style="min-width: 240px;">留言</th>
+              <th>状态</th>
+              <th style="min-width: 160px;">时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for item in messages %}
+            <tr>
+              <td>
+                <div class="fw-semibold">{{ item.user_key }}</div>
+                <div class="small text-secondary">管理员：{{ item.admin_key }}</div>
+              </td>
+              <td>
+                <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+                  <span class="badge text-bg-{{ item.category }}">{{ item.category }}</span>
+                  {% if item.is_pinned %}
+                    <span class="badge text-bg-warning">重要</span>
+                  {% endif %}
+                </div>
+                <div class="fw-semibold">{{ item.title or '请注意' }}</div>
+                <div class="small text-secondary admin-user-message-body">{{ item.body }}</div>
+              </td>
+              <td>
+                {% if item.is_active %}
+                  <span class="badge text-bg-primary">待用户确认</span>
+                {% else %}
+                  <span class="badge text-bg-secondary">已关闭</span>
+                  {% if item.read_at %}
+                    <div class="small text-secondary mt-1">确认于 {{ item.read_at }}</div>
+                  {% endif %}
+                {% endif %}
+              </td>
+              <td>
+                <div>{{ item.created_at }}</div>
+                <div class="small text-secondary">更新：{{ item.updated_at }}</div>
+              </td>
+              <td>
+                {% if item.is_active %}
+                  <form method="post" action="{{ url_for('deactivate_admin_user_message', message_id=item.message_id) }}">
+                    <button class="btn btn-sm btn-outline-danger">关闭</button>
+                  </form>
+                {% else %}
+                  <span class="text-secondary small">无</span>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+
+            {% if not messages %}
+            <tr>
+              <td colspan="5" class="text-center text-secondary py-4">还没有留言记录。</td>
+            </tr>
+            {% endif %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

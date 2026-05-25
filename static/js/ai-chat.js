@@ -26,6 +26,14 @@
   const quickTaskCancelBtn = document.getElementById("aiQuickTaskCancelBtn");
   const quickTaskSaveBtn = document.getElementById("aiQuickTaskSaveBtn");
   const quickTaskStorageKey = `ai_assistant_quick_tasks:${panel.dataset.role || "user"}:${panel.dataset.currentUser || "anonymous"}`;
+  const defaultQuickTasks = [
+    "帮我诊断最近一个预约任务有没有问题",
+    "帮我解释当前抢场关键配置",
+    "帮我分析最近失败任务的主要原因",
+    "帮我查看验证码池是否正常生效",
+    "帮我列出我最近的预约任务和状态",
+    "帮我分析某个任务的日志，判断是不是登录态或验证码问题"
+  ];
 
   let sessionReady = false;
   let loading = false;
@@ -116,10 +124,10 @@
 function loadQuickTasks() {
   try {
     const raw = window.localStorage.getItem(quickTaskStorageKey);
-    if (!raw) return [];
+    if (!raw) return normalizeQuickTasks(defaultQuickTasks);
     return normalizeQuickTasks(JSON.parse(raw));
   } catch (err) {
-    return [];
+    return normalizeQuickTasks(defaultQuickTasks);
   }
 }
 
@@ -188,7 +196,7 @@ function persistQuickTaskEditor() {
     if (!visible.length) {
       appendBubble(
         "assistant",
-        "你好，我已经接入了当前账号可访问的数据库内容和系统说明文档。\n\n你可以直接问我问题，或者直接让我执行任务操作。"
+        "你好，我已经接入了当前账号可访问的数据库内容和系统说明文档。\n\n你可以让我诊断抢场日志、解释抢场配置、查看验证码池状态，也可以创建任务、取消任务或启动模拟抢场。"
       );
       return;
     }
@@ -518,9 +526,9 @@ if (quickTaskTextarea) {
 
 if (quickTaskResetBtn) {
   quickTaskResetBtn.addEventListener("click", function () {
-    if (!window.confirm("确定要清空当前账号在本浏览器保存的快捷任务吗？")) return;
-    saveQuickTasks([]);
-    renderQuickTasks([]);
+    if (!window.confirm("确定要恢复默认快捷任务吗？")) return;
+    saveQuickTasks(defaultQuickTasks);
+    renderQuickTasks(defaultQuickTasks);
     closeQuickTaskEditor();
   });
 }

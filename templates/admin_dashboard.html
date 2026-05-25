@@ -9,6 +9,7 @@
   </div>
   <div class="d-flex gap-2 flex-wrap">
     <a class="btn btn-dark btn-lg" href="{{ url_for('admin_allowlist') }}">管理允许名单</a>
+    <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_user_messages') }}">用户留言</a>
     <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a>
     </div>
 </div>
@@ -105,11 +106,16 @@
                 最近订单入库：
                 <span class="text-dark">{{ row.latest_booked_created_at or '—' }}</span>
               </div>
+              <div class="mt-1">
+                未确认留言：
+                <span class="text-dark">{{ row.active_message_count }}</span>
+              </div>
             </div>
           </td>
 
           <td>
             <div class="d-flex gap-2 flex-wrap">
+              <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('admin_user_messages', user_key=row.username) }}">留言</a>
               {% if row.username != admin_username %}
               <form method="post"
                     action="{{ url_for('admin_impersonate_user', username=row.username) }}"

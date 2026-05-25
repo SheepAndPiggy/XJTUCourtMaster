@@ -51,6 +51,7 @@
         {% else %}
         <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_dashboard') }}">管理员面板</a></li>
         <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_allowlist') }}">允许登录名单</a></li>
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_user_messages') }}">用户留言</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% endif %}
@@ -87,6 +88,35 @@
       </div>
     {% endif %}
   {% endwith %}
+  {% if admin_user_messages %}
+    <div class="mb-3">
+      {% for item in admin_user_messages %}
+        <div class="alert alert-{{ item.category }} shadow-sm border-0 admin-user-message">
+          <div class="d-flex justify-content-between gap-3 flex-wrap">
+            <div class="flex-grow-1">
+              <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+                <span class="badge text-bg-dark">管理员留言</span>
+                {% if item.is_pinned %}
+                  <span class="badge text-bg-warning">重要</span>
+                {% endif %}
+                <span class="small text-secondary">{{ item.created_at }}</span>
+              </div>
+              <div class="fw-bold mb-1">{{ item.title or '请注意' }}</div>
+              <div class="admin-user-message-body">{{ item.body }}</div>
+              <div class="small text-secondary mt-2">来自：{{ item.admin_key }}</div>
+            </div>
+            {% if session.get("acting_as_user") %}
+              <span class="badge text-bg-secondary align-self-start">代入视角不确认</span>
+            {% else %}
+              <form method="post" action="{{ url_for('mark_admin_message_read', message_id=item.message_id) }}" class="align-self-start">
+                <button class="btn btn-sm btn-outline-dark">我已知晓</button>
+              </form>
+            {% endif %}
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+  {% endif %}
     {% if request.endpoint != 'login' %}
     <div class="mb-3 d-flex gap-2 flex-wrap">
       <button type="button" class="btn btn-outline-secondary btn-sm" onclick="history.back()">

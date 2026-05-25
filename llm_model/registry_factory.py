@@ -5,13 +5,17 @@ from .tool_wrappers import (
     tool_analyze_booking_strategy,
     tool_admin_analyze_failure_patterns,
     tool_admin_batch_create_booking_tasks,
+    tool_admin_create_user_message,
     tool_admin_find_failed_jobs,
+    tool_admin_list_user_messages,
     tool_cancel_booking_task,
     tool_create_booking_task,
     tool_delete_booking_task,
+    tool_diagnose_booking_job,
     tool_get_booking_job_detail,
     tool_get_booking_job_logs,
     tool_get_booking_runtime_snapshot,
+    tool_get_booking_runtime_config,
     tool_get_site_stats,
     tool_get_slot_matrix,
     tool_get_user_summary,
@@ -177,6 +181,19 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
         roles=("user", "admin"),
     )
     registry.register(
+        name="diagnose_booking_job",
+        description="综合任务详情、日志、运行快照和策略配置，诊断一次预约任务失败或异常的可能原因，并给出下一步处理建议。适合回答‘这次抢场有问题吗’、‘为什么失败’、‘验证码池是不是有问题’。",
+        parameters=_basic_object_schema(
+            {
+                "job_id": {"type": "integer", "description": "任务 ID。"},
+                "log_limit": {"type": "integer", "description": "读取多少条任务日志用于诊断。"},
+            },
+            required=["job_id"],
+        ),
+        handler=tool_diagnose_booking_job,
+        roles=("user", "admin"),
+    )
+    registry.register(
         name="analyze_booking_strategy",
         description="分析某个场馆、日期和时段的竞争热度，并返回系统将采用的验证码预取、重试和调度策略。适用于回答‘这个时段难不难抢’、‘为什么会走热点策略’这类问题。",
         parameters=_basic_object_schema(
@@ -206,6 +223,13 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
             }
         ),
         handler=tool_get_booking_runtime_snapshot,
+        roles=("user", "admin"),
+    )
+    registry.register(
+        name="get_booking_runtime_config",
+        description="读取当前抢场关键运行参数，包括提前启动、模拟抢场开放延迟、三种策略首次提交提前量、验证码预取和调度线程配置。",
+        parameters=_basic_object_schema({}),
+        handler=tool_get_booking_runtime_config,
         roles=("user", "admin"),
     )
     registry.register(
@@ -268,7 +292,7 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
     )
     registry.register(
         name="run_booking_task_now",
-        description="让一条任务立即执行。普通用户只能操作自己的任务；管理员可以操作任意用户任务。",
+        description="启动一条任务的立即模拟抢场。系统会立刻开始正式链路测试：预热登录态、预取验证码、等待模拟开放时间后提交真实预约请求。普通用户只能操作自己的任务；管理员可以操作任意用户任务。",
         parameters=_basic_object_schema(
             {"job_id": {"type": "integer", "description": "任务 ID。"}},
             required=["job_id"],
@@ -350,6 +374,42 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
         handler=tool_toggle_allowed_user,
         roles=("admin",),
         read_only=False,
+    )
+    registry.register(
+        name="admin_create_user_message",
+        description="管理员给指定用户发送站内留言。适合记录管理员代操作内容、账号调整说明、抢场任务注意事项；用户登录后会在页面顶部看到并确认。",
+        parameters=_basic_object_schema(
+            {
+                "user_key": {"type": "string", "description": "目标用户名。"},
+                "body": {"type": "string", "description": "留言正文。"},
+                "title": {"type": "string", "description": "可选标题。"},
+                "category": {
+                    "type": "string",
+                    "description": "info、warning、success、danger 之一。",
+                },
+                "is_pinned": {"type": "boolean", "description": "是否标记为重要。"},
+            },
+            required=["user_key", "body"],
+        ),
+        handler=tool_admin_create_user_message,
+        roles=("admin",),
+        read_only=False,
+    )
+    registry.register(
+        name="admin_list_user_messages",
+        description="管理员查看用户留言记录，可按用户筛选，也可只看未关闭留言。",
+        parameters=_basic_object_schema(
+            {
+                "user_key": {"type": "string", "description": "可选。目标用户名。"},
+                "include_inactive": {
+                    "type": "boolean",
+                    "description": "是否包含已确认或已关闭留言。",
+                },
+                "limit": {"type": "integer", "description": "返回条数上限。"},
+            }
+        ),
+        handler=tool_admin_list_user_messages,
+        roles=("admin",),
     )
     registry.register(
         name="admin_find_failed_jobs",

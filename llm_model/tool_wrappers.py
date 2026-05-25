@@ -7,6 +7,7 @@ from typing import Any, Iterable
 from services import (
     build_venue_card,
     compute_booking_open_day,
+    compute_booking_run_datetime,
     compute_nearest_prepare_datetime,
     get_slot_matrix,
     load_site_stats,
@@ -17,7 +18,7 @@ from .context import AIRequestContext
 
 ACTIVE_STATUSES = ("SCHEDULED", "PREPARING", "PREPARED", "BOOKING")
 FAILED_STATUSES = ("FAILED", "PREPARE_FAILED")
-FINAL_STATUSES = ("DONE", "FAILED", "CANCELLED")
+FINAL_STATUSES = ("SUCCESS", "FINISHED", "DONE", "FAILED", "CANCELLED")
 
 
 class AIToolError(RuntimeError):
@@ -113,7 +114,12 @@ def _create_booking_job_for_user(
     prepare_at = compute_nearest_prepare_datetime(
         (ctx.app_config or {}).get("TZ_NAME", "Asia/Shanghai")
     )
-    booking_at = f"{open_day} 08:39:50"
+    booking_at = compute_booking_run_datetime(
+        open_day,
+        boot_lead_seconds=float(
+            (ctx.app_config or {}).get("BOOKING_BOOT_LEAD_SECONDS", 25.0)
+        ),
+    )
 
     payload = {
         "user_key": user_key,
@@ -129,6 +135,44 @@ def _create_booking_job_for_user(
         "force_relogin": bool(force_relogin),
         "note": note,
     }
+
+    duplicate = ctx.db.find_active_duplicate_booking_job(
+        user_key=user_key,
+        venue_id=int(venue_id),
+        target_day=target_day,
+        time_no=time_no,
+        selector=payload,
+    )
+    if duplicate:
+        return {
+            "ok": True,
+            "duplicate": True,
+            "job_id": int(duplicate["id"]),
+            "message": f"已存在相同的活跃预约任务 #{duplicate['id']}，本次没有重复创建。",
+        }
+
+    slot_prepare_result = request_slots_for_day(
+        db=ctx.db,
+        bridge=ctx.job_manager.bridge,
+        user_key=user_key,
+        venue_id=int(venue_id),
+        target_day=target_day,
+        force_relogin=bool(force_relogin),
+        force_refresh=False,
+        strict_network=False,
+        retry_window_seconds=12,
+        min_interval=2.0,
+        max_interval=2.0,
+    )
+    candidate_summary = ctx.job_manager.bridge.summarize_cached_booking_candidates(
+        payload
+    )
+    if not candidate_summary.get("ok"):
+        raise AIToolError(
+            "没有在数据库中找到该目标日期、场馆和时段的候选场次。"
+            "抢场阶段不会联网拉取场次，请先点击“获取当前日期”刷新缓存，"
+            f"或调整场馆/日期/时段。本次场次准备结果：{slot_prepare_result.get('message')}"
+        )
 
     booking_job_id = ctx.db.create_booking_job(
         user_key=user_key,
@@ -159,6 +203,8 @@ def _create_booking_job_for_user(
         "field_id": field_id,
         "display_name": display_name,
         "field_priority": field_priority,
+        "slot_prepare_result": slot_prepare_result,
+        "candidate_summary": candidate_summary,
         "strategy_profile": ctx.job_manager.bridge.analyze_booking_strategy(
             venue_id=int(venue_id),
             target_day=target_day,
@@ -393,6 +439,156 @@ def tool_get_booking_job_logs(
     return {"ok": True, "job_id": int(job_id), "logs": logs, "job": row}
 
 
+def _collect_log_text(logs: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for item in logs:
+        parts.append(str(item.get("stage") or ""))
+        parts.append(str(item.get("level") or ""))
+        parts.append(str(item.get("message") or ""))
+        detail = item.get("detail")
+        if detail is None:
+            detail = item.get("detail_json")
+        if detail:
+            parts.append(str(detail))
+    return "\n".join(parts)
+
+
+def _diagnose_log_patterns(log_text: str, *, status: str, last_message: str) -> list[dict[str, str]]:
+    text = f"{log_text}\n{status}\n{last_message}"
+    findings: list[dict[str, str]] = []
+
+    def add(level: str, title: str, detail: str) -> None:
+        findings.append({"level": level, "title": title, "detail": detail})
+
+    if "USERNOTLOGINYET" in text or "未登录" in text:
+        add(
+            "high",
+            "预约应用登录态失效",
+            "日志出现未登录/USERNOTLOGINYET，通常说明提交时预约子系统登录态没有建立好。优先检查抢场前置准备、OAuth 跳转和 BOOKING_FORCE_APP_JUMP_ON_START。",
+        )
+    if "验证码有误" in text or "captcha_prefetch_error" in text:
+        add(
+            "medium",
+            "验证码链路异常",
+            "日志出现验证码错误或预取异常。需要看验证码池是否过早预取、是否过期、以及滑块识别服务是否稳定。",
+        )
+    if "已被预" in text or "已预约" in text:
+        add(
+            "medium",
+            "目标场次竞争失败",
+            "日志出现已被预订/已预约，通常说明请求到达时目标库存已被占用。可以增加候选场地、提前确认缓存场次、优化提交前置准备。",
+        )
+    if "数据有误" in text:
+        add(
+            "medium",
+            "接口认为提交数据无效",
+            "日志出现数据有误。常见原因是场次缓存已变化、提交时间偏早/偏晚、stock_id/field_id 对应关系变化。",
+        )
+    if "解析json数据失败" in text or "Read timed out" in text or "ConnectTimeout" in text:
+        add(
+            "medium",
+            "学校接口网络抖动",
+            "日志出现解析失败或超时，说明学校接口在关键窗口不稳定。当前提交请求已禁用内部自动重试，外层抢场循环会继续尝试。",
+        )
+    if "数据库缓存中没有匹配" in text or "候选场次" in text and "candidates=0" in text:
+        add(
+            "high",
+            "候选场次缓存缺失",
+            "抢场阶段只使用数据库缓存。如果候选场次为空，需要在创建任务前刷新目标日期场次，或重新创建任务。",
+        )
+    if not findings and status in FAILED_STATUSES:
+        add(
+            "medium",
+            "失败原因不够明确",
+            "日志没有命中常见模式。建议查看更多日志、运行快照和预约请求耗时，判断失败发生在预热、验证码还是提交阶段。",
+        )
+    if not findings:
+        add("info", "未发现明显异常模式", "任务日志没有命中常见故障特征。")
+    return findings
+
+
+def tool_diagnose_booking_job(
+    *, ctx: AIRequestContext, job_id: int, log_limit: int = 80
+) -> dict[str, Any]:
+    row = ctx.db.get_booking_job(int(job_id))
+    if not row:
+        raise AIToolError(f"任务 {job_id} 不存在")
+    if not ctx.is_admin and row.get("user_key") != ctx.current_user:
+        raise AIToolError("无权诊断该任务")
+
+    limit = _normalize_limit(log_limit, default=80, max_value=200)
+    logs = ctx.db.list_job_logs(int(job_id))[:limit]
+    snapshot = ctx.job_manager.bridge.get_runtime_snapshot(job_id=int(job_id))
+    payload = row.get("payload") or {}
+    strategy_profile = {}
+    if payload:
+        try:
+            strategy_profile = ctx.job_manager.bridge.analyze_booking_strategy(
+                venue_id=int(payload.get("court_id") or row.get("venue_id") or 0),
+                target_day=str(payload.get("target_day") or row.get("target_day") or ""),
+                time_no=str(payload.get("time_no") or row.get("time_no") or ""),
+            )
+        except Exception:
+            strategy_profile = {}
+
+    status = str(row.get("status") or "")
+    last_message = str(row.get("last_message") or "")
+    findings = _diagnose_log_patterns(
+        _collect_log_text(logs), status=status, last_message=last_message
+    )
+    next_actions: list[str] = []
+    titles = {item["title"] for item in findings}
+    if "预约应用登录态失效" in titles:
+        next_actions.append("重新测试模拟抢场，确认日志中前置准备阶段已经出现预约应用跳转完成。")
+        next_actions.append("正式抢场前不要勾选 force_relogin，除非你明确需要重新认证。")
+    if "候选场次缓存缺失" in titles:
+        next_actions.append("在目标日期可获取场次后点击“获取当前日期”，再重新创建任务。")
+    if "目标场次竞争失败" in titles:
+        next_actions.append("为同一时段设置多个候选场地或 field_priority，减少单一场地被抢占的风险。")
+    if "学校接口网络抖动" in titles:
+        next_actions.append("查看首次提交实际时间和 submit 耗时，确认是否被网络超时拖住。")
+    if not next_actions:
+        next_actions.append("查看任务详情里的完整日志，重点关注首次提交实际时间、验证码来源和最终接口 message。")
+
+    return {
+        "ok": True,
+        "job": row,
+        "strategy_profile": strategy_profile,
+        "runtime_snapshot": snapshot,
+        "log_count": len(logs),
+        "findings": findings,
+        "next_actions": next_actions,
+    }
+
+
+def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
+    cfg = ctx.app_config or {}
+    keys = [
+        "BOOKING_BOOT_LEAD_SECONDS",
+        "BOOKING_LOOP_LEAD_SECONDS",
+        "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
+        "BOOKING_FORCE_APP_JUMP_ON_START",
+        "BOOKING_APP_READY_LOCK_TIMEOUT",
+        "BOOKING_STALE_SECONDS",
+        "BOOKING_HOT_LEAD_SECONDS",
+        "BOOKING_WARM_LEAD_SECONDS",
+        "BOOKING_NORMAL_LEAD_SECONDS",
+        "CAPTCHA_PREFILL_EXTRA_SECONDS",
+        "CAPTCHA_FETCH_WORKERS",
+        "SCHEDULER_WORKERS",
+        "SCHEDULER_RECONCILE_SECONDS",
+    ]
+    return {
+        "ok": True,
+        "config": {key: cfg.get(key) for key in keys},
+        "notes": [
+            "boot_lead 控制正式任务提前启动预热。",
+            "hot/warm/normal lead 控制首次提交相对开放时间提前多少秒。",
+            "immediate_open_delay 控制模拟抢场点击后多久作为模拟开放时间。",
+        ],
+    }
+
+
 def tool_analyze_booking_strategy(
     *,
     ctx: AIRequestContext,
@@ -514,7 +710,11 @@ def tool_run_booking_task_now(*, ctx: AIRequestContext, job_id: int) -> dict[str
     if not ctx.is_admin and row.get("user_key") != ctx.current_user:
         raise AIToolError("无权立即执行该任务")
     ctx.job_manager.trigger_booking_now(int(job_id))
-    return {"ok": True, "job_id": int(job_id), "message": "任务已设置为立即执行"}
+    return {
+        "ok": True,
+        "job_id": int(job_id),
+        "message": "任务已设置为立即模拟抢场，会按正式链路预热并等待模拟开放时间后提交。",
+    }
 
 
 def tool_delete_booking_task(*, ctx: AIRequestContext, job_id: int) -> dict[str, Any]:
@@ -578,6 +778,60 @@ def tool_toggle_allowed_user(*, ctx: AIRequestContext, username: str) -> dict[st
         "enabled": enabled,
         "message": "允许名单状态已切换",
     }
+
+
+def tool_admin_create_user_message(
+    *,
+    ctx: AIRequestContext,
+    user_key: str,
+    body: str,
+    title: str = "",
+    category: str = "info",
+    is_pinned: bool = False,
+) -> dict[str, Any]:
+    if not ctx.is_admin:
+        raise AIToolError("只有管理员可以给用户留言")
+    user_key = (user_key or "").strip()
+    body = (body or "").strip()
+    title = (title or "").strip()
+    category = (category or "info").strip().lower()
+    if category not in {"info", "warning", "success", "danger"}:
+        category = "info"
+    if not user_key:
+        raise AIToolError("user_key 不能为空")
+    if not body:
+        raise AIToolError("留言内容不能为空")
+    message_id = ctx.db.create_admin_user_message(
+        user_key=user_key,
+        admin_key=ctx.current_user,
+        title=title,
+        body=body,
+        category=category,
+        is_pinned=bool(is_pinned),
+    )
+    return {
+        "ok": True,
+        "message_id": int(message_id),
+        "user_key": user_key,
+        "message": "留言已发送，用户登录后会在页面顶部看到。",
+    }
+
+
+def tool_admin_list_user_messages(
+    *,
+    ctx: AIRequestContext,
+    user_key: str = "",
+    include_inactive: bool = True,
+    limit: int = 30,
+) -> dict[str, Any]:
+    if not ctx.is_admin:
+        raise AIToolError("只有管理员可以查看用户留言")
+    rows = ctx.db.list_admin_user_messages(
+        user_key=(user_key or "").strip(),
+        include_inactive=bool(include_inactive),
+        limit=_normalize_limit(limit, default=30, max_value=120),
+    )
+    return {"ok": True, "count": len(rows), "messages": rows}
 
 
 def tool_admin_find_failed_jobs(

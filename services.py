@@ -566,6 +566,10 @@ class Database:
                     "DELETE FROM pending_mfa_login WHERE username = %s", (username,)
                 )
                 deleted_pending_mfa = int(cur.rowcount or 0)
+                cur.execute(
+                    "DELETE FROM admin_user_message WHERE user_key = %s", (username,)
+                )
+                deleted_admin_messages = int(cur.rowcount or 0)
 
             self.conn.commit()
             return {
@@ -577,6 +581,7 @@ class Database:
                 "allowlist": deleted_allow,
                 "booked_slots": deleted_booked_slots,
                 "pending_mfa": deleted_pending_mfa,
+                "admin_messages": deleted_admin_messages,
             }
         except Exception:
             self.conn.rollback()
@@ -608,7 +613,10 @@ class Database:
 
                 COALESCE(b.booked_count, 0) AS booked_count,
                 b.latest_target_day AS latest_target_day,
-                b.latest_booked_created_at AS latest_booked_created_at
+                b.latest_booked_created_at AS latest_booked_created_at,
+
+                COALESCE(m.active_message_count, 0) AS active_message_count,
+                m.latest_message_created_at AS latest_message_created_at
 
             FROM user_cred u
 
@@ -651,6 +659,16 @@ class Database:
             ) b
                 ON b.user_key = u.username
 
+            LEFT JOIN (
+                SELECT
+                    user_key,
+                    SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active_message_count,
+                    MAX(created_at) AS latest_message_created_at
+                FROM admin_user_message
+                GROUP BY user_key
+            ) m
+                ON m.user_key = u.username
+
             ORDER BY u.username ASC
             """)
 
@@ -660,6 +678,7 @@ class Database:
             row["running_job_count"] = int(row.get("running_job_count") or 0)
             row["total_job_count"] = int(row.get("total_job_count") or 0)
             row["booked_count"] = int(row.get("booked_count") or 0)
+            row["active_message_count"] = int(row.get("active_message_count") or 0)
 
         return rows
 
@@ -766,6 +785,110 @@ class Database:
             "UPDATE allowed_site_user SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END WHERE username = %s",
             (username,),
         )
+
+    # ---------------------------
+    # admin messages
+    # ---------------------------
+    def create_admin_user_message(
+        self,
+        *,
+        user_key: str,
+        admin_key: str,
+        title: str,
+        body: str,
+        category: str = "info",
+        is_pinned: bool = False,
+    ) -> int:
+        self._ensure_conn()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO admin_user_message
+                    (user_key, admin_key, title, body, category, is_pinned)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    str(user_key or "").strip(),
+                    str(admin_key or "").strip(),
+                    str(title or "").strip(),
+                    str(body or "").strip(),
+                    str(category or "info").strip(),
+                    1 if is_pinned else 0,
+                ),
+            )
+            message_id = int(cur.lastrowid or 0)
+        self.conn.commit()
+        return message_id
+
+    def list_admin_user_messages(
+        self,
+        *,
+        user_key: str = "",
+        include_inactive: bool = True,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        conditions: List[str] = []
+        params: List[Any] = []
+        if user_key:
+            conditions.append("user_key = %s")
+            params.append(str(user_key).strip())
+        if not include_inactive:
+            conditions.append("is_active = 1")
+
+        sql = """
+            SELECT message_id, user_key, admin_key, title, body, category,
+                   is_pinned, is_active, read_at, created_at, updated_at
+            FROM admin_user_message
+        """
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += """
+            ORDER BY is_active DESC, is_pinned DESC, created_at DESC, message_id DESC
+            LIMIT %s
+        """
+        params.append(max(1, min(int(limit or 100), 500)))
+        rows = self._fetchall(sql, tuple(params))
+        for row in rows:
+            row["is_pinned"] = bool(int(row.get("is_pinned") or 0))
+            row["is_active"] = bool(int(row.get("is_active") or 0))
+        return rows
+
+    def list_active_admin_messages_for_user(
+        self, user_key: str, *, limit: int = 5
+    ) -> List[Dict[str, Any]]:
+        return self.list_admin_user_messages(
+            user_key=str(user_key or "").strip(),
+            include_inactive=False,
+            limit=limit,
+        )
+
+    def mark_admin_user_message_read(self, message_id: int, user_key: str) -> bool:
+        affected = self._execute(
+            """
+            UPDATE admin_user_message
+            SET is_active = 0,
+                read_at = COALESCE(read_at, CURRENT_TIMESTAMP),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE message_id = %s
+              AND user_key = %s
+              AND is_active = 1
+            """,
+            (int(message_id), str(user_key or "").strip()),
+        )
+        return int(affected or 0) == 1
+
+    def deactivate_admin_user_message(self, message_id: int) -> bool:
+        affected = self._execute(
+            """
+            UPDATE admin_user_message
+            SET is_active = 0,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE message_id = %s
+              AND is_active = 1
+            """,
+            (int(message_id),),
+        )
+        return int(affected or 0) == 1
 
     # ---------------------------
     # venue / favorites / field
@@ -1792,6 +1915,24 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 PRIMARY KEY (username)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS admin_user_message (
+                message_id  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                user_key    VARCHAR(128) NOT NULL,
+                admin_key   VARCHAR(128) NOT NULL,
+                title       VARCHAR(120) NOT NULL DEFAULT '',
+                body        TEXT NOT NULL,
+                category    VARCHAR(32) NOT NULL DEFAULT 'info',
+                is_pinned   TINYINT NOT NULL DEFAULT 0,
+                is_active   TINYINT NOT NULL DEFAULT 1,
+                read_at     DATETIME NULL,
+                created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (message_id),
+                KEY idx_admin_msg_user (user_key, is_active, created_at),
+                KEY idx_admin_msg_admin (admin_key, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             """
@@ -2885,8 +3026,12 @@ class LegacyBookingBridge:
                 )
                 try:
                     sess = rt.manager.load(user_key, validate=False)
-                    if sess is not None and self._jump_to_booking_app_checked(
-                        rt, user_key, force=False, verify=True
+                    if (
+                        sess is not None
+                        and not force_jump
+                        and self._jump_to_booking_app_checked(
+                            rt, user_key, force=False, verify=True
+                        )
                     ):
                         logger.info(f"✅用户{user_key}已复用其他任务写回的预约应用登录态")
                         return
@@ -3484,7 +3629,9 @@ class LegacyBookingBridge:
                     rt,
                     user_key,
                     force_relogin=bool(payload.get("force_relogin")),
-                    force_jump=False,
+                    force_jump=bool(
+                        _cfg(self.config, "BOOKING_FORCE_APP_JUMP_ON_START", True)
+                    ),
                 )
                 logger.info(
                     f"✅抢场前置准备完成：job_id={booking_job_id}, user={user_key}"

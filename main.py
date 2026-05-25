@@ -72,6 +72,11 @@ def _json_loads_safe(payload):
         return {}
 
 
+def _normalize_admin_message_category(value: str) -> str:
+    category = str(value or "").strip().lower()
+    return category if category in {"info", "warning", "success", "danger"} else "info"
+
+
 def _guess_payment_label(row, order_data):
     price = row.get("detail_price") if row.get("detail_price") is not None else row.get("price")
     try:
@@ -426,11 +431,16 @@ def create_app() -> Flask:
     @app.context_processor
     def inject_globals():
         pending_mfa_count = 0
+        admin_user_messages = []
         try:
             if session.get("user_key") and not session.get("is_admin"):
                 pending_mfa_count = g.db.count_pending_mfa_logins(session.get("user_key"))
+                admin_user_messages = g.db.list_active_admin_messages_for_user(
+                    session.get("user_key"), limit=5
+                )
         except Exception:
             pending_mfa_count = 0
+            admin_user_messages = []
         return {
             "current_user_key": session.get("user_key"),
             "is_admin": session.get("is_admin", False),
@@ -439,6 +449,7 @@ def create_app() -> Flask:
             "ai_enabled": app.extensions.get("ai_enabled", False),
             "ai_disabled_reason": app.extensions.get("ai_disabled_reason", ""),
             "pending_mfa_count": pending_mfa_count,
+            "admin_user_messages": admin_user_messages,
         }
 
     def login_required(fn):
@@ -485,7 +496,8 @@ def create_app() -> Flask:
             f"收藏 {result['favorites']} 条，"
             f"任务 {result['jobs']} 条，"
             f"日志 {result['logs']} 条，"
-            f"允许名单 {result['allowlist']} 条。",
+            f"允许名单 {result['allowlist']} 条，"
+            f"留言 {result['admin_messages']} 条。",
             "success",
         )
         return redirect(url_for("admin_dashboard"))
@@ -532,6 +544,20 @@ def create_app() -> Flask:
 
         flash("已返回管理员账号。", "success")
         return redirect(url_for("admin_dashboard"))
+
+    @app.post("/user/messages/<int:message_id>/read")
+    @login_required
+    def mark_admin_message_read(message_id: int):
+        if session.get("is_admin"):
+            flash("管理员账号没有用户留言需要确认。", "warning")
+            return redirect(url_for("admin_dashboard"))
+        if session.get("acting_as_user"):
+            flash("当前是管理员代入用户视角，不能替用户确认留言。", "warning")
+            return redirect(request.referrer or url_for("home"))
+
+        ok = g.db.mark_admin_user_message_read(message_id, session.get("user_key"))
+        flash("留言已确认。" if ok else "这条留言已经处理或不存在。", "success" if ok else "warning")
+        return redirect(request.referrer or url_for("home"))
 
     @app.get("/health")
     def health():
@@ -1603,6 +1629,57 @@ def create_app() -> Flask:
         stats = load_site_stats(g.db)
         users = g.db.list_users_for_admin()
         return render_template("admin_dashboard.html", stats=stats, users=users)
+
+    @app.get("/admin/messages")
+    @admin_required
+    def admin_user_messages():
+        selected_user = (request.args.get("user_key") or "").strip()
+        users = g.db.list_users_for_admin()
+        messages = g.db.list_admin_user_messages(
+            user_key=selected_user,
+            include_inactive=True,
+            limit=120,
+        )
+        return render_template(
+            "admin_messages.html",
+            users=users,
+            messages=messages,
+            selected_user=selected_user,
+        )
+
+    @app.post("/admin/messages")
+    @admin_required
+    def create_admin_user_message():
+        user_key = (request.form.get("user_key") or "").strip()
+        title = (request.form.get("title") or "").strip()
+        body = (request.form.get("body") or "").strip()
+        category = _normalize_admin_message_category(request.form.get("category") or "")
+        is_pinned = bool(request.form.get("is_pinned"))
+
+        if not user_key:
+            flash("请选择或填写目标用户。", "danger")
+            return redirect(url_for("admin_user_messages"))
+        if not body:
+            flash("留言内容不能为空。", "danger")
+            return redirect(url_for("admin_user_messages", user_key=user_key))
+
+        message_id = g.db.create_admin_user_message(
+            user_key=user_key,
+            admin_key=session.get("user_key") or app.config["ADMIN_USERNAME"],
+            title=title,
+            body=body,
+            category=category,
+            is_pinned=is_pinned,
+        )
+        flash(f"已给用户 {user_key} 添加留言 #{message_id}。", "success")
+        return redirect(url_for("admin_user_messages", user_key=user_key))
+
+    @app.post("/admin/messages/<int:message_id>/deactivate")
+    @admin_required
+    def deactivate_admin_user_message(message_id: int):
+        ok = g.db.deactivate_admin_user_message(message_id)
+        flash("留言已关闭。" if ok else "这条留言已经关闭或不存在。", "success" if ok else "warning")
+        return redirect(request.referrer or url_for("admin_user_messages"))
 
     @app.get("/admin/allowlist")
     @admin_required

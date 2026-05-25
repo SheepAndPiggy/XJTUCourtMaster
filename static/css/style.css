@@ -141,6 +141,12 @@ body{
   border:1px solid #e2e8f0;
   color:#334155;
 }
+.admin-user-message{
+  border-radius:18px;
+}
+.admin-user-message-body{
+  white-space:pre-line;
+}
 .detail-hero{
   display:grid;
   grid-template-columns:320px 1fr;

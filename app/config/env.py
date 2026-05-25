@@ -72,6 +72,9 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS": env_float(
             "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 25.0
         ),
+        "BOOKING_FORCE_APP_JUMP_ON_START": env_bool(
+            "BOOKING_FORCE_APP_JUMP_ON_START", True
+        ),
         "BOOKING_APP_READY_LOCK_TIMEOUT": env_int("BOOKING_APP_READY_LOCK_TIMEOUT", 25),
         "BOOKING_STALE_SECONDS": env_int("BOOKING_STALE_SECONDS", 300),
         "APP_HOST": env_str("APP_HOST", "0.0.0.0"),
