@@ -466,6 +466,36 @@ class Database:
         )
         return int(affected or 0) == 1
 
+    def mark_stale_booking_jobs_failed(
+        self, stale_before: datetime, message: str
+    ) -> List[int]:
+        stale_at = stale_before.strftime("%Y-%m-%d %H:%M:%S")
+        rows = self._fetchall(
+            """
+            SELECT job_id
+            FROM booking_job
+            WHERE status = 'BOOKING'
+              AND booking_run_at < %s
+              AND updated_at < %s
+            ORDER BY booking_run_at ASC, job_id ASC
+            """,
+            (stale_at, stale_at),
+        )
+        job_ids = [int(row["job_id"]) for row in rows]
+        for job_id in job_ids:
+            self._execute(
+                """
+                UPDATE booking_job
+                SET status = 'FAILED',
+                    last_message = %s,
+                    last_booking_at = COALESCE(last_booking_at, CURRENT_TIMESTAMP),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE job_id = %s AND status = 'BOOKING'
+                """,
+                (message, job_id),
+            )
+        return job_ids
+
     def delete_user_session_cache(self, user_key: str) -> int:
         try:
             with self.conn.cursor() as cur:
@@ -2844,15 +2874,24 @@ class LegacyBookingBridge:
         force_jump: bool = False,
     ) -> None:
         lock_name = Database.booking_app_ready_lock_name(user_key)
-        lock_timeout = int(_cfg(self.config, "BOOKING_APP_READY_LOCK_TIMEOUT", 10))
+        lock_timeout = int(_cfg(self.config, "BOOKING_APP_READY_LOCK_TIMEOUT", 25))
         db = Database(self.config)
         locked = False
         try:
             locked = db.acquire_named_lock(lock_name, timeout_seconds=lock_timeout)
             if not locked:
                 logger.warning(
-                    f"⚠️等待用户{user_key}预约应用预热锁超时，将直接尝试准备登录态"
+                    f"⚠️等待用户{user_key}预约应用预热锁超时，将先重载会话再尝试准备登录态"
                 )
+                try:
+                    sess = rt.manager.load(user_key, validate=False)
+                    if sess is not None and self._jump_to_booking_app_checked(
+                        rt, user_key, force=False, verify=True
+                    ):
+                        logger.info(f"✅用户{user_key}已复用其他任务写回的预约应用登录态")
+                        return
+                except Exception as exc:
+                    logger.warning(f"⚠️复用用户{user_key}预约应用登录态失败：{exc}")
             else:
                 logger.info(f"🔐用户{user_key}预约应用预热锁已获得")
             self._ensure_booking_app_ready_unlocked(
@@ -3394,16 +3433,23 @@ class LegacyBookingBridge:
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now_local = datetime.now(tz)
 
+        loop_lead_seconds = max(
+            0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 12.0))
+        )
         if immediate:
-            # 立即执行模式：不等开放时间，直接开始打请求
-            start_dt = now_local - timedelta(seconds=1)
-            open_dt = now_local - timedelta(seconds=1)
-            end_dt = now_local + timedelta(seconds=30)
+            # 立即执行用于测试：立刻启动任务，但用模拟开放时间走正式抢场链路。
+            immediate_open_delay_seconds = max(
+                1.0,
+                float(_cfg(self.config, "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 25.0)),
+            )
+            open_dt = now_local + timedelta(seconds=immediate_open_delay_seconds)
+            start_dt = max(
+                now_local - timedelta(seconds=1),
+                open_dt - timedelta(seconds=loop_lead_seconds),
+            )
+            end_dt = open_dt + timedelta(seconds=10)
         else:
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
-            loop_lead_seconds = max(
-                0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 12.0))
-            )
             start_dt = open_dt - timedelta(seconds=loop_lead_seconds)
             end_dt = datetime.combine(open_day, time(8, 40, 10), tzinfo=tz)
 
@@ -3422,6 +3468,7 @@ class LegacyBookingBridge:
                 "network_slot_refresh_during_booking": False,
                 "attempt": 0,
                 "booking_loop_start_at": start_dt.isoformat(),
+                "immediate_simulated_open": bool(immediate),
             },
         )
 
@@ -3519,15 +3566,10 @@ class LegacyBookingBridge:
                 _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 3.0)
             )
             submit_start_dt = (
-                now_local - timedelta(seconds=1)
-                if immediate
-                else open_dt
-                - timedelta(seconds=strategy_profile.prefetch_lead_seconds)
+                open_dt - timedelta(seconds=strategy_profile.prefetch_lead_seconds)
             )
             captcha_prefill_dt = (
-                now_local - timedelta(seconds=1)
-                if immediate
-                else open_dt
+                open_dt
                 - timedelta(
                     seconds=(
                         strategy_profile.prefetch_lead_seconds
@@ -3612,7 +3654,8 @@ class LegacyBookingBridge:
                 "⏱️抢场提前提交窗口："
                 f"job_id={booking_job_id}, submit_start={submit_start_dt.isoformat()}, "
                 f"open={open_dt.isoformat()}, captcha_prefill={captcha_prefill_dt.isoformat()}, "
-                f"lead_seconds={strategy_profile.prefetch_lead_seconds}"
+                f"lead_seconds={strategy_profile.prefetch_lead_seconds}, "
+                f"immediate_simulated_open={bool(immediate)}"
             )
 
             while True:
@@ -3719,7 +3762,7 @@ class LegacyBookingBridge:
                     )
                     return final
 
-                if not immediate and now_dt < submit_start_dt:
+                if now_dt < submit_start_dt:
                     import time as _time
 
                     _update_runtime_snapshot(
@@ -3775,6 +3818,16 @@ class LegacyBookingBridge:
                         )
                         _time.sleep(0.08)
                         continue
+
+                submit_now_dt = _server_now()
+                if attempt == 0:
+                    logger.info(
+                        "⏱️首次提交实际时间："
+                        f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
+                        f"planned={submit_start_dt.isoformat()}, "
+                        f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
+                        f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}"
+                    )
 
                 attempt += 1
                 _update_runtime_snapshot(
@@ -4189,6 +4242,19 @@ class BackgroundJobManager:
             return
         db = self._db()
         try:
+            tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+            stale_seconds = max(60, int(_cfg(self.config, "BOOKING_STALE_SECONDS", 300)))
+            stale_before = datetime.now(tz).replace(tzinfo=None) - timedelta(
+                seconds=stale_seconds
+            )
+            stale_message = (
+                f"抢场任务停留在 BOOKING 超过 {stale_seconds} 秒，已由主调度器自动标记失败"
+            )
+            for stale_job_id in db.mark_stale_booking_jobs_failed(
+                stale_before, stale_message
+            ):
+                db.add_job_log(stale_job_id, "scheduler", "ERROR", stale_message)
+
             for row in db.list_pending_jobs_for_reschedule():
                 booking_job_id = int(row["job_id"])
                 status_raw = str(row.get("status") or "").upper()
@@ -4347,8 +4413,12 @@ class BackgroundJobManager:
                     booking_job_id,
                     "scheduler",
                     "INFO",
-                    "当前进程不是调度主进程，已用本进程后台线程立即执行",
-                    {"immediate": True, "run_at": run_at.isoformat()},
+                    "当前进程不是调度主进程，已用本进程后台线程启动立即模拟抢场",
+                    {
+                        "immediate": True,
+                        "run_at": run_at.isoformat(),
+                        "mode": "simulated_booking",
+                    },
                 )
                 return
 
@@ -4361,7 +4431,7 @@ class BackgroundJobManager:
                 self.run_booking_job,
                 trigger="date",
                 run_date=run_at,
-                args=[booking_job_id, True],  # 关键：True 表示立即执行
+                args=[booking_job_id, True],  # True 表示立即模拟正式抢场链路
                 id=self._booking_job_id(booking_job_id),
                 replace_existing=True,
                 executor="hot",
@@ -4371,8 +4441,12 @@ class BackgroundJobManager:
                 booking_job_id,
                 "scheduler",
                 "INFO",
-                f"任务已改为立即执行，新的 booking_run_at={run_at}",
-                {"immediate": True, "run_at": run_at.isoformat()},
+                f"任务已改为立即模拟抢场，启动时间={run_at}",
+                {
+                    "immediate": True,
+                    "run_at": run_at.isoformat(),
+                    "mode": "simulated_booking",
+                },
             )
         finally:
             db.close()
@@ -4494,7 +4568,7 @@ class BackgroundJobManager:
             if not row:
                 return
 
-            start_message = "开始抢场（立即执行）" if immediate else "开始抢场"
+            start_message = "开始抢场（立即模拟正式链路）" if immediate else "开始抢场"
 
             # 原子抢占：只有第一个执行者能把任务从待执行状态切到 BOOKING
             claimed = db.try_start_booking_job(booking_job_id, start_message)

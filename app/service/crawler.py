@@ -1479,9 +1479,24 @@ class UserSessionManager:
 
         try:
             t0 = time.perf_counter()
-            response = session.post(
-                Urls.PAY_URL, data=data, headers=headers, timeout=(0.8, 2.0)
-            )
+            adapter = session.get_adapter(Urls.PAY_URL)
+            old_retries = getattr(adapter, "max_retries", None)
+            if old_retries is not None:
+                adapter.max_retries = Retry(
+                    total=0,
+                    connect=0,
+                    read=0,
+                    redirect=0,
+                    status=0,
+                    raise_on_status=False,
+                )
+            try:
+                response = session.post(
+                    Urls.PAY_URL, data=data, headers=headers, timeout=(0.8, 2.0)
+                )
+            finally:
+                if old_retries is not None:
+                    adapter.max_retries = old_retries
             timing["submit"] = time.perf_counter() - t0
         except RequestException:
             logger.error(

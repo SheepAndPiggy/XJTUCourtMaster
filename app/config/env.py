@@ -69,7 +69,11 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "SCHEDULER_WORKERS": env_int("SCHEDULER_WORKERS", 12),
         "BOOKING_BOOT_LEAD_SECONDS": env_float("BOOKING_BOOT_LEAD_SECONDS", 25.0),
         "BOOKING_LOOP_LEAD_SECONDS": env_float("BOOKING_LOOP_LEAD_SECONDS", 12.0),
-        "BOOKING_APP_READY_LOCK_TIMEOUT": env_int("BOOKING_APP_READY_LOCK_TIMEOUT", 10),
+        "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS": env_float(
+            "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 25.0
+        ),
+        "BOOKING_APP_READY_LOCK_TIMEOUT": env_int("BOOKING_APP_READY_LOCK_TIMEOUT", 25),
+        "BOOKING_STALE_SECONDS": env_int("BOOKING_STALE_SECONDS", 300),
         "APP_HOST": env_str("APP_HOST", "0.0.0.0"),
         "PORT": env_int("PORT", 5000),
         "FLASK_DEBUG": env_bool("FLASK_DEBUG", False),

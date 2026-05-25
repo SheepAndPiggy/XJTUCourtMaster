@@ -41,8 +41,8 @@
                 {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
                 <form method="post"
                       action="{{ url_for('run_task_now', job_id=row.id) }}"
-                      onsubmit="return confirm('确定要立即执行这个任务吗？系统会立刻尝试刷新场次并发起预约请求，不再等待原定开放时间。此操作适合测试或补救，不建议在正式抢场前反复点击。');">
-                  <button class="btn btn-sm btn-outline-primary">立即执行</button>
+                      onsubmit="return confirm('确定要启动立即模拟抢场吗？系统会立刻开始正式链路测试：预热登录态、预取验证码、等待模拟开放时间后提交真实预约请求。');">
+                  <button class="btn btn-sm btn-outline-primary">模拟抢场</button>
                 </form>
                 {% endif %}
 

@@ -1392,7 +1392,10 @@ def create_app() -> Flask:
 
         try:
             job_manager.trigger_booking_now(job_id)
-            flash("任务已设置为立即执行，系统将立刻发起预约请求。", "success")
+            flash(
+                "任务已设置为立即模拟抢场：系统会立刻启动，但按正式抢场链路预热、等待模拟开放时间并提交。",
+                "success",
+            )
         except Exception as e:
             flash(f"立即执行失败：{e}", "danger")
 
