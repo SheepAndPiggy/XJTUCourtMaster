@@ -49,6 +49,7 @@ from services import (
     LegacyRuntime,
     build_venue_card,
     compute_booking_open_day,
+    compute_booking_run_datetime,
     compute_nearest_prepare_datetime,
     ensure_app_tables,
     get_distinct_days_for_venue,
@@ -1214,7 +1215,10 @@ def create_app() -> Flask:
 
         open_day = compute_booking_open_day(target_day, int(advanceday))
         prepare_at = compute_nearest_prepare_datetime(app.config["TZ_NAME"])
-        booking_at = f"{open_day} 08:39:50"
+        booking_at = compute_booking_run_datetime(
+            open_day,
+            boot_lead_seconds=float(app.config.get("BOOKING_BOOT_LEAD_SECONDS", 25.0)),
+        )
 
         payload = {
             "user_key": session["user_key"],

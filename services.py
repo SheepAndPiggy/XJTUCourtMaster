@@ -164,6 +164,16 @@ def compute_nearest_prepare_datetime(tz_name: str = "Asia/Shanghai") -> str:
     return nxt.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def compute_booking_run_datetime(
+    open_day: str | date,
+    *,
+    boot_lead_seconds: float = 25.0,
+) -> str:
+    lead = max(0.0, float(boot_lead_seconds or 0.0))
+    open_dt = datetime.combine(_parse_date(open_day), time(8, 40, 0))
+    return (open_dt - timedelta(seconds=lead)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def should_skip_prepare(prepare_run_at: Any, booking_run_at: Any) -> bool:
     p = _parse_dt(prepare_run_at)
     b = _parse_dt(booking_run_at)
@@ -307,10 +317,10 @@ def build_booking_strategy_profile(
             captcha_low=2,
             captcha_high=4,
             captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 8.0)),
-            prefetch_lead_seconds=3.8,
+            prefetch_lead_seconds=float(_cfg(config, "BOOKING_HOT_LEAD_SECONDS", 9.0)),
             refresh_offsets=[],
             refresh_budget=0,
-            retry_before_open=((12.0, 8.0, 1.4), (8.0, 4.0, 0.7), (4.0, 0.0, 0.16)),
+            retry_before_open=((12.0, 8.0, 1.2), (8.0, 4.0, 0.45), (4.0, 0.0, 0.16)),
             retry_after_open=((4.0, 0.0, 0.16), (8.0, 4.0, 0.75)),
         )
     if score >= 42:
@@ -322,10 +332,10 @@ def build_booking_strategy_profile(
             captcha_low=1,
             captcha_high=2,
             captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 7.0)),
-            prefetch_lead_seconds=2.8,
+            prefetch_lead_seconds=float(_cfg(config, "BOOKING_WARM_LEAD_SECONDS", 8.0)),
             refresh_offsets=[],
             refresh_budget=0,
-            retry_before_open=((12.0, 8.0, 1.7), (8.0, 4.0, 0.9), (4.0, 0.0, 0.24)),
+            retry_before_open=((12.0, 8.0, 1.4), (8.0, 4.0, 0.6), (4.0, 0.0, 0.24)),
             retry_after_open=((4.0, 0.0, 0.24), (8.0, 4.0, 0.9)),
         )
     return BookingStrategyProfile(
@@ -336,10 +346,10 @@ def build_booking_strategy_profile(
         captcha_low=1,
         captcha_high=1,
         captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)),
-        prefetch_lead_seconds=1.8,
+        prefetch_lead_seconds=float(_cfg(config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)),
         refresh_offsets=[],
         refresh_budget=0,
-        retry_before_open=((12.0, 8.0, 1.9), (8.0, 4.0, 1.0), (4.0, 0.0, 0.32)),
+        retry_before_open=((12.0, 8.0, 1.6), (8.0, 4.0, 0.8), (4.0, 0.0, 0.32)),
         retry_after_open=((4.0, 0.0, 0.32), (8.0, 4.0, 1.0)),
     )
 
@@ -883,6 +893,11 @@ class Database:
         """
         params = [venue_id, day, *ACTIVE_BOOKING_JOB_STATUSES]
         return self._fetchall(sql, tuple(params))
+
+    @staticmethod
+    def booking_app_ready_lock_name(user_key: str) -> str:
+        digest = hashlib.sha1(str(user_key or "").strip().encode("utf-8")).hexdigest()
+        return f"xjtu_booking_app_ready:{digest}"
 
     @staticmethod
     def booking_create_lock_name(
@@ -2519,10 +2534,12 @@ class LegacyBookingBridge:
                 captcha_max_age_seconds=float(
                     _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)
                 ),
-                prefetch_lead_seconds=1.8,
+                prefetch_lead_seconds=float(
+                    _cfg(self.config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)
+                ),
                 refresh_offsets=[],
                 refresh_budget=0,
-                retry_before_open=((12.0, 8.0, 1.9), (8.0, 4.0, 1.0), (4.0, 0.0, 0.32)),
+                retry_before_open=((12.0, 8.0, 1.6), (8.0, 4.0, 0.8), (4.0, 0.0, 0.32)),
                 retry_after_open=((4.0, 0.0, 0.32), (8.0, 4.0, 1.0)),
             )
         db = Database(self.config)
@@ -2819,6 +2836,37 @@ class LegacyBookingBridge:
             return bool(rt.manager.jump_to_booking_app(user_key))
 
     def _ensure_booking_app_ready(
+        self,
+        rt: LegacyRuntime,
+        user_key: str,
+        *,
+        force_relogin: bool = False,
+        force_jump: bool = False,
+    ) -> None:
+        lock_name = Database.booking_app_ready_lock_name(user_key)
+        lock_timeout = int(_cfg(self.config, "BOOKING_APP_READY_LOCK_TIMEOUT", 10))
+        db = Database(self.config)
+        locked = False
+        try:
+            locked = db.acquire_named_lock(lock_name, timeout_seconds=lock_timeout)
+            if not locked:
+                logger.warning(
+                    f"⚠️等待用户{user_key}预约应用预热锁超时，将直接尝试准备登录态"
+                )
+            else:
+                logger.info(f"🔐用户{user_key}预约应用预热锁已获得")
+            self._ensure_booking_app_ready_unlocked(
+                rt,
+                user_key,
+                force_relogin=force_relogin,
+                force_jump=force_jump,
+            )
+        finally:
+            if locked:
+                db.release_named_lock(lock_name)
+            db.close()
+
+    def _ensure_booking_app_ready_unlocked(
         self,
         rt: LegacyRuntime,
         user_key: str,
@@ -3352,8 +3400,11 @@ class LegacyBookingBridge:
             open_dt = now_local - timedelta(seconds=1)
             end_dt = now_local + timedelta(seconds=30)
         else:
-            start_dt = datetime.combine(open_day, time(8, 39, 50), tzinfo=tz)
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
+            loop_lead_seconds = max(
+                0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 12.0))
+            )
+            start_dt = open_dt - timedelta(seconds=loop_lead_seconds)
             end_dt = datetime.combine(open_day, time(8, 40, 10), tzinfo=tz)
 
         self._set_runtime_snapshot(
@@ -3370,17 +3421,26 @@ class LegacyBookingBridge:
                 "slot_source_mode": "database_cache_only_during_booking",
                 "network_slot_refresh_during_booking": False,
                 "attempt": 0,
+                "booking_loop_start_at": start_dt.isoformat(),
             },
         )
 
         with self.runtime() as rt:
             rt.manager.clear_captcha_pool(user_key, reset_stats=True)
             try:
+                logger.info(
+                    "🔧抢场前置准备开始："
+                    f"job_id={booking_job_id}, user={user_key}, "
+                    f"loop_start={start_dt.isoformat()}, open={open_dt.isoformat()}"
+                )
                 self._ensure_booking_app_ready(
                     rt,
                     user_key,
                     force_relogin=bool(payload.get("force_relogin")),
-                    force_jump=True,
+                    force_jump=False,
+                )
+                logger.info(
+                    f"✅抢场前置准备完成：job_id={booking_job_id}, user={user_key}"
                 )
             except Exception as exc:
                 final = {
@@ -3456,7 +3516,7 @@ class LegacyBookingBridge:
             }
             selected_field_info: Optional[Dict[str, Any]] = None
             captcha_prefill_extra_seconds = float(
-                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 2.0)
+                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 3.0)
             )
             submit_start_dt = (
                 now_local - timedelta(seconds=1)
@@ -3489,12 +3549,27 @@ class LegacyBookingBridge:
                 f"candidates={len(candidate_fields)}, network_slot_refresh=False"
             )
 
-            def _fill_captcha_pool_for_booking(stage: str) -> Optional[Dict[str, Any]]:
+            def _fill_captcha_pool_for_booking(
+                stage: str,
+                *,
+                low_watermark: Optional[int] = None,
+                high_watermark: Optional[int] = None,
+            ) -> Optional[Dict[str, Any]]:
+                low = (
+                    strategy_profile.captcha_low
+                    if low_watermark is None
+                    else max(0, int(low_watermark))
+                )
+                high = (
+                    strategy_profile.captcha_high
+                    if high_watermark is None
+                    else max(low, int(high_watermark))
+                )
                 try:
                     snapshot = rt.manager.fill_captcha_pool(
                         user_key,
-                        low_watermark=strategy_profile.captcha_low,
-                        high_watermark=strategy_profile.captcha_high,
+                        low_watermark=low,
+                        high_watermark=high,
                         max_age_seconds=strategy_profile.captcha_max_age_seconds,
                     )
                     _update_runtime_snapshot(
@@ -3503,11 +3578,11 @@ class LegacyBookingBridge:
                         captcha_pool=snapshot,
                     )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
-                    if pool_size < strategy_profile.captcha_low:
+                    if pool_size < low:
                         logger.warning(
                             f"⚠️验证码池未达到最低水位：job_id={booking_job_id}, "
                             f"user={user_key}, stage={stage}, pool_size={pool_size}, "
-                            f"low_watermark={strategy_profile.captcha_low}"
+                            f"low_watermark={low}"
                         )
                     return snapshot
                 except Exception as exc:
@@ -3529,6 +3604,15 @@ class LegacyBookingBridge:
                 attempt=0,
                 candidate_queue_size=len(candidate_fields),
                 excluded_stock_count=len(excluded_stock_ids),
+                submit_start_at=submit_start_dt.isoformat(),
+                open_at=open_dt.isoformat(),
+                captcha_prefill_at=captcha_prefill_dt.isoformat(),
+            )
+            logger.info(
+                "⏱️抢场提前提交窗口："
+                f"job_id={booking_job_id}, submit_start={submit_start_dt.isoformat()}, "
+                f"open={open_dt.isoformat()}, captcha_prefill={captcha_prefill_dt.isoformat()}, "
+                f"lead_seconds={strategy_profile.prefetch_lead_seconds}"
             )
 
             while True:
@@ -3552,9 +3636,13 @@ class LegacyBookingBridge:
                     )
                 ):
                     captcha_prefill_attempts += 1
-                    snapshot = _fill_captcha_pool_for_booking("prefilling_captcha_pool")
+                    snapshot = _fill_captcha_pool_for_booking(
+                        "prefilling_captcha_pool",
+                        low_watermark=1,
+                        high_watermark=1,
+                    )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
-                    captcha_prefill_done = pool_size >= strategy_profile.captcha_low
+                    captcha_prefill_done = pool_size >= 1
                     if not captcha_prefill_done:
                         next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
                         if captcha_prefill_attempts >= 3:
@@ -3662,15 +3750,31 @@ class LegacyBookingBridge:
                     "stock_id": stock_id,
                 }
 
-                if immediate or now_dt >= open_dt - timedelta(
-                    seconds=strategy_profile.prefetch_lead_seconds
-                ):
-                    _fill_captcha_pool_for_booking("topping_up_captcha_pool")
-
                 bundle = rt.manager.acquire_captcha_bundle(
                     user_key,
                     max_age_seconds=strategy_profile.captcha_max_age_seconds,
                 )
+                if bundle is None:
+                    _fill_captcha_pool_for_booking(
+                        "single_captcha_before_submit",
+                        low_watermark=1,
+                        high_watermark=1,
+                    )
+                    bundle = rt.manager.acquire_captcha_bundle(
+                        user_key,
+                        max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                    )
+                    if bundle is None:
+                        import time as _time
+
+                        _update_runtime_snapshot(
+                            stage="waiting_captcha_for_submit",
+                            attempt=attempt,
+                            candidate_queue_size=len(candidate_fields),
+                            excluded_stock_count=len(excluded_stock_ids),
+                        )
+                        _time.sleep(0.08)
+                        continue
 
                 attempt += 1
                 _update_runtime_snapshot(
@@ -3865,7 +3969,11 @@ class LegacyBookingBridge:
 
                 result_counters["unknown"] += 1
                 unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
-                if not specified_field and unknown_retry_count[stock_id] > 1:
+                if (
+                    not specified_field
+                    and _server_now() >= open_dt
+                    and unknown_retry_count[stock_id] > 1
+                ):
                     candidate_fields.pop(0)
 
                 import time as _time
@@ -4102,6 +4210,15 @@ class BackgroundJobManager:
                     prepare_missing and should_prepare and not skip_prepare
                 ):
                     self.schedule_booking_pair(booking_job_id, row=row, quiet=True)
+                    db.add_job_log(
+                        booking_job_id,
+                        "scheduler",
+                        "INFO",
+                        "主调度器已自动扫描接管任务："
+                        f"booking_missing={booking_missing}, "
+                        f"prepare_missing={prepare_missing}, "
+                        f"skip_prepare={skip_prepare}",
+                    )
         finally:
             db.close()
 

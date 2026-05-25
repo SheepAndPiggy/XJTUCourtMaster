@@ -1566,9 +1566,20 @@ class UserSessionManager:
 
         if verify:
             try:
-                return bool(session.probe_booking_app_login())
+                ok = bool(session.probe_booking_app_login())
             except Exception as e:
                 logger.warning(f"⚠️预约应用登录态校验异常：{e}")
                 return False
+            if not ok:
+                return False
+
+        if self._store:
+            try:
+                self._store.save(user_key, session.export_state())
+            except Exception:
+                logger.warning(
+                    f"⚠️保存用户{user_key}预约应用登录态失败，后续任务可能需要重新跳转",
+                    exc_info=True,
+                )
 
         return True
