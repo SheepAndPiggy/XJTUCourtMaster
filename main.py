@@ -345,6 +345,13 @@ def create_app() -> Flask:
                 "status": "SUCCESS",
                 "item": item,
             }
+        if status == "CANCELLED":
+            return {
+                "ok": False,
+                "message": str(item.get("last_message") or "验证码挑战已删除"),
+                "status": "CANCELLED",
+                "item": item,
+            }
 
         claimed = g.db.claim_pending_mfa_login(
             challenge_id,
@@ -980,6 +987,28 @@ def create_app() -> Flask:
         flash(str(result.get("message") or ("验证码验证成功。" if result.get("ok") else "验证码校验失败。")), "success" if result.get("ok") else "danger")
         return redirect(url_for("pending_mfa_list"))
 
+    @app.post("/mfa/pending/<challenge_id>/delete")
+    @login_required
+    def pending_mfa_delete(challenge_id: str):
+        if session.get("is_admin"):
+            abort(403)
+        item = g.db.get_pending_mfa_login(challenge_id)
+        if not item or item.get("username") != session.get("user_key"):
+            abort(404)
+
+        status = str(item.get("status") or "PENDING").upper()
+        if status == "SUCCESS":
+            flash("该短信验证已经处理成功，不能删除。", "warning")
+            return redirect(url_for("pending_mfa_list"))
+
+        g.db.set_pending_mfa_login_status(
+            challenge_id,
+            status="CANCELLED",
+            last_message="用户已在短信验证队列中删除该挑战",
+        )
+        flash("短信验证卡片已删除。", "success")
+        return redirect(url_for("pending_mfa_list"))
+
     @app.get("/admin/booked-slots")
     @admin_required
     def admin_booked_slots():
@@ -1260,6 +1289,9 @@ def create_app() -> Flask:
             "force_relogin": force_relogin,
             "note": note,
         }
+        if session.get("impersonator_admin"):
+            payload["created_by_admin"] = session.get("impersonator_admin")
+            payload["admin_created"] = True
 
         duplicate_lock_name = g.db.booking_create_lock_name(
             user_key=session["user_key"],
@@ -1381,6 +1413,34 @@ def create_app() -> Flask:
     def tasks():
         rows = g.db.list_booking_jobs(session["user_key"])
         return render_template("tasks.html", rows=rows)
+
+    @app.post("/tasks/delete-expired")
+    @login_required
+    def delete_expired_tasks():
+        if session.get("is_admin"):
+            flash("管理员账号没有普通用户过期任务需要清理。", "warning")
+            return redirect(url_for("admin_dashboard"))
+
+        result = g.db.delete_expired_booking_jobs(
+            user_key=session["user_key"],
+            before_day=date.today(),
+            exclude_admin_created=True,
+        )
+        deleted = int(result.get("deleted") or 0)
+        skipped_admin = int(result.get("skipped_admin") or 0)
+        if deleted:
+            flash(
+                f"已删除 {deleted} 个过期任务及其日志。"
+                f"{' 已保留 ' + str(skipped_admin) + ' 个管理员创建的过期任务。' if skipped_admin else ''}",
+                "success",
+            )
+        else:
+            flash(
+                "没有可删除的过期任务。"
+                f"{' 已保留 ' + str(skipped_admin) + ' 个管理员创建的过期任务。' if skipped_admin else ''}",
+                "info",
+            )
+        return redirect(url_for("tasks"))
 
     @app.get("/tasks/<int:job_id>")
     @login_required

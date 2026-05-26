@@ -20,7 +20,14 @@
           <div class="h5 mb-1">{{ row.purpose }}</div>
           <div class="small text-secondary">挑战ID：<code>{{ row.challenge_id }}</code></div>
         </div>
-        <span class="badge {% if row.status == 'SUCCESS' %}text-bg-success{% elif row.status == 'FAILED' %}text-bg-danger{% elif row.status == 'PROCESSING' %}text-bg-warning{% else %}text-bg-secondary{% endif %}">{{ row.status }}</span>
+        <div class="d-flex align-items-center gap-2">
+          <span class="badge {% if row.status == 'SUCCESS' %}text-bg-success{% elif row.status == 'FAILED' %}text-bg-danger{% elif row.status == 'PROCESSING' %}text-bg-warning{% else %}text-bg-secondary{% endif %}">{{ row.status }}</span>
+          {% if row.status != 'SUCCESS' %}
+          <form method="post" action="{{ url_for('pending_mfa_delete', challenge_id=row.challenge_id) }}" onsubmit="return confirm('确定删除这个短信验证挑战吗？正在等待该验证码的后台操作会立即停止。');">
+            <button class="btn btn-sm btn-outline-danger" type="submit">删除</button>
+          </form>
+          {% endif %}
+        </div>
       </div>
 
       <div class="small text-secondary mb-3">

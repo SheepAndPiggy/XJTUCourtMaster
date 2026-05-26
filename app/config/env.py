@@ -72,14 +72,8 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS": env_float(
             "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 25.0
         ),
-        "BOOKING_FORCE_APP_JUMP_ON_START": env_bool(
-            "BOOKING_FORCE_APP_JUMP_ON_START", True
-        ),
-        "BOOKING_APP_READY_CACHE_SECONDS": env_float(
-            "BOOKING_APP_READY_CACHE_SECONDS", 20.0
-        ),
-        "BOOKING_REUSE_APP_READY_STATE": env_bool(
-            "BOOKING_REUSE_APP_READY_STATE", True
+        "BOOKING_APP_JUMP_REUSE_SECONDS": env_float(
+            "BOOKING_APP_JUMP_REUSE_SECONDS", 20.0
         ),
         "BOOKING_EARLY_SUBMIT_SECONDS": env_float("BOOKING_EARLY_SUBMIT_SECONDS", 1.2),
         "BOOKING_TIME_SYNC_SAMPLES": env_int("BOOKING_TIME_SYNC_SAMPLES", 3),

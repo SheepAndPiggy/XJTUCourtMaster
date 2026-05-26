@@ -86,6 +86,7 @@ def _create_booking_job_for_user(
     field_priority: str = "",
     force_relogin: bool = False,
     note: str = "",
+    created_by_admin: str = "",
 ) -> dict[str, Any]:
     venue = ctx.db.get_venue(int(venue_id))
     if not venue:
@@ -135,59 +136,104 @@ def _create_booking_job_for_user(
         "force_relogin": bool(force_relogin),
         "note": note,
     }
+    created_by_admin = str(created_by_admin or "").strip()
+    if created_by_admin:
+        payload["created_by_admin"] = created_by_admin
+        payload["admin_created"] = True
 
-    duplicate = ctx.db.find_active_duplicate_booking_job(
+    duplicate_lock_name = ctx.db.booking_create_lock_name(
         user_key=user_key,
         venue_id=int(venue_id),
         target_day=target_day,
         time_no=time_no,
         selector=payload,
     )
-    if duplicate:
-        return {
-            "ok": True,
-            "duplicate": True,
-            "job_id": int(duplicate["id"]),
-            "message": f"已存在相同的活跃预约任务 #{duplicate['id']}，本次没有重复创建。",
-        }
+    lock_acquired = ctx.db.acquire_named_lock(duplicate_lock_name, timeout_seconds=2)
+    if not lock_acquired:
+        raise AIToolError("相同预约任务正在创建中，请稍后刷新任务列表确认结果。")
 
-    slot_prepare_result = request_slots_for_day(
-        db=ctx.db,
-        bridge=ctx.job_manager.bridge,
-        user_key=user_key,
-        venue_id=int(venue_id),
-        target_day=target_day,
-        force_relogin=bool(force_relogin),
-        force_refresh=False,
-        strict_network=False,
-        retry_window_seconds=12,
-        min_interval=2.0,
-        max_interval=2.0,
-    )
-    candidate_summary = ctx.job_manager.bridge.summarize_cached_booking_candidates(
-        payload
-    )
-    if not candidate_summary.get("ok"):
-        raise AIToolError(
-            "没有在数据库中找到该目标日期、场馆和时段的候选场次。"
-            "抢场阶段不会联网拉取场次，请先点击“获取当前日期”刷新缓存，"
-            f"或调整场馆/日期/时段。本次场次准备结果：{slot_prepare_result.get('message')}"
+    try:
+        duplicate = ctx.db.find_active_duplicate_booking_job(
+            user_key=user_key,
+            venue_id=int(venue_id),
+            target_day=target_day,
+            time_no=time_no,
+            selector=payload,
         )
+        if duplicate:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "job_id": int(duplicate["id"]),
+                "message": f"已存在相同的活跃预约任务 #{duplicate['id']}，本次没有重复创建。",
+            }
 
-    booking_job_id = ctx.db.create_booking_job(
-        user_key=user_key,
-        venue_id=int(venue_id),
-        target_day=target_day,
-        open_day=open_day,
-        time_no=time_no,
-        field_id=field_id,
-        display_name=display_name,
-        payload=payload,
-        prepare_run_at=prepare_at,
-        booking_run_at=booking_at,
-        note=note,
-    )
-    ctx.job_manager.schedule_booking_pair(booking_job_id)
+        try:
+            slot_prepare_result = request_slots_for_day(
+                db=ctx.db,
+                bridge=ctx.job_manager.bridge,
+                user_key=user_key,
+                venue_id=int(venue_id),
+                target_day=target_day,
+                force_relogin=bool(force_relogin),
+                force_refresh=False,
+                strict_network=False,
+                retry_window_seconds=12,
+                min_interval=2.0,
+                max_interval=2.0,
+            )
+        except Exception as exc:
+            slot_prepare_result = {
+                "ok": False,
+                "count": 0,
+                "message": f"创建任务时准备场次失败：{exc}",
+            }
+
+        try:
+            candidate_summary = ctx.job_manager.bridge.summarize_cached_booking_candidates(
+                payload
+            )
+        except Exception as exc:
+            candidate_summary = {
+                "ok": False,
+                "count": 0,
+                "message": f"校验数据库候选场次失败：{exc}",
+            }
+
+        if not candidate_summary.get("ok"):
+            raise AIToolError(
+                "没有在数据库中找到该目标日期、场馆和时段的候选场次。"
+                "抢场阶段不会联网拉取场次，请先点击“获取当前日期”刷新缓存，"
+                f"或调整场馆/日期/时段。本次场次准备结果：{slot_prepare_result.get('message')}"
+            )
+
+        booking_job_id = ctx.db.create_booking_job(
+            user_key=user_key,
+            venue_id=int(venue_id),
+            target_day=target_day,
+            open_day=open_day,
+            time_no=time_no,
+            field_id=field_id,
+            display_name=display_name,
+            payload=payload,
+            prepare_run_at=prepare_at,
+            booking_run_at=booking_at,
+            note=note,
+        )
+        ctx.db.add_job_log(
+            booking_job_id,
+            "create",
+            "INFO",
+            "创建任务时已完成场次准备校验，抢场阶段仅使用数据库缓存",
+            {
+                "slot_prepare_result": slot_prepare_result,
+                "candidate_summary": candidate_summary,
+                "network_slot_refresh_during_booking": False,
+            },
+        )
+        ctx.job_manager.schedule_booking_pair(booking_job_id)
+    finally:
+        ctx.db.release_named_lock(duplicate_lock_name)
 
     return {
         "ok": True,
@@ -464,7 +510,7 @@ def _diagnose_log_patterns(log_text: str, *, status: str, last_message: str) -> 
         add(
             "high",
             "预约应用登录态失效",
-            "日志出现未登录/USERNOTLOGINYET，通常说明提交时预约子系统登录态没有建立好。优先检查抢场前置准备、OAuth 跳转和 BOOKING_FORCE_APP_JUMP_ON_START。",
+            "日志出现未登录/USERNOTLOGINYET，通常说明提交时预约子系统登录态没有建立好。优先检查抢场前置准备和 OAuth 预约应用跳转是否完成。",
         )
     if "验证码有误" in text or "captcha_prefetch_error" in text:
         add(
@@ -567,9 +613,7 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "BOOKING_BOOT_LEAD_SECONDS",
         "BOOKING_LOOP_LEAD_SECONDS",
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
-        "BOOKING_FORCE_APP_JUMP_ON_START",
-        "BOOKING_APP_READY_CACHE_SECONDS",
-        "BOOKING_REUSE_APP_READY_STATE",
+        "BOOKING_APP_JUMP_REUSE_SECONDS",
         "BOOKING_EARLY_SUBMIT_SECONDS",
         "BOOKING_TIME_SYNC_SAMPLES",
         "BOOKING_APP_READY_LOCK_TIMEOUT",
@@ -693,6 +737,7 @@ def tool_create_booking_task(
         field_priority=field_priority,
         force_relogin=bool(force_relogin),
         note=note,
+        created_by_admin=ctx.current_user if ctx.is_admin else "",
     )
 
 
@@ -974,6 +1019,7 @@ def tool_admin_batch_create_booking_tasks(
                         field_priority=field_priority,
                         force_relogin=bool(force_relogin),
                         note=note,
+                        created_by_admin=ctx.current_user,
                     )
                 )
             except Exception as exc:

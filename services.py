@@ -1637,6 +1637,89 @@ class Database:
             self.conn.rollback()
             raise
 
+    @staticmethod
+    def _is_admin_created_booking_row(row: Dict[str, Any]) -> bool:
+        payload: Dict[str, Any] = {}
+        payload_raw = row.get("payload_json") or row.get("payload")
+        if isinstance(payload_raw, dict):
+            payload = payload_raw
+        elif isinstance(payload_raw, str) and payload_raw.strip():
+            try:
+                loaded = json.loads(payload_raw)
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
+
+        if str(payload.get("created_by_admin") or "").strip():
+            return True
+        if payload.get("admin_created") is True:
+            return True
+
+        note = str(row.get("note") or "").strip()
+        if note.startswith("AI批量任务") or note.startswith("管理员"):
+            return True
+        return False
+
+    def delete_expired_booking_jobs(
+        self,
+        *,
+        user_key: str,
+        before_day: date,
+        exclude_admin_created: bool = True,
+    ) -> Dict[str, Any]:
+        rows = self._fetchall(
+            """
+            SELECT job_id, user_key, target_day, status, note, payload_json
+            FROM booking_job
+            WHERE user_key = %s
+              AND target_day < %s
+            ORDER BY target_day ASC, job_id ASC
+            """,
+            (user_key, before_day),
+        )
+        delete_ids: List[int] = []
+        skipped_admin_ids: List[int] = []
+        for row in rows:
+            job_id = int(row.get("job_id") or 0)
+            if not job_id:
+                continue
+            if exclude_admin_created and self._is_admin_created_booking_row(row):
+                skipped_admin_ids.append(job_id)
+                continue
+            delete_ids.append(job_id)
+
+        if not delete_ids:
+            return {
+                "deleted": 0,
+                "deleted_ids": [],
+                "skipped_admin": len(skipped_admin_ids),
+                "skipped_admin_ids": skipped_admin_ids,
+            }
+
+        placeholders = ",".join(["%s"] * len(delete_ids))
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM booking_job_log WHERE job_id IN ({placeholders})",
+                    tuple(delete_ids),
+                )
+                cur.execute(
+                    f"DELETE FROM booking_job WHERE job_id IN ({placeholders})",
+                    tuple(delete_ids),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+        return {
+            "deleted": len(delete_ids),
+            "deleted_ids": delete_ids,
+            "skipped_admin": len(skipped_admin_ids),
+            "skipped_admin_ids": skipped_admin_ids,
+        }
+
     def save_pending_mfa_login(
         self,
         challenge_id: str,
@@ -2650,8 +2733,8 @@ class LegacyBookingBridge:
         self.base_dir = Path(base_dir)
         self.config: Dict[str, Any] = dict(config or {})
         self._bind_lock = threading.Lock()
-        self._app_ready_cache: Dict[str, datetime] = {}
-        self._app_ready_cache_lock = threading.Lock()
+        self._app_jump_ready_until: Dict[str, datetime] = {}
+        self._app_jump_ready_lock = threading.Lock()
         self._runtime_snapshot_lock = threading.Lock()
         self._runtime_snapshots: Dict[int, Dict[str, Any]] = {}
 
@@ -2987,6 +3070,10 @@ class LegacyBookingBridge:
                 if status == "SUCCESS":
                     rt.manager.get_or_login(user_key, force_relogin=False, validate=False)
                     return
+                if status == "CANCELLED":
+                    raise RuntimeError(
+                        f"用户 {user_key} 的短信验证码挑战已被删除。挑战ID={challenge_id}"
+                    )
                 pytime.sleep(max(0.5, poll_interval))
 
             raise RuntimeError(
@@ -3018,6 +3105,37 @@ class LegacyBookingBridge:
         except TypeError:
             return bool(rt.manager.jump_to_booking_app(user_key))
 
+    def _mark_booking_app_jump_ready(self, user_key: str) -> None:
+        reuse_seconds = max(
+            0.0, float(_cfg(self.config, "BOOKING_APP_JUMP_REUSE_SECONDS", 20.0))
+        )
+        if reuse_seconds <= 0:
+            return
+        with self._app_jump_ready_lock:
+            self._app_jump_ready_until[user_key] = self._now() + timedelta(
+                seconds=reuse_seconds
+            )
+
+    def _clear_booking_app_jump_ready(self, user_key: str) -> None:
+        with self._app_jump_ready_lock:
+            self._app_jump_ready_until.pop(user_key, None)
+
+    def _can_reuse_recent_booking_app_jump(self, user_key: str) -> bool:
+        with self._app_jump_ready_lock:
+            ready_until = self._app_jump_ready_until.get(user_key)
+        return bool(ready_until and ready_until > self._now())
+
+    def _try_reuse_recent_booking_app_jump(
+        self, rt: LegacyRuntime, user_key: str
+    ) -> bool:
+        if not self._can_reuse_recent_booking_app_jump(user_key):
+            return False
+        sess = rt.manager.load(user_key, validate=False)
+        if sess is None:
+            return False
+        logger.info(f"✅用户{user_key}复用刚完成的预约应用跳转，跳过重复跳转")
+        return True
+
     def _ensure_booking_app_ready(
         self,
         rt: LegacyRuntime,
@@ -3026,20 +3144,15 @@ class LegacyBookingBridge:
         force_relogin: bool = False,
         force_jump: bool = False,
     ) -> None:
-        cache_seconds = max(
-            0.0, float(_cfg(self.config, "BOOKING_APP_READY_CACHE_SECONDS", 20.0))
-        )
-        now = self._now()
-        if not force_relogin and cache_seconds > 0:
-            with self._app_ready_cache_lock:
-                ready_until = self._app_ready_cache.get(user_key)
-            if ready_until and ready_until > now:
-                sess = rt.manager.load(user_key, validate=False)
-                if sess is not None:
-                    logger.info(
-                        f"✅用户{user_key}复用刚建立的预约应用登录态，跳过重复预跳转"
-                    )
-                    return
+        if force_relogin:
+            self._clear_booking_app_jump_ready(user_key)
+
+        if (
+            force_jump
+            and not force_relogin
+            and self._try_reuse_recent_booking_app_jump(rt, user_key)
+        ):
+            return
 
         lock_name = Database.booking_app_ready_lock_name(user_key)
         lock_timeout = int(_cfg(self.config, "BOOKING_APP_READY_LOCK_TIMEOUT", 25))
@@ -3066,17 +3179,22 @@ class LegacyBookingBridge:
                     logger.warning(f"⚠️复用用户{user_key}预约应用登录态失败：{exc}")
             else:
                 logger.info(f"🔐用户{user_key}预约应用预热锁已获得")
+
+            if (
+                force_jump
+                and not force_relogin
+                and self._try_reuse_recent_booking_app_jump(rt, user_key)
+            ):
+                return
+
             self._ensure_booking_app_ready_unlocked(
                 rt,
                 user_key,
                 force_relogin=force_relogin,
                 force_jump=force_jump,
             )
-            if cache_seconds > 0:
-                with self._app_ready_cache_lock:
-                    self._app_ready_cache[user_key] = self._now() + timedelta(
-                        seconds=cache_seconds
-                    )
+            if force_jump:
+                self._mark_booking_app_jump_ready(user_key)
         finally:
             if locked:
                 db.release_named_lock(lock_name)
@@ -3092,22 +3210,12 @@ class LegacyBookingBridge:
     ) -> None:
         self._ensure_login(rt, user_key, force_relogin=force_relogin)
 
-        reuse_ready_state = bool(_cfg(self.config, "BOOKING_REUSE_APP_READY_STATE", True))
-        if reuse_ready_state and not force_relogin:
-            try:
-                if self._jump_to_booking_app_checked(
-                    rt,
-                    user_key,
-                    force=False,
-                    verify=True,
-                ):
-                    logger.info(f"✅用户{user_key}已存在有效预约应用登录态，跳过强制预跳转")
-                    return
-            except Exception as exc:
-                logger.warning(f"⚠️复用用户{user_key}预约应用登录态探测失败：{exc}")
-
         jump_ok = False
         try:
+            logger.info(
+                f"🔁用户{user_key}开始预约应用跳转确认："
+                f"force_jump={force_jump}, force_relogin={force_relogin}"
+            )
             jump_ok = self._jump_to_booking_app_checked(
                 rt,
                 user_key,
@@ -3675,9 +3783,7 @@ class LegacyBookingBridge:
                     rt,
                     user_key,
                     force_relogin=bool(payload.get("force_relogin")),
-                    force_jump=bool(
-                        _cfg(self.config, "BOOKING_FORCE_APP_JUMP_ON_START", True)
-                    ),
+                    force_jump=True,
                 )
                 logger.info(
                     f"✅抢场前置准备完成：job_id={booking_job_id}, user={user_key}"
@@ -4077,6 +4183,7 @@ class LegacyBookingBridge:
 
                 if self._is_login_expired_result(result):
                     result_counters["login_expired"] += 1
+                    self._clear_booking_app_jump_ready(user_key)
                     if relogin_done:
                         final = {
                             "ok": False,

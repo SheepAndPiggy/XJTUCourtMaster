@@ -1,13 +1,18 @@
 {% extends "layout.html" %}
 {% block title %}我的任务{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
   <div>
     <h1 class="h3 fw-bold mb-1">我的预约任务</h1>
     <div class="text-secondary">
       创建任务时会确认场次缓存，抢场阶段只使用数据库候选队列，不会联网刷新场次。
     </div>
   </div>
+  <form method="post"
+        action="{{ url_for('delete_expired_tasks') }}"
+        onsubmit="return confirm('确定删除目标日期早于今天的过期任务吗？任务日志也会一起删除；管理员创建的任务会保留。');">
+    <button class="btn btn-outline-danger" type="submit">删除过期任务</button>
+  </form>
 </div>
 
 <div class="panel-card shadow-sm">
