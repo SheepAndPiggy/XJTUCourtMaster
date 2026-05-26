@@ -2640,12 +2640,18 @@ class LegacyBookingBridge:
         "已被预订",
         "已预订",
         "已被他人预订",
+        "当天预订数量超过限制！",
+        "当天预定数量超过限制！",
+        "同时段已订相同类型场地！",
+        "同时段已定相同类型场地！",
     }
 
     def __init__(self, base_dir: Path | str, config: Optional[Dict[str, Any]] = None):
         self.base_dir = Path(base_dir)
         self.config: Dict[str, Any] = dict(config or {})
         self._bind_lock = threading.Lock()
+        self._app_ready_cache: Dict[str, datetime] = {}
+        self._app_ready_cache_lock = threading.Lock()
         self._runtime_snapshot_lock = threading.Lock()
         self._runtime_snapshots: Dict[int, Dict[str, Any]] = {}
 
@@ -2796,6 +2802,12 @@ class LegacyBookingBridge:
             "被他人预约",
         )
         return any(marker in msg for marker in occupied_markers)
+
+    def _is_before_booking_window_result(
+        self, result: Optional[BookingResult]
+    ) -> bool:
+        msg = self._result_message(result)
+        return bool(msg and "请到8:40-21:40再来预定" in msg)
 
     def _is_success_result(self, result: Optional[BookingResult]) -> bool:
         """
@@ -3014,6 +3026,21 @@ class LegacyBookingBridge:
         force_relogin: bool = False,
         force_jump: bool = False,
     ) -> None:
+        cache_seconds = max(
+            0.0, float(_cfg(self.config, "BOOKING_APP_READY_CACHE_SECONDS", 20.0))
+        )
+        now = self._now()
+        if not force_relogin and cache_seconds > 0:
+            with self._app_ready_cache_lock:
+                ready_until = self._app_ready_cache.get(user_key)
+            if ready_until and ready_until > now:
+                sess = rt.manager.load(user_key, validate=False)
+                if sess is not None:
+                    logger.info(
+                        f"✅用户{user_key}复用刚建立的预约应用登录态，跳过重复预跳转"
+                    )
+                    return
+
         lock_name = Database.booking_app_ready_lock_name(user_key)
         lock_timeout = int(_cfg(self.config, "BOOKING_APP_READY_LOCK_TIMEOUT", 25))
         db = Database(self.config)
@@ -3045,6 +3072,11 @@ class LegacyBookingBridge:
                 force_relogin=force_relogin,
                 force_jump=force_jump,
             )
+            if cache_seconds > 0:
+                with self._app_ready_cache_lock:
+                    self._app_ready_cache[user_key] = self._now() + timedelta(
+                        seconds=cache_seconds
+                    )
         finally:
             if locked:
                 db.release_named_lock(lock_name)
@@ -3059,6 +3091,20 @@ class LegacyBookingBridge:
         force_jump: bool = False,
     ) -> None:
         self._ensure_login(rt, user_key, force_relogin=force_relogin)
+
+        reuse_ready_state = bool(_cfg(self.config, "BOOKING_REUSE_APP_READY_STATE", True))
+        if reuse_ready_state and not force_relogin:
+            try:
+                if self._jump_to_booking_app_checked(
+                    rt,
+                    user_key,
+                    force=False,
+                    verify=True,
+                ):
+                    logger.info(f"✅用户{user_key}已存在有效预约应用登录态，跳过强制预跳转")
+                    return
+            except Exception as exc:
+                logger.warning(f"⚠️复用用户{user_key}预约应用登录态探测失败：{exc}")
 
         jump_ok = False
         try:
@@ -3665,14 +3711,25 @@ class LegacyBookingBridge:
 
             # 获取当前会话，并尝试读取学校服务器与本机的时间差
             time_sep = 0.0
+            time_sync_ok = False
             try:
                 sess = rt.manager.get(user_key, validate=False)
                 if sess is not None:
-                    sep = sess.get_time_sep()
+                    sep = sess.get_time_sep(
+                        samples=int(_cfg(self.config, "BOOKING_TIME_SYNC_SAMPLES", 3))
+                    )
                     if sep is not None:
                         time_sep = float(sep)
+                        time_sync_ok = True
             except Exception:
                 time_sep = 0.0
+                time_sync_ok = False
+
+            if not time_sync_ok:
+                logger.warning(
+                    "⚠️未能校准学校服务器时间，将使用本机时间控制提交窗口："
+                    f"job_id={booking_job_id}, user={user_key}"
+                )
 
             def _server_now() -> datetime:
                 # 用“本机时间 + 时间差”来近似学校服务器时间
@@ -3689,6 +3746,8 @@ class LegacyBookingBridge:
                     "strategy_profile": strategy_profile.to_dict(),
                     "slot_source_mode": "database_cache_only_during_booking",
                     "network_slot_refresh_during_booking": False,
+                    "time_sep": time_sep,
+                    "time_sync_ok": time_sync_ok,
                     "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                 }
                 snapshot.update(extra)
@@ -3705,6 +3764,7 @@ class LegacyBookingBridge:
                 "login_expired": 0,
                 "null_result": 0,
                 "unknown": 0,
+                "before_open_rejected": 0,
                 "captcha_prefetch_error": 0,
                 "missing_cached_candidates": 0,
             }
@@ -3712,8 +3772,15 @@ class LegacyBookingBridge:
             captcha_prefill_extra_seconds = float(
                 _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 3.0)
             )
+            early_submit_seconds = max(
+                0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 1.2))
+            )
+            effective_submit_lead_seconds = min(
+                max(0.0, float(strategy_profile.prefetch_lead_seconds)),
+                early_submit_seconds,
+            )
             submit_start_dt = (
-                open_dt - timedelta(seconds=strategy_profile.prefetch_lead_seconds)
+                open_dt - timedelta(seconds=effective_submit_lead_seconds)
             )
             captcha_prefill_dt = (
                 open_dt
@@ -3801,7 +3868,9 @@ class LegacyBookingBridge:
                 "⏱️抢场提前提交窗口："
                 f"job_id={booking_job_id}, submit_start={submit_start_dt.isoformat()}, "
                 f"open={open_dt.isoformat()}, captcha_prefill={captcha_prefill_dt.isoformat()}, "
-                f"lead_seconds={strategy_profile.prefetch_lead_seconds}, "
+                f"lead_seconds={effective_submit_lead_seconds}, "
+                f"strategy_prefetch_lead={strategy_profile.prefetch_lead_seconds}, "
+                f"time_sep={time_sep:.3f}, time_sync_ok={time_sync_ok}, "
                 f"immediate_simulated_open={bool(immediate)}"
             )
 
@@ -3827,9 +3896,7 @@ class LegacyBookingBridge:
                 ):
                     captcha_prefill_attempts += 1
                     snapshot = _fill_captcha_pool_for_booking(
-                        "prefilling_captcha_pool",
-                        low_watermark=1,
-                        high_watermark=1,
+                        "prefilling_captcha_pool"
                     )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
                     captcha_prefill_done = pool_size >= 1
@@ -4058,9 +4125,14 @@ class LegacyBookingBridge:
                         try:
                             sess = rt.manager.get(user_key, validate=False)
                             if sess is not None:
-                                sep = sess.get_time_sep()
+                                sep = sess.get_time_sep(
+                                    samples=int(
+                                        _cfg(self.config, "BOOKING_TIME_SYNC_SAMPLES", 3)
+                                    )
+                                )
                                 if sep is not None:
                                     time_sep = float(sep)
+                                    time_sync_ok = True
                         except Exception:
                             pass
 
@@ -4104,6 +4176,30 @@ class LegacyBookingBridge:
                             },
                         )
                         return final
+
+                if self._is_before_booking_window_result(result):
+                    result_counters["before_open_rejected"] += 1
+                    now_for_wait = _server_now()
+                    seconds_to_open = (open_dt - now_for_wait).total_seconds()
+                    if seconds_to_open > 0.25:
+                        target_margin = max(0.15, early_submit_seconds * 0.35)
+                        wait_seconds = min(
+                            max(seconds_to_open - target_margin, 0.08),
+                            0.35,
+                        )
+                    else:
+                        wait_seconds = 0.06
+                    _update_runtime_snapshot(
+                        stage="waiting_exact_open_after_early_reject",
+                        attempt=attempt,
+                        last_result_message=result_message,
+                        seconds_to_open=seconds_to_open,
+                        next_wait_seconds=wait_seconds,
+                    )
+                    import time as _time
+
+                    _time.sleep(wait_seconds)
+                    continue
 
                 if self._is_occupied_result(result) and not specified_field:
                     result_counters["occupied"] += 1

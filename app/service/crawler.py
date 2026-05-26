@@ -521,17 +521,60 @@ class UserSession(requests.Session):
         )
         return False
 
-    def get_time_sep(self):
-        """获取当前系统和学校服务器的时间差，结果为后者减去前者，单位为秒"""
-        try:
-            before_ts = time.time()
-            response = self.get(Urls.TIME_URL.value)
-            after_ts = time.time()
-            current_ts = int((before_ts + after_ts) / 2)
-            server_ts = int(parsedate_to_datetime(response.headers["Date"]).timestamp())
-            return server_ts - current_ts
-        except:
+    def get_time_sep(self, *, samples: int = 3):
+        """获取当前系统和学校服务器的时间差，结果为后者减去前者，单位为秒。"""
+        results = []
+        for _ in range(max(1, int(samples or 1))):
+            try:
+                before_ts = time.time()
+                adapter = self.get_adapter(Urls.TIME_URL.value)
+                old_retries = getattr(adapter, "max_retries", None)
+                if old_retries is not None:
+                    adapter.max_retries = Retry(
+                        total=0,
+                        connect=0,
+                        read=0,
+                        redirect=0,
+                        status=0,
+                        raise_on_status=False,
+                    )
+                try:
+                    response = self.get(
+                        Urls.TIME_URL.value,
+                        timeout=(0.5, 1.2),
+                        headers={
+                            "Accept": "*/*",
+                            "Cache-Control": "no-cache",
+                            "Pragma": "no-cache",
+                        },
+                    )
+                finally:
+                    if old_retries is not None:
+                        adapter.max_retries = old_retries
+                after_ts = time.time()
+                date_header = response.headers.get("Date")
+                if not date_header:
+                    continue
+                server_dt = parsedate_to_datetime(date_header)
+                if server_dt.tzinfo is None:
+                    server_dt = server_dt.replace(tzinfo=timezone.utc)
+                midpoint_ts = (before_ts + after_ts) / 2.0
+                sep = server_dt.timestamp() - midpoint_ts
+                rtt = after_ts - before_ts
+                if abs(sep) <= 120:
+                    results.append((rtt, sep, date_header))
+            except Exception:
+                continue
+
+        if not results:
             return None
+
+        rtt, sep, date_header = min(results, key=lambda item: item[0])
+        logger.info(
+            "⏱️学校服务器时间校准："
+            f"sep={sep:.3f}s, rtt={rtt:.3f}s, date={date_header}"
+        )
+        return sep
 
     def jump_to_app(self, user_key, credict_store):
         user_credict_dict = credict_store.load(user_key)
@@ -1498,10 +1541,10 @@ class UserSessionManager:
                 if old_retries is not None:
                     adapter.max_retries = old_retries
             timing["submit"] = time.perf_counter() - t0
-        except RequestException:
+        except RequestException as exc:
             logger.error(
                 f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
-                f"message[未知网络请求问题]"
+                f"message[未知网络请求问题] error[{type(exc).__name__}: {exc}]"
             )
             return None
 

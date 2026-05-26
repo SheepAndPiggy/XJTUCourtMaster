@@ -568,6 +568,10 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "BOOKING_LOOP_LEAD_SECONDS",
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
         "BOOKING_FORCE_APP_JUMP_ON_START",
+        "BOOKING_APP_READY_CACHE_SECONDS",
+        "BOOKING_REUSE_APP_READY_STATE",
+        "BOOKING_EARLY_SUBMIT_SECONDS",
+        "BOOKING_TIME_SYNC_SAMPLES",
         "BOOKING_APP_READY_LOCK_TIMEOUT",
         "BOOKING_STALE_SECONDS",
         "BOOKING_HOT_LEAD_SECONDS",
@@ -583,7 +587,7 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "config": {key: cfg.get(key) for key in keys},
         "notes": [
             "boot_lead 控制正式任务提前启动预热。",
-            "hot/warm/normal lead 控制首次提交相对开放时间提前多少秒。",
+            "hot/warm/normal lead 控制验证码预取节奏；实际首次提交会被 early_submit 精准限制在开放前很短时间。",
             "immediate_open_delay 控制模拟抢场点击后多久作为模拟开放时间。",
         ],
     }
