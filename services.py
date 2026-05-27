@@ -314,9 +314,12 @@ def build_booking_strategy_profile(
             hot_score=score,
             hot_reasons=reasons or ["综合竞争度高"],
             executor_name="hot",
-            captcha_low=2,
-            captcha_high=4,
-            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 8.0)),
+            captcha_low=max(3, int(_cfg(config, "CAPTCHA_LOW_HOT", 3))),
+            captcha_high=max(
+                max(3, int(_cfg(config, "CAPTCHA_LOW_HOT", 3))),
+                int(_cfg(config, "CAPTCHA_HIGH_HOT", 6)),
+            ),
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 12.0)),
             prefetch_lead_seconds=float(_cfg(config, "BOOKING_HOT_LEAD_SECONDS", 9.0)),
             refresh_offsets=[],
             refresh_budget=0,
@@ -329,9 +332,12 @@ def build_booking_strategy_profile(
             hot_score=score,
             hot_reasons=reasons or ["综合竞争度中等"],
             executor_name="default",
-            captcha_low=1,
-            captcha_high=2,
-            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 7.0)),
+            captcha_low=max(3, int(_cfg(config, "CAPTCHA_LOW_WARM", 3))),
+            captcha_high=max(
+                max(3, int(_cfg(config, "CAPTCHA_LOW_WARM", 3))),
+                int(_cfg(config, "CAPTCHA_HIGH_WARM", 5)),
+            ),
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 12.0)),
             prefetch_lead_seconds=float(_cfg(config, "BOOKING_WARM_LEAD_SECONDS", 8.0)),
             refresh_offsets=[],
             refresh_budget=0,
@@ -343,9 +349,12 @@ def build_booking_strategy_profile(
         hot_score=score,
         hot_reasons=reasons or ["综合竞争度常规"],
         executor_name="default",
-        captcha_low=1,
-        captcha_high=1,
-        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)),
+        captcha_low=max(3, int(_cfg(config, "CAPTCHA_LOW_NORMAL", 3))),
+        captcha_high=max(
+            max(3, int(_cfg(config, "CAPTCHA_LOW_NORMAL", 3))),
+            int(_cfg(config, "CAPTCHA_HIGH_NORMAL", 4)),
+        ),
+        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 12.0)),
         prefetch_lead_seconds=float(_cfg(config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)),
         refresh_offsets=[],
         refresh_budget=0,
@@ -491,6 +500,36 @@ class Database:
                     last_booking_at = COALESCE(last_booking_at, CURRENT_TIMESTAMP),
                     updated_at = CURRENT_TIMESTAMP
                 WHERE job_id = %s AND status = 'BOOKING'
+                """,
+                (message, job_id),
+            )
+        return job_ids
+
+    def mark_missed_pending_booking_jobs_failed(
+        self, missed_before: datetime, message: str
+    ) -> List[int]:
+        missed_at = missed_before.strftime("%Y-%m-%d %H:%M:%S")
+        rows = self._fetchall(
+            """
+            SELECT job_id
+            FROM booking_job
+            WHERE status IN ('SCHEDULED', 'PREPARED', 'PREPARING', 'PREPARE_FAILED')
+              AND booking_run_at < %s
+            ORDER BY booking_run_at ASC, job_id ASC
+            """,
+            (missed_at,),
+        )
+        job_ids = [int(row["job_id"]) for row in rows]
+        for job_id in job_ids:
+            self._execute(
+                """
+                UPDATE booking_job
+                SET status = 'FAILED',
+                    last_message = %s,
+                    last_booking_at = COALESCE(last_booking_at, CURRENT_TIMESTAMP),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE job_id = %s
+                  AND status IN ('SCHEDULED', 'PREPARED', 'PREPARING', 'PREPARE_FAILED')
                 """,
                 (message, job_id),
             )
@@ -2789,10 +2828,13 @@ class LegacyBookingBridge:
                 hot_score=0,
                 hot_reasons=["缺少完整场次参数，已回退到标准策略"],
                 executor_name="default",
-                captcha_low=1,
-                captcha_high=1,
+                captcha_low=max(3, int(_cfg(self.config, "CAPTCHA_LOW_NORMAL", 3))),
+                captcha_high=max(
+                    max(3, int(_cfg(self.config, "CAPTCHA_LOW_NORMAL", 3))),
+                    int(_cfg(self.config, "CAPTCHA_HIGH_NORMAL", 4)),
+                ),
                 captcha_max_age_seconds=float(
-                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 6.0)
+                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 12.0)
                 ),
                 prefetch_lead_seconds=float(
                     _cfg(self.config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)
@@ -3879,7 +3921,7 @@ class LegacyBookingBridge:
                 _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 3.0)
             )
             early_submit_seconds = max(
-                0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 1.2))
+                0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 3.0))
             )
             effective_submit_lead_seconds = min(
                 max(0.0, float(strategy_profile.prefetch_lead_seconds)),
@@ -4005,7 +4047,7 @@ class LegacyBookingBridge:
                         "prefilling_captcha_pool"
                     )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
-                    captcha_prefill_done = pool_size >= 1
+                    captcha_prefill_done = pool_size >= strategy_profile.captcha_low
                     if not captcha_prefill_done:
                         next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
                         if captcha_prefill_attempts >= 3:
@@ -4600,10 +4642,12 @@ class BackgroundJobManager:
             stale_message = (
                 f"抢场任务停留在 BOOKING 超过 {stale_seconds} 秒，已由主调度器自动标记失败"
             )
-            for stale_job_id in db.mark_stale_booking_jobs_failed(
-                stale_before, stale_message
-            ):
-                db.add_job_log(stale_job_id, "scheduler", "ERROR", stale_message)
+            db.mark_stale_booking_jobs_failed(stale_before, stale_message)
+
+            missed_message = (
+                f"抢场任务已错过执行时间超过 {stale_seconds} 秒，主调度器不再补跑"
+            )
+            db.mark_missed_pending_booking_jobs_failed(stale_before, missed_message)
 
             for row in db.list_pending_jobs_for_reschedule():
                 booking_job_id = int(row["job_id"])

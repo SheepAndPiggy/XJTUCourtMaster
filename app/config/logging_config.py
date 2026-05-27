@@ -29,6 +29,17 @@ class SanitizingFormatter(logging.Formatter):
             record.msg, record.args = original_msg, original_args
 
 
+class SuppressSchedulerMissedRunFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.name.startswith("apscheduler."):
+            return True
+        message = record.getMessage()
+        return not (
+            message.startswith("Run time of job ")
+            and " was missed by " in message
+        )
+
+
 def setup_logging(log_dir: str = "logs", level: str = "INFO") -> None:
     Path(log_dir).mkdir(parents=True, exist_ok=True)
 
@@ -45,11 +56,13 @@ def setup_logging(log_dir: str = "logs", level: str = "INFO") -> None:
 
     # 日志文件使用自定义的模板
     formatter = SanitizingFormatter(fmt=fmt, datefmt=datefmt)
+    suppress_missed_runs = SuppressSchedulerMissedRunFilter()
 
     # 控制台
     console = logging.StreamHandler()
     console.setLevel(level)
     console.setFormatter(logging.Formatter(fmt=fmt, datefmt=datefmt))
+    console.addFilter(suppress_missed_runs)
 
     # 文件轮转：app.log
     app_file = RotatingFileHandler(
@@ -60,6 +73,7 @@ def setup_logging(log_dir: str = "logs", level: str = "INFO") -> None:
     )
     app_file.setLevel(level)
     app_file.setFormatter(formatter)
+    app_file.addFilter(suppress_missed_runs)
 
     # 错误日志单独落盘：error.log
     err_file = RotatingFileHandler(
@@ -70,6 +84,7 @@ def setup_logging(log_dir: str = "logs", level: str = "INFO") -> None:
     )
     err_file.setLevel("ERROR")
     err_file.setFormatter(formatter)
+    err_file.addFilter(suppress_missed_runs)
 
     root.addHandler(console)
     root.addHandler(app_file)
