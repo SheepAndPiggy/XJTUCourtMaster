@@ -13,7 +13,7 @@ import threading
 import time as pytime
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -319,7 +319,7 @@ def build_booking_strategy_profile(
                 max(3, int(_cfg(config, "CAPTCHA_LOW_HOT", 3))),
                 int(_cfg(config, "CAPTCHA_HIGH_HOT", 6)),
             ),
-            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 12.0)),
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 24.0)),
             prefetch_lead_seconds=float(_cfg(config, "BOOKING_HOT_LEAD_SECONDS", 9.0)),
             refresh_offsets=[],
             refresh_budget=0,
@@ -337,7 +337,7 @@ def build_booking_strategy_profile(
                 max(3, int(_cfg(config, "CAPTCHA_LOW_WARM", 3))),
                 int(_cfg(config, "CAPTCHA_HIGH_WARM", 5)),
             ),
-            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 12.0)),
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 24.0)),
             prefetch_lead_seconds=float(_cfg(config, "BOOKING_WARM_LEAD_SECONDS", 8.0)),
             refresh_offsets=[],
             refresh_budget=0,
@@ -354,7 +354,7 @@ def build_booking_strategy_profile(
             max(3, int(_cfg(config, "CAPTCHA_LOW_NORMAL", 3))),
             int(_cfg(config, "CAPTCHA_HIGH_NORMAL", 4)),
         ),
-        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 12.0)),
+        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 24.0)),
         prefetch_lead_seconds=float(_cfg(config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)),
         refresh_offsets=[],
         refresh_budget=0,
@@ -2834,7 +2834,7 @@ class LegacyBookingBridge:
                     int(_cfg(self.config, "CAPTCHA_HIGH_NORMAL", 4)),
                 ),
                 captcha_max_age_seconds=float(
-                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 12.0)
+                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 24.0)
                 ),
                 prefetch_lead_seconds=float(
                     _cfg(self.config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)
@@ -3775,7 +3775,7 @@ class LegacyBookingBridge:
         now_local = datetime.now(tz)
 
         loop_lead_seconds = max(
-            0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 12.0))
+            0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 18.0))
         )
         if immediate:
             # 立即执行用于测试：立刻启动任务，但用模拟开放时间走正式抢场链路。
@@ -3918,10 +3918,10 @@ class LegacyBookingBridge:
             }
             selected_field_info: Optional[Dict[str, Any]] = None
             captcha_prefill_extra_seconds = float(
-                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 3.0)
+                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 6.0)
             )
             early_submit_seconds = max(
-                0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 3.0))
+                0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 5.0))
             )
             effective_submit_lead_seconds = min(
                 max(0.0, float(strategy_profile.prefetch_lead_seconds)),
@@ -3970,18 +3970,46 @@ class LegacyBookingBridge:
                     else max(low, int(high_watermark))
                 )
                 try:
+                    before_snapshot = rt.manager.get_captcha_pool_snapshot(user_key)
+                    before_pool_size = _safe_int(
+                        (before_snapshot or {}).get("pool_size"), 0
+                    )
+                    prefill_started_at = _server_now()
+                    logger.info(
+                        "🧩验证码池预取开始："
+                        f"job_id={booking_job_id}, user={user_key}, stage={stage}, "
+                        f"before_pool={before_pool_size}, low={low}, high={high}, "
+                        f"max_age={strategy_profile.captcha_max_age_seconds:.1f}s, "
+                        f"seconds_to_submit={(submit_start_dt - prefill_started_at).total_seconds():.3f}, "
+                        f"seconds_to_open={(open_dt - prefill_started_at).total_seconds():.3f}"
+                    )
+                    prefill_t0 = pytime.perf_counter()
                     snapshot = rt.manager.fill_captcha_pool(
                         user_key,
                         low_watermark=low,
                         high_watermark=high,
                         max_age_seconds=strategy_profile.captcha_max_age_seconds,
                     )
+                    prefill_elapsed = pytime.perf_counter() - prefill_t0
                     _update_runtime_snapshot(
                         stage=stage,
                         attempt=attempt,
                         captcha_pool=snapshot,
+                        captcha_prefill_elapsed_seconds=round(prefill_elapsed, 3),
                     )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                    stats = (snapshot or {}).get("captcha_stats") or {}
+                    prefill_finished_at = _server_now()
+                    logger.info(
+                        "🧩验证码池预取完成："
+                        f"job_id={booking_job_id}, user={user_key}, stage={stage}, "
+                        f"duration={prefill_elapsed:.3f}s, before_pool={before_pool_size}, "
+                        f"pool_size={pool_size}, low={low}, high={high}, "
+                        f"prefetched={_safe_int(stats.get('prefetched'), 0)}, "
+                        f"hit={_safe_int(stats.get('hit'), 0)}, miss={_safe_int(stats.get('miss'), 0)}, "
+                        f"seconds_to_submit={(submit_start_dt - prefill_finished_at).total_seconds():.3f}, "
+                        f"seconds_to_open={(open_dt - prefill_finished_at).total_seconds():.3f}"
+                    )
                     if pool_size < low:
                         logger.warning(
                             f"⚠️验证码池未达到最低水位：job_id={booking_job_id}, "
@@ -4182,13 +4210,23 @@ class LegacyBookingBridge:
                         continue
 
                 submit_now_dt = _server_now()
+                pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
+                pool_after_size = _safe_int(
+                    (pool_after_acquire or {}).get("pool_size"), 0
+                )
+                captcha_age_seconds = (
+                    datetime.now(timezone.utc) - bundle.fetched_at
+                ).total_seconds()
+                next_expire_at = (pool_after_acquire or {}).get("next_expire_at")
                 if attempt == 0:
                     logger.info(
                         "⏱️首次提交实际时间："
                         f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
                         f"planned={submit_start_dt.isoformat()}, "
                         f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                        f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}"
+                        f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                        f"captcha_age={captcha_age_seconds:.3f}s, "
+                        f"pool_after_acquire={pool_after_size}"
                     )
 
                 attempt += 1
@@ -4201,6 +4239,19 @@ class LegacyBookingBridge:
                     captcha_bundle_source=(
                         "prefetched" if bundle is not None else "sync_fallback"
                     ),
+                    captcha_age_seconds=round(captcha_age_seconds, 3),
+                    captcha_pool_after_acquire=pool_after_acquire,
+                )
+
+                logger.info(
+                    "🔎提交前状态："
+                    f"job_id={booking_job_id}, user={user_key}, attempt={attempt}, "
+                    f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
+                    f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
+                    f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                    f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                    f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
+                    f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}"
                 )
 
                 logger.info(
@@ -4455,10 +4506,10 @@ class BackgroundJobManager:
             logger.info("ℹ️当前进程不是调度主进程：后台抢场调度器不在本进程启动。")
             return
 
-        total_workers = int(_cfg(config, "SCHEDULER_WORKERS", 12))
+        total_workers = int(_cfg(config, "SCHEDULER_WORKERS", 24))
         hot_workers = int(
             _cfg(
-                config, "SCHEDULER_HOT_WORKERS", max(2, min(6, total_workers // 3 or 1))
+                config, "SCHEDULER_HOT_WORKERS", max(4, min(12, total_workers // 2 or 1))
             )
         )
         self.scheduler = BackgroundScheduler(

@@ -633,6 +633,7 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "CAPTCHA_MAX_AGE_NORMAL",
         "CAPTCHA_FETCH_WORKERS",
         "SCHEDULER_WORKERS",
+        "SCHEDULER_HOT_WORKERS",
         "SCHEDULER_RECONCILE_SECONDS",
     ]
     return {

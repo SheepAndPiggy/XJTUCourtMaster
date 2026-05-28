@@ -66,16 +66,17 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "AUTO_IMPORT_XLSX": env_bool("AUTO_IMPORT_XLSX", False),
         "VENUE_XLSX": env_path("VENUE_XLSX", data_dir / "venue.xlsx"),
         "FIELD_XLSX": env_path("FIELD_XLSX", data_dir / "field.xlsx"),
-        "SCHEDULER_WORKERS": env_int("SCHEDULER_WORKERS", 12),
+        "SCHEDULER_WORKERS": env_int("SCHEDULER_WORKERS", 24),
+        "SCHEDULER_HOT_WORKERS": env_int("SCHEDULER_HOT_WORKERS", 12),
         "BOOKING_BOOT_LEAD_SECONDS": env_float("BOOKING_BOOT_LEAD_SECONDS", 25.0),
-        "BOOKING_LOOP_LEAD_SECONDS": env_float("BOOKING_LOOP_LEAD_SECONDS", 12.0),
+        "BOOKING_LOOP_LEAD_SECONDS": env_float("BOOKING_LOOP_LEAD_SECONDS", 18.0),
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS": env_float(
             "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 25.0
         ),
         "BOOKING_APP_JUMP_REUSE_SECONDS": env_float(
             "BOOKING_APP_JUMP_REUSE_SECONDS", 20.0
         ),
-        "BOOKING_EARLY_SUBMIT_SECONDS": env_float("BOOKING_EARLY_SUBMIT_SECONDS", 3.0),
+        "BOOKING_EARLY_SUBMIT_SECONDS": env_float("BOOKING_EARLY_SUBMIT_SECONDS", 5.0),
         "BOOKING_TIME_SYNC_SAMPLES": env_int("BOOKING_TIME_SYNC_SAMPLES", 3),
         "BOOKING_APP_READY_LOCK_TIMEOUT": env_int("BOOKING_APP_READY_LOCK_TIMEOUT", 25),
         "BOOKING_STALE_SECONDS": env_int("BOOKING_STALE_SECONDS", 300),
@@ -104,13 +105,13 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "CAPTCHA_HIGH_WARM": env_int("CAPTCHA_HIGH_WARM", 5),
         "CAPTCHA_LOW_NORMAL": env_int("CAPTCHA_LOW_NORMAL", 3),
         "CAPTCHA_HIGH_NORMAL": env_int("CAPTCHA_HIGH_NORMAL", 4),
-        "CAPTCHA_MAX_AGE_HOT": env_float("CAPTCHA_MAX_AGE_HOT", 12.0),
-        "CAPTCHA_MAX_AGE_WARM": env_float("CAPTCHA_MAX_AGE_WARM", 12.0),
-        "CAPTCHA_MAX_AGE_NORMAL": env_float("CAPTCHA_MAX_AGE_NORMAL", 12.0),
+        "CAPTCHA_MAX_AGE_HOT": env_float("CAPTCHA_MAX_AGE_HOT", 24.0),
+        "CAPTCHA_MAX_AGE_WARM": env_float("CAPTCHA_MAX_AGE_WARM", 24.0),
+        "CAPTCHA_MAX_AGE_NORMAL": env_float("CAPTCHA_MAX_AGE_NORMAL", 24.0),
         "BOOKING_HOT_LEAD_SECONDS": env_float("BOOKING_HOT_LEAD_SECONDS", 9.0),
         "BOOKING_WARM_LEAD_SECONDS": env_float("BOOKING_WARM_LEAD_SECONDS", 8.0),
         "BOOKING_NORMAL_LEAD_SECONDS": env_float("BOOKING_NORMAL_LEAD_SECONDS", 7.0),
-        "CAPTCHA_PREFILL_EXTRA_SECONDS": env_float("CAPTCHA_PREFILL_EXTRA_SECONDS", 3.0),
+        "CAPTCHA_PREFILL_EXTRA_SECONDS": env_float("CAPTCHA_PREFILL_EXTRA_SECONDS", 6.0),
         "COURT_CLIENT_USER_AGENT": env_str(
             "COURT_CLIENT_USER_AGENT",
             "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
