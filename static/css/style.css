@@ -147,6 +147,43 @@ body{
 .admin-user-message-body{
   white-space:pre-line;
 }
+.admin-message-scope{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:.65rem;
+}
+.admin-message-scope-option{
+  display:flex;
+  flex-direction:column;
+  gap:.15rem;
+  min-height:78px;
+  padding:.75rem .85rem;
+  border:1px solid #e2e8f0;
+  border-radius:14px;
+  background:#f8fafc;
+  color:#334155;
+  cursor:pointer;
+}
+.admin-message-scope-option span:last-child{
+  font-size:.82rem;
+  color:#64748b;
+}
+.admin-message-scope-option.broadcast{
+  border-color:rgba(245,158,11,.42);
+  background:linear-gradient(135deg, rgba(255,251,235,.98), rgba(254,242,242,.96));
+}
+.btn-check:checked + .admin-message-scope-option{
+  border-color:#2563eb;
+  background:#eff6ff;
+  color:#1e3a8a;
+  box-shadow:0 10px 22px rgba(37,99,235,.14);
+}
+.btn-check:checked + .admin-message-scope-option.broadcast{
+  border-color:#dc2626;
+  background:linear-gradient(135deg, rgba(254,226,226,.98), rgba(254,243,199,.98));
+  color:#7f1d1d;
+  box-shadow:0 12px 26px rgba(220,38,38,.16);
+}
 .detail-hero{
   display:grid;
   grid-template-columns:320px 1fr;
@@ -308,6 +345,96 @@ body{
   border-bottom:1px dashed #e2e8f0;
 }
 .detail-grid span{color:#64748b;}
+.competition-mode-panel{
+  padding:1rem 1.05rem;
+  border:2px solid rgba(239,68,68,.34);
+  border-radius:18px;
+  background:linear-gradient(135deg, rgba(254,242,242,.98), rgba(255,251,235,.96));
+  box-shadow:0 14px 30px rgba(239,68,68,.12);
+}
+.competition-mode-heading{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:.75rem;
+  flex-wrap:wrap;
+  margin-bottom:.75rem;
+}
+.competition-mode-badge{
+  display:inline-flex;
+  align-items:center;
+  gap:.42rem;
+  padding:.34rem .68rem;
+  border-radius:999px;
+  background:#dc2626;
+  color:#fff;
+  font-weight:800;
+  font-size:.82rem;
+  box-shadow:0 8px 18px rgba(220,38,38,.22);
+}
+.competition-mode-caption{
+  color:#991b1b;
+  font-size:.86rem;
+  font-weight:700;
+}
+.competition-mode-switch{
+  display:flex;
+  align-items:flex-start;
+  gap:.85rem;
+  padding-left:0;
+}
+.competition-mode-switch .form-check-input{
+  flex:0 0 auto;
+  width:3.1rem;
+  height:1.55rem;
+  margin-left:0;
+  margin-top:.18rem;
+  border-color:#f87171;
+  cursor:pointer;
+}
+.competition-mode-switch .form-check-input:checked{
+  background-color:#dc2626;
+  border-color:#dc2626;
+}
+.competition-mode-label{
+  cursor:pointer;
+  color:#7f1d1d;
+}
+.competition-mode-title{
+  display:flex;
+  align-items:center;
+  gap:.45rem;
+  font-size:1.02rem;
+  font-weight:900;
+}
+.competition-mode-copy{
+  display:block;
+  margin-top:.18rem;
+  color:#7f1d1d;
+  font-size:.92rem;
+}
+.competition-mode-tags{
+  display:flex;
+  flex-wrap:wrap;
+  gap:.45rem;
+  margin-top:.85rem;
+}
+.competition-mode-tags span{
+  display:inline-flex;
+  align-items:center;
+  padding:.28rem .56rem;
+  border-radius:999px;
+  background:rgba(255,255,255,.74);
+  border:1px solid rgba(248,113,113,.35);
+  color:#991b1b;
+  font-size:.8rem;
+  font-weight:700;
+}
+.competition-mode-panel:has(#parallelSubmitters:checked){
+  border-color:rgba(220,38,38,.72);
+  background:linear-gradient(135deg, rgba(254,226,226,.98), rgba(254,243,199,.98));
+  box-shadow:0 18px 38px rgba(220,38,38,.20);
+}
 @media (max-width: 992px){
   .login-card,.detail-hero{grid-template-columns:1fr;}
   .masonry-grid{column-count:2;}
@@ -317,6 +444,9 @@ body{
   .hero-panel{flex-direction:column;align-items:stretch;}
   .masonry-grid{column-count:1;}
   .slot-matrix th,.slot-matrix td{min-width:118px;}
+  .admin-message-scope{grid-template-columns:1fr;}
+  .competition-mode-switch{gap:.65rem;}
+  .competition-mode-title{font-size:.98rem;}
 }
 /* ===== Login Page Rich Announcement ===== */
 .login-shell-rich{

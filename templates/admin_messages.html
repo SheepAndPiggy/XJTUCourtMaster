@@ -16,14 +16,45 @@
       <h2 class="h5 fw-bold mb-3">新增留言</h2>
       <form method="post" action="{{ url_for('create_admin_user_message') }}">
         <div class="mb-3">
+          <label class="form-label">发送范围</label>
+          <div class="admin-message-scope">
+            <input
+              class="btn-check"
+              type="radio"
+              name="target_scope"
+              id="targetScopeSingle"
+              value="single"
+              checked>
+            <label class="admin-message-scope-option" for="targetScopeSingle">
+              <span class="fw-bold">指定用户</span>
+              <span>单独提醒某个成员</span>
+            </label>
+
+            <input
+              class="btn-check"
+              type="radio"
+              name="target_scope"
+              id="targetScopeAll"
+              value="all">
+            <label class="admin-message-scope-option broadcast" for="targetScopeAll">
+              <span class="fw-bold">全体成员</span>
+              <span>版本更新或重要公告</span>
+            </label>
+          </div>
+          <div class="form-text">
+            全体成员会给当前启用中的 {{ enabled_user_count }} 位成员各生成一条留言。
+          </div>
+        </div>
+
+        <div class="mb-3">
           <label class="form-label">目标用户</label>
           <input
             class="form-control"
+            id="adminMessageUserKey"
             name="user_key"
             list="adminMessageUsers"
             value="{{ selected_user }}"
-            placeholder="例如 2223111111"
-            required>
+            placeholder="例如 2223111111">
           <datalist id="adminMessageUsers">
             {% for row in users %}
               <option value="{{ row.username }}">{{ row.allow_note or row.device_id or '' }}</option>
@@ -145,4 +176,23 @@
     </div>
   </div>
 </div>
+<script>
+(function () {
+  const single = document.getElementById("targetScopeSingle");
+  const all = document.getElementById("targetScopeAll");
+  const userInput = document.getElementById("adminMessageUserKey");
+  if (!single || !all || !userInput) {
+    return;
+  }
+  function syncTargetScope() {
+    const broadcast = all.checked;
+    userInput.disabled = broadcast;
+    userInput.required = !broadcast;
+    userInput.placeholder = broadcast ? "全体成员模式下无需填写" : "例如 2223111111";
+  }
+  single.addEventListener("change", syncTargetScope);
+  all.addEventListener("change", syncTargetScope);
+  syncTargetScope();
+})();
+</script>
 {% endblock %}

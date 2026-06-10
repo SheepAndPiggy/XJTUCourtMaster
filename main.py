@@ -1706,6 +1706,9 @@ def create_app() -> Flask:
         return render_template(
             "admin_messages.html",
             users=users,
+            enabled_user_count=sum(
+                1 for row in users if int(row.get("enabled") or 0) == 1
+            ),
             messages=messages,
             selected_user=selected_user,
         )
@@ -1713,18 +1716,35 @@ def create_app() -> Flask:
     @app.post("/admin/messages")
     @admin_required
     def create_admin_user_message():
+        target_scope = (request.form.get("target_scope") or "single").strip()
         user_key = (request.form.get("user_key") or "").strip()
         title = (request.form.get("title") or "").strip()
         body = (request.form.get("body") or "").strip()
         category = _normalize_admin_message_category(request.form.get("category") or "")
         is_pinned = bool(request.form.get("is_pinned"))
 
-        if not user_key:
+        if target_scope not in {"single", "all"}:
+            target_scope = "single"
+        if target_scope == "single" and not user_key:
             flash("请选择或填写目标用户。", "danger")
             return redirect(url_for("admin_user_messages"))
         if not body:
             flash("留言内容不能为空。", "danger")
             return redirect(url_for("admin_user_messages", user_key=user_key))
+
+        if target_scope == "all":
+            created_count = g.db.create_admin_user_messages_for_all_enabled_users(
+                admin_key=session.get("user_key") or app.config["ADMIN_USERNAME"],
+                title=title,
+                body=body,
+                category=category,
+                is_pinned=is_pinned,
+            )
+            if created_count <= 0:
+                flash("当前没有启用中的成员，未发送全体留言。", "warning")
+                return redirect(url_for("admin_user_messages"))
+            flash(f"已向 {created_count} 位启用成员发送全体留言。", "success")
+            return redirect(url_for("admin_user_messages"))
 
         message_id = g.db.create_admin_user_message(
             user_key=user_key,

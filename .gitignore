@@ -22,3 +22,7 @@ data/captcha.db
 
 # sync sh file
 sync_code.sh
+
+# codex file
+.agents/
+.codex/

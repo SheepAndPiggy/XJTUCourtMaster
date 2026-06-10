@@ -90,12 +90,31 @@
             </div>
           </div>
           <div class="col-12">
-            <div class="form-check">
-              <input class="form-check-input" id="parallelSubmitters" type="checkbox" name="parallel_submitters" value="3">
-              <label class="form-check-label" for="parallelSubmitters">极强竞争模式：同一候选场地 3 路并发提交</label>
-            </div>
-            <div class="form-text">
-              仅建议用于竞争极强的场次。系统会为该任务放大验证码池，并在任一路返回成功或明确终态后停止本轮并发。
+            <div class="competition-mode-panel">
+              <div class="competition-mode-heading">
+                <span class="competition-mode-badge">
+                  <i class="bi bi-exclamation-triangle-fill"></i>
+                  重要功能
+                </span>
+                <span class="competition-mode-caption">关键场次专用</span>
+              </div>
+              <div class="form-check form-switch competition-mode-switch mb-0">
+                <input class="form-check-input" id="parallelSubmitters" type="checkbox" name="parallel_submitters" value="3">
+                <label class="form-check-label competition-mode-label" for="parallelSubmitters">
+                  <span class="competition-mode-title">
+                    <i class="bi bi-lightning-charge-fill"></i>
+                    极强竞争模式
+                  </span>
+                  <span class="competition-mode-copy">
+                    同一候选场地 3 路并发提交，系统会同步放大验证码池。
+                  </span>
+                </label>
+              </div>
+              <div class="competition-mode-tags" aria-label="极强竞争模式特性">
+                <span>3 路并发</span>
+                <span>验证码池放大</span>
+                <span>任一路终态即停</span>
+              </div>
             </div>
           </div>
           <div class="col-12">

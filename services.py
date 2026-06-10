@@ -859,6 +859,44 @@ class Database:
         self.conn.commit()
         return message_id
 
+    def create_admin_user_messages_for_all_enabled_users(
+        self,
+        *,
+        admin_key: str,
+        title: str,
+        body: str,
+        category: str = "info",
+        is_pinned: bool = False,
+    ) -> int:
+        users = [
+            str(row.get("username") or "").strip()
+            for row in self.list_allowed_users()
+            if int(row.get("enabled") or 0) == 1
+            and str(row.get("username") or "").strip()
+        ]
+        if not users:
+            return 0
+
+        params = [
+            (
+                user_key,
+                str(admin_key or "").strip(),
+                str(title or "").strip(),
+                str(body or "").strip(),
+                str(category or "info").strip(),
+                1 if is_pinned else 0,
+            )
+            for user_key in users
+        ]
+        return self._executemany(
+            """
+            INSERT INTO admin_user_message
+                (user_key, admin_key, title, body, category, is_pinned)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            params,
+        )
+
     def list_admin_user_messages(
         self,
         *,
