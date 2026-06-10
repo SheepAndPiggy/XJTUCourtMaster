@@ -271,6 +271,10 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
                     "type": "boolean",
                     "description": "是否在任务执行时强制重登。",
                 },
+                "parallel_submitters": {
+                    "type": "integer",
+                    "description": "可选。极强竞争模式提交路数；普通任务填 1，竞争极强且用户明确要求时填 3。",
+                },
                 "note": {"type": "string", "description": "任务备注。"},
             },
             required=["venue_id", "target_day", "time_no"],
@@ -458,6 +462,10 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
                 "force_relogin": {
                     "type": "boolean",
                     "description": "执行时是否强制重登。",
+                },
+                "parallel_submitters": {
+                    "type": "integer",
+                    "description": "可选。极强竞争模式提交路数；普通任务填 1，竞争极强且用户明确要求时填 3。",
                 },
                 "note_prefix": {"type": "string", "description": "批量任务备注前缀。"},
             },

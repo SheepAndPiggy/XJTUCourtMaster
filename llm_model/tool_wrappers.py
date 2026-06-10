@@ -85,6 +85,7 @@ def _create_booking_job_for_user(
     num: int | None = None,
     field_priority: str = "",
     force_relogin: bool = False,
+    parallel_submitters: int = 1,
     note: str = "",
     created_by_admin: str = "",
 ) -> dict[str, Any]:
@@ -109,6 +110,11 @@ def _create_booking_job_for_user(
     display_name = (display_name or "").strip() or None
     code_name = (code_name or "").strip() or None
     field_priority = (field_priority or "").strip()
+    try:
+        parallel_submitters = int(parallel_submitters or 1)
+    except Exception:
+        parallel_submitters = 1
+    parallel_submitters = 3 if parallel_submitters >= 3 else 1
     note = (note or "").strip()
 
     open_day = compute_booking_open_day(target_day, int(advanceday))
@@ -134,6 +140,7 @@ def _create_booking_job_for_user(
         "num": num_value,
         "field_priority": field_priority,
         "force_relogin": bool(force_relogin),
+        "parallel_submitters": parallel_submitters,
         "note": note,
     }
     created_by_admin = str(created_by_admin or "").strip()
@@ -229,6 +236,7 @@ def _create_booking_job_for_user(
                 "slot_prepare_result": slot_prepare_result,
                 "candidate_summary": candidate_summary,
                 "network_slot_refresh_during_booking": False,
+                "parallel_submitters": parallel_submitters,
             },
         )
         ctx.job_manager.schedule_booking_pair(booking_job_id)
@@ -249,6 +257,7 @@ def _create_booking_job_for_user(
         "field_id": field_id,
         "display_name": display_name,
         "field_priority": field_priority,
+        "parallel_submitters": parallel_submitters,
         "slot_prepare_result": slot_prepare_result,
         "candidate_summary": candidate_summary,
         "strategy_profile": ctx.job_manager.bridge.analyze_booking_strategy(
@@ -615,6 +624,7 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
         "BOOKING_APP_JUMP_REUSE_SECONDS",
         "BOOKING_EARLY_SUBMIT_SECONDS",
+        "BOOKING_MAX_PARALLEL_SUBMITTERS",
         "BOOKING_TIME_SYNC_SAMPLES",
         "BOOKING_APP_READY_LOCK_TIMEOUT",
         "BOOKING_STALE_SECONDS",
@@ -631,6 +641,11 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "CAPTCHA_MAX_AGE_HOT",
         "CAPTCHA_MAX_AGE_WARM",
         "CAPTCHA_MAX_AGE_NORMAL",
+        "CAPTCHA_SUBMIT_RESERVE_PER_LANE",
+        "CAPTCHA_REALTIME_REFILL_ENABLED",
+        "CAPTCHA_REALTIME_REFILL_INTERVAL",
+        "CAPTCHA_REALTIME_REFILL_TRIGGER_RATIO",
+        "CAPTCHA_REALTIME_REFILL_BATCH_SIZE",
         "CAPTCHA_FETCH_WORKERS",
         "SCHEDULER_WORKERS",
         "SCHEDULER_HOT_WORKERS",
@@ -732,6 +747,7 @@ def tool_create_booking_task(
     num: int | None = None,
     field_priority: str = "",
     force_relogin: bool = False,
+    parallel_submitters: int = 1,
     note: str = "",
 ) -> dict[str, Any]:
     return _create_booking_job_for_user(
@@ -746,6 +762,7 @@ def tool_create_booking_task(
         num=num,
         field_priority=field_priority,
         force_relogin=bool(force_relogin),
+        parallel_submitters=parallel_submitters,
         note=note,
         created_by_admin=ctx.current_user if ctx.is_admin else "",
     )
@@ -978,6 +995,7 @@ def tool_admin_batch_create_booking_tasks(
     num: int | None = None,
     field_priority: str = "",
     force_relogin: bool = False,
+    parallel_submitters: int = 1,
     note_prefix: str = "AI批量任务",
 ) -> dict[str, Any]:
     if not ctx.is_admin:
@@ -1028,6 +1046,7 @@ def tool_admin_batch_create_booking_tasks(
                         num=num,
                         field_priority=field_priority,
                         force_relogin=bool(force_relogin),
+                        parallel_submitters=parallel_submitters,
                         note=note,
                         created_by_admin=ctx.current_user,
                     )

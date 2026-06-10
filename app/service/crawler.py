@@ -1080,9 +1080,22 @@ class UserSessionManager:
             }
 
     def prefetch_captcha_once(
-        self, user_key: str, *, max_age_seconds: float = 6.0
+        self,
+        user_key: str,
+        *,
+        max_age_seconds: float = 6.0,
+        clone_session: bool = False,
     ) -> Optional[CaptchaBundle]:
-        captcha_id, track_list = self.get_captcha_result(user_key)
+        session_override = None
+        if clone_session:
+            base_session = self.get(user_key, validate=False)
+            if base_session is not None:
+                session_override = base_session.__class__.from_state(
+                    base_session.export_state()
+                )
+        captcha_id, track_list = self.get_captcha_result(
+            user_key, session_override=session_override
+        )
         if not captcha_id or not track_list:
             return None
 
@@ -1105,6 +1118,7 @@ class UserSessionManager:
         low_watermark: int = 1,
         high_watermark: int = 2,
         max_age_seconds: float = 6.0,
+        clone_session: bool = False,
     ) -> Dict[str, Any]:
         low_watermark = max(0, int(low_watermark))
         high_watermark = max(low_watermark, int(high_watermark))
@@ -1120,7 +1134,9 @@ class UserSessionManager:
         appended: list[CaptchaBundle] = []
         while before + len(appended) < high_watermark:
             bundle = self.prefetch_captcha_once(
-                user_key, max_age_seconds=max_age_seconds
+                user_key,
+                max_age_seconds=max_age_seconds,
+                clone_session=clone_session,
             )
             if bundle is None:
                 break
@@ -1413,12 +1429,12 @@ class UserSessionManager:
             )
             return None
 
-    def get_captcha_result(self, user_key):
+    def get_captcha_result(self, user_key, *, session_override: Optional[UserSession] = None):
         """
         获取验证码
         :return: 验证码id和验证码背景图片，滑块图片
         """
-        session = self.get(user_key, validate=False)
+        session = session_override or self.get(user_key, validate=False)
         if session is None:
             logger.error(f"❌获取验证码失败：用户{user_key}没有可用session")
             return None, None
@@ -1443,8 +1459,9 @@ class UserSessionManager:
         *,
         do_jump=True,
         captcha_bundle: Optional[CaptchaBundle] = None,
+        session_override: Optional[UserSession] = None,
     ):
-        session = self.get(user_key, validate=False)
+        session = session_override or self.get(user_key, validate=False)
         if session is None:
             logger.error(
                 f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
@@ -1587,10 +1604,22 @@ class UserSessionManager:
 
             return result
 
-        except JSONDecodeError:
+        except JSONDecodeError as exc:
+            content_type = response.headers.get("Content-Type", "")
+            body = ""
+            body_length = 0
+            try:
+                body = (response.text or "").replace("\r", " ").replace("\n", " ")
+                body_length = len(body)
+                body = body[:300]
+            except Exception:
+                body = "<unavailable>"
             logger.error(
                 f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
-                f"message[解析json数据失败]"
+                "message[解析json数据失败] "
+                f"status_code={getattr(response, 'status_code', None)}, "
+                f"content_type={content_type}, body_length={body_length}, "
+                f"error[{type(exc).__name__}: {exc}], body[{body}]"
             )
             return None
 

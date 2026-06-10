@@ -1253,6 +1253,7 @@ def create_app() -> Flask:
                     )
                 )
         force_relogin = request.form.get("force_relogin") == "on"
+        parallel_submitters = 3 if request.form.get("parallel_submitters") == "3" else 1
         note = (request.form.get("note") or "").strip()
 
         if not target_day or not time_no:
@@ -1287,6 +1288,7 @@ def create_app() -> Flask:
             "num": num_value,
             "field_priority": field_priority_raw,
             "force_relogin": force_relogin,
+            "parallel_submitters": parallel_submitters,
             "note": note,
         }
         if session.get("impersonator_admin"):
@@ -1397,6 +1399,7 @@ def create_app() -> Flask:
                     "slot_prepare_result": slot_prepare_result,
                     "candidate_summary": candidate_summary,
                     "network_slot_refresh_during_booking": False,
+                    "parallel_submitters": parallel_submitters,
                 },
             )
             job_manager.schedule_booking_pair(booking_job_id)

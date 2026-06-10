@@ -1542,7 +1542,27 @@ class Database:
                 )
             )
 
-        return self._executemany(sql, params_list)
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return self._executemany(sql, params_list)
+            except pymysql.err.OperationalError as exc:
+                errno = exc.args[0] if exc.args else None
+                if errno not in (1205, 1213) or attempt >= max_attempts:
+                    raise
+                delay = 0.15 * attempt + random.uniform(0.0, 0.08)
+                logger.warning(
+                    "订单同步入库遇到MySQL锁冲突，准备重试：user=%s, rows=%s, attempt=%s/%s, errno=%s, delay=%.3fs",
+                    user_key,
+                    len(params_list),
+                    attempt,
+                    max_attempts,
+                    errno,
+                    delay,
+                )
+                pytime.sleep(delay)
+
+        return 0
 
     def list_user_order_sync_rows(self, user_key: str) -> List[Dict[str, Any]]:
         return self._fetchall(
@@ -3770,6 +3790,11 @@ class LegacyBookingBridge:
         specified_field = self._has_specific_field_selector(payload)
         booking_job_id = _safe_int(payload.get("_booking_job_id"), 0) or None
         strategy_profile = self.analyze_booking_strategy_payload(payload)
+        max_parallel_submitters = max(
+            1, int(_cfg(self.config, "BOOKING_MAX_PARALLEL_SUBMITTERS", 3))
+        )
+        parallel_submitters = _safe_int(payload.get("parallel_submitters"), 1) or 1
+        parallel_submitters = min(max(1, parallel_submitters), max_parallel_submitters)
 
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now_local = datetime.now(tz)
@@ -3805,6 +3830,7 @@ class LegacyBookingBridge:
                 "time_no": str(payload.get("time_no") or ""),
                 "immediate": immediate,
                 "strategy_profile": strategy_profile.to_dict(),
+                "parallel_submitters": parallel_submitters,
                 "slot_source_mode": "database_cache_only_during_booking",
                 "network_slot_refresh_during_booking": False,
                 "attempt": 0,
@@ -3892,6 +3918,7 @@ class LegacyBookingBridge:
                     "time_no": str(payload.get("time_no") or ""),
                     "immediate": immediate,
                     "strategy_profile": strategy_profile.to_dict(),
+                    "parallel_submitters": parallel_submitters,
                     "slot_source_mode": "database_cache_only_during_booking",
                     "network_slot_refresh_during_booking": False,
                     "time_sep": time_sep,
@@ -3939,9 +3966,59 @@ class LegacyBookingBridge:
                     )
                 )
             )
+            captcha_pool_multiplier = parallel_submitters
+            captcha_submit_reserve_per_lane = max(
+                0, int(_cfg(self.config, "CAPTCHA_SUBMIT_RESERVE_PER_LANE", 4))
+            )
+            captcha_low_target = max(
+                strategy_profile.captcha_low,
+                strategy_profile.captcha_low * captcha_pool_multiplier,
+            )
+            captcha_high_target = max(
+                captcha_low_target,
+                (
+                    strategy_profile.captcha_high
+                    + captcha_submit_reserve_per_lane
+                )
+                * captcha_pool_multiplier,
+            )
             captcha_prefill_done = False
             captcha_prefill_attempts = 0
             next_captcha_prefill_retry_at: Optional[datetime] = None
+            first_submit_logged = False
+            attempt_lock = threading.Lock()
+            captcha_fill_lock = threading.Lock()
+            captcha_realtime_refill_enabled = bool(
+                _cfg(self.config, "CAPTCHA_REALTIME_REFILL_ENABLED", True)
+            )
+            captcha_realtime_refill_interval = max(
+                0.05,
+                float(_cfg(self.config, "CAPTCHA_REALTIME_REFILL_INTERVAL", 0.12)),
+            )
+            captcha_realtime_refill_trigger_ratio = min(
+                1.0,
+                max(
+                    0.1,
+                    float(
+                        _cfg(
+                            self.config,
+                            "CAPTCHA_REALTIME_REFILL_TRIGGER_RATIO",
+                            0.6,
+                        )
+                    ),
+                ),
+            )
+            captcha_realtime_refill_low_target = max(
+                captcha_low_target,
+                int(captcha_high_target * captcha_realtime_refill_trigger_ratio + 0.999),
+            )
+            captcha_realtime_refill_batch_size = max(
+                parallel_submitters,
+                int(_cfg(self.config, "CAPTCHA_REALTIME_REFILL_BATCH_SIZE", 3)),
+            )
+            captcha_refill_stop_event = threading.Event()
+            captcha_refill_thread: Optional[threading.Thread] = None
+            captcha_refill_start_lock = threading.Lock()
 
             candidate_fields = self._load_target_fields_from_db(
                 rt, payload, excluded_stock_ids=excluded_stock_ids
@@ -3958,17 +4035,23 @@ class LegacyBookingBridge:
                 *,
                 low_watermark: Optional[int] = None,
                 high_watermark: Optional[int] = None,
+                skip_if_busy: bool = False,
             ) -> Optional[Dict[str, Any]]:
                 low = (
-                    strategy_profile.captcha_low
+                    captcha_low_target
                     if low_watermark is None
                     else max(0, int(low_watermark))
                 )
                 high = (
-                    strategy_profile.captcha_high
+                    captcha_high_target
                     if high_watermark is None
                     else max(low, int(high_watermark))
                 )
+                fill_lock_acquired = captcha_fill_lock.acquire(
+                    blocking=not skip_if_busy
+                )
+                if not fill_lock_acquired:
+                    return rt.manager.get_captcha_pool_snapshot(user_key)
                 try:
                     before_snapshot = rt.manager.get_captcha_pool_snapshot(user_key)
                     before_pool_size = _safe_int(
@@ -3979,6 +4062,7 @@ class LegacyBookingBridge:
                         "🧩验证码池预取开始："
                         f"job_id={booking_job_id}, user={user_key}, stage={stage}, "
                         f"before_pool={before_pool_size}, low={low}, high={high}, "
+                        f"parallel_submitters={parallel_submitters}, "
                         f"max_age={strategy_profile.captcha_max_age_seconds:.1f}s, "
                         f"seconds_to_submit={(submit_start_dt - prefill_started_at).total_seconds():.3f}, "
                         f"seconds_to_open={(open_dt - prefill_started_at).total_seconds():.3f}"
@@ -3989,6 +4073,7 @@ class LegacyBookingBridge:
                         low_watermark=low,
                         high_watermark=high,
                         max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                        clone_session=True,
                     )
                     prefill_elapsed = pytime.perf_counter() - prefill_t0
                     _update_runtime_snapshot(
@@ -4005,6 +4090,7 @@ class LegacyBookingBridge:
                         f"job_id={booking_job_id}, user={user_key}, stage={stage}, "
                         f"duration={prefill_elapsed:.3f}s, before_pool={before_pool_size}, "
                         f"pool_size={pool_size}, low={low}, high={high}, "
+                        f"parallel_submitters={parallel_submitters}, "
                         f"prefetched={_safe_int(stats.get('prefetched'), 0)}, "
                         f"hit={_safe_int(stats.get('hit'), 0)}, miss={_safe_int(stats.get('miss'), 0)}, "
                         f"seconds_to_submit={(submit_start_dt - prefill_finished_at).total_seconds():.3f}, "
@@ -4030,6 +4116,78 @@ class LegacyBookingBridge:
                         last_captcha_error=str(exc),
                     )
                     return None
+                finally:
+                    captcha_fill_lock.release()
+
+            def _realtime_captcha_refill_worker() -> None:
+                logger.info(
+                    "🧩验证码池实时补充线程启动："
+                    f"job_id={booking_job_id}, user={user_key}, "
+                    f"trigger_low={captcha_realtime_refill_low_target}, "
+                    f"hard_low={captcha_low_target}, high={captcha_high_target}, "
+                    f"batch_size={captcha_realtime_refill_batch_size}, "
+                    f"interval={captcha_realtime_refill_interval:.3f}s"
+                )
+                while not captcha_refill_stop_event.is_set():
+                    try:
+                        snapshot = rt.manager.get_captcha_pool_snapshot(user_key)
+                        pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                        if pool_size < captcha_realtime_refill_low_target:
+                            refill_low = min(
+                                captcha_high_target,
+                                pool_size + 1,
+                            )
+                            refill_high = min(
+                                captcha_high_target,
+                                max(refill_low, pool_size + captcha_realtime_refill_batch_size),
+                            )
+                            _fill_captcha_pool_for_booking(
+                                "realtime_captcha_refill",
+                                low_watermark=refill_low,
+                                high_watermark=refill_high,
+                                skip_if_busy=True,
+                            )
+                    except Exception as exc:
+                        result_counters["captcha_prefetch_error"] += 1
+                        logger.warning(
+                            "⚠️验证码池实时补充异常："
+                            f"job_id={booking_job_id}, user={user_key}, error={exc}",
+                            exc_info=True,
+                        )
+                    captcha_refill_stop_event.wait(captcha_realtime_refill_interval)
+
+                logger.info(
+                    "🧩验证码池实时补充线程停止："
+                    f"job_id={booking_job_id}, user={user_key}"
+                )
+
+            def _start_realtime_captcha_refill() -> None:
+                nonlocal captcha_refill_thread
+                if not captcha_realtime_refill_enabled:
+                    return
+                with captcha_refill_start_lock:
+                    if (
+                        captcha_refill_thread is not None
+                        and captcha_refill_thread.is_alive()
+                    ):
+                        return
+                    captcha_refill_stop_event.clear()
+                    captcha_refill_thread = threading.Thread(
+                        target=_realtime_captcha_refill_worker,
+                        name=f"booking-{booking_job_id}-captcha-refill",
+                        daemon=True,
+                    )
+                    captcha_refill_thread.start()
+
+            def _stop_realtime_captcha_refill() -> None:
+                captcha_refill_stop_event.set()
+                thread = captcha_refill_thread
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=1.0)
+
+            def _finish_booking(final: Dict[str, Any]) -> Dict[str, Any]:
+                _stop_realtime_captcha_refill()
+                return final
 
             _update_runtime_snapshot(
                 stage="ready",
@@ -4039,6 +4197,15 @@ class LegacyBookingBridge:
                 submit_start_at=submit_start_dt.isoformat(),
                 open_at=open_dt.isoformat(),
                 captcha_prefill_at=captcha_prefill_dt.isoformat(),
+                parallel_submitters=parallel_submitters,
+                captcha_low_target=captcha_low_target,
+                captcha_high_target=captcha_high_target,
+                captcha_submit_reserve_per_lane=captcha_submit_reserve_per_lane,
+                captcha_realtime_refill_enabled=captcha_realtime_refill_enabled,
+                captcha_realtime_refill_interval=captcha_realtime_refill_interval,
+                captcha_realtime_refill_trigger_ratio=captcha_realtime_refill_trigger_ratio,
+                captcha_realtime_refill_low_target=captcha_realtime_refill_low_target,
+                captcha_realtime_refill_batch_size=captcha_realtime_refill_batch_size,
             )
             logger.info(
                 "⏱️抢场提前提交窗口："
@@ -4046,9 +4213,34 @@ class LegacyBookingBridge:
                 f"open={open_dt.isoformat()}, captcha_prefill={captcha_prefill_dt.isoformat()}, "
                 f"lead_seconds={effective_submit_lead_seconds}, "
                 f"strategy_prefetch_lead={strategy_profile.prefetch_lead_seconds}, "
+                f"parallel_submitters={parallel_submitters}, "
+                f"captcha_low_target={captcha_low_target}, captcha_high_target={captcha_high_target}, "
+                f"captcha_submit_reserve_per_lane={captcha_submit_reserve_per_lane}, "
+                f"captcha_realtime_refill_enabled={captcha_realtime_refill_enabled}, "
+                f"captcha_realtime_refill_interval={captcha_realtime_refill_interval:.3f}, "
+                f"captcha_realtime_refill_low_target={captcha_realtime_refill_low_target}, "
+                f"captcha_realtime_refill_batch_size={captcha_realtime_refill_batch_size}, "
                 f"time_sep={time_sep:.3f}, time_sync_ok={time_sync_ok}, "
                 f"immediate_simulated_open={bool(immediate)}"
             )
+            if captcha_realtime_refill_enabled:
+                _start_realtime_captcha_refill()
+                captcha_prefill_done = True
+                snapshot = rt.manager.get_captcha_pool_snapshot(user_key)
+                pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                _update_runtime_snapshot(
+                    stage="realtime_captcha_refill_started",
+                    attempt=attempt,
+                    captcha_pool=snapshot,
+                )
+                logger.info(
+                    "🧩验证码池预取交由实时补充线程："
+                    f"job_id={booking_job_id}, user={user_key}, pool_size={pool_size}, "
+                    f"trigger_low={captcha_realtime_refill_low_target}, "
+                    f"high={captcha_high_target}, "
+                    f"batch_size={captcha_realtime_refill_batch_size}, "
+                    "submit_thread_wait=False"
+                )
 
             while True:
                 now_dt = _server_now()
@@ -4075,11 +4267,12 @@ class LegacyBookingBridge:
                         "prefilling_captcha_pool"
                     )
                     pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
-                    captcha_prefill_done = pool_size >= strategy_profile.captcha_low
+                    captcha_prefill_done = pool_size >= captcha_low_target
                     if not captcha_prefill_done:
                         next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
                         if captcha_prefill_attempts >= 3:
                             captcha_prefill_done = True
+                    _start_realtime_captcha_refill()
 
                 if now_dt > end_dt:
                     status, message = self._booking_status_from_result(last_result)
@@ -4115,7 +4308,7 @@ class LegacyBookingBridge:
                             "strategy_profile": strategy_profile.to_dict(),
                         },
                     )
-                    return final
+                    return _finish_booking(final)
 
                 if not candidate_fields:
                     result_counters["missing_cached_candidates"] += 1
@@ -4150,7 +4343,7 @@ class LegacyBookingBridge:
                         excluded_stock_count=len(excluded_stock_ids),
                         candidate_queue_size=0,
                     )
-                    return final
+                    return _finish_booking(final)
 
                 if now_dt < submit_start_dt:
                     import time as _time
@@ -4183,94 +4376,202 @@ class LegacyBookingBridge:
                     "stock_id": stock_id,
                 }
 
-                bundle = rt.manager.acquire_captcha_bundle(
-                    user_key,
-                    max_age_seconds=strategy_profile.captcha_max_age_seconds,
-                )
-                if bundle is None:
-                    _fill_captcha_pool_for_booking(
-                        "single_captcha_before_submit",
-                        low_watermark=1,
-                        high_watermark=1,
-                    )
+                _start_realtime_captcha_refill()
+
+                needed_bundles = max(1, parallel_submitters)
+                pool_before_batch = rt.manager.get_captcha_pool_snapshot(user_key)
+                if _safe_int((pool_before_batch or {}).get("pool_size"), 0) < needed_bundles:
+                    if captcha_realtime_refill_enabled:
+                        logger.warning(
+                            "⚠️提交窗口验证码不足，提交线程不等待补池："
+                            f"job_id={booking_job_id}, user={user_key}, "
+                            f"pool_size={_safe_int((pool_before_batch or {}).get('pool_size'), 0)}, "
+                            f"needed={needed_bundles}, parallel_submitters={parallel_submitters}"
+                        )
+                    else:
+                        _fill_captcha_pool_for_booking(
+                            "submit_batch_captcha_topup",
+                            low_watermark=needed_bundles,
+                            high_watermark=needed_bundles,
+                        )
+
+                submit_stop_event = threading.Event()
+                lane_results: List[Dict[str, Any]] = []
+                lane_results_lock = threading.Lock()
+
+                def _submit_lane(lane_id: int) -> None:
+                    nonlocal attempt, first_submit_logged
+                    if submit_stop_event.is_set():
+                        return
+
                     bundle = rt.manager.acquire_captcha_bundle(
                         user_key,
                         max_age_seconds=strategy_profile.captcha_max_age_seconds,
                     )
                     if bundle is None:
-                        import time as _time
+                        with lane_results_lock:
+                            lane_results.append(
+                                {
+                                    "lane_id": lane_id,
+                                    "result": None,
+                                    "message": "缺少可用预取验证码",
+                                }
+                            )
+                        return
 
-                        _update_runtime_snapshot(
-                            stage="waiting_captcha_for_submit",
-                            attempt=attempt,
-                            candidate_queue_size=len(candidate_fields),
-                            excluded_stock_count=len(excluded_stock_ids),
-                        )
-                        _time.sleep(0.08)
-                        continue
+                    submit_now_dt = _server_now()
+                    pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
+                    pool_after_size = _safe_int(
+                        (pool_after_acquire or {}).get("pool_size"), 0
+                    )
+                    captcha_age_seconds = (
+                        datetime.now(timezone.utc) - bundle.fetched_at
+                    ).total_seconds()
+                    next_expire_at = (pool_after_acquire or {}).get("next_expire_at")
 
-                submit_now_dt = _server_now()
-                pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
-                pool_after_size = _safe_int(
-                    (pool_after_acquire or {}).get("pool_size"), 0
-                )
-                captcha_age_seconds = (
-                    datetime.now(timezone.utc) - bundle.fetched_at
-                ).total_seconds()
-                next_expire_at = (pool_after_acquire or {}).get("next_expire_at")
-                if attempt == 0:
-                    logger.info(
-                        "⏱️首次提交实际时间："
-                        f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
-                        f"planned={submit_start_dt.isoformat()}, "
-                        f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                        f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                        f"captcha_age={captcha_age_seconds:.3f}s, "
-                        f"pool_after_acquire={pool_after_size}"
+                    with attempt_lock:
+                        if not first_submit_logged:
+                            logger.info(
+                                "⏱️首次提交实际时间："
+                                f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
+                                f"planned={submit_start_dt.isoformat()}, "
+                                f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
+                                f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                                f"captcha_age={captcha_age_seconds:.3f}s, "
+                                f"pool_after_acquire={pool_after_size}, "
+                                f"parallel_submitters={parallel_submitters}, lane={lane_id}"
+                            )
+                            first_submit_logged = True
+                        attempt += 1
+                        lane_attempt = attempt
+
+                    _update_runtime_snapshot(
+                        stage="booking",
+                        attempt=lane_attempt,
+                        selected_field=selected_field_info,
+                        candidate_queue_size=len(candidate_fields),
+                        excluded_stock_count=len(excluded_stock_ids),
+                        captcha_bundle_source="prefetched",
+                        captcha_age_seconds=round(captcha_age_seconds, 3),
+                        captcha_pool_after_acquire=pool_after_acquire,
+                        parallel_submitters=parallel_submitters,
+                        lane_id=lane_id,
                     )
 
-                attempt += 1
-                _update_runtime_snapshot(
-                    stage="booking",
-                    attempt=attempt,
-                    selected_field=selected_field_info,
-                    candidate_queue_size=len(candidate_fields),
-                    excluded_stock_count=len(excluded_stock_ids),
-                    captcha_bundle_source=(
-                        "prefetched" if bundle is not None else "sync_fallback"
-                    ),
-                    captcha_age_seconds=round(captcha_age_seconds, 3),
-                    captcha_pool_after_acquire=pool_after_acquire,
-                )
+                    logger.info(
+                        "🔎提交前状态："
+                        f"job_id={booking_job_id}, user={user_key}, attempt={lane_attempt}, "
+                        f"lane={lane_id}/{parallel_submitters}, "
+                        f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
+                        f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
+                        f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                        f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                        f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
+                        f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}"
+                    )
 
-                logger.info(
-                    "🔎提交前状态："
-                    f"job_id={booking_job_id}, user={user_key}, attempt={attempt}, "
-                    f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
-                    f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                    f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                    f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                    f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
-                    f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}"
-                )
+                    logger.info(
+                        "🚀提交预约请求："
+                        f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
+                        f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                        f"lane={lane_id}/{parallel_submitters}, "
+                        "captcha_source=prefetched, slot_source=database_cache"
+                    )
 
-                logger.info(
-                    "🚀提交预约请求："
-                    f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
-                    f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                    f"captcha_source={'prefetched' if bundle is not None else 'sync_fallback'}, "
-                    "slot_source=database_cache"
-                )
+                    session_override = None
+                    if parallel_submitters > 1:
+                        try:
+                            base_session = rt.manager.get(user_key, validate=False)
+                            if base_session is not None:
+                                session_override = base_session.__class__.from_state(
+                                    base_session.export_state()
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "⚠️并发提交克隆会话失败，将回退使用当前会话："
+                                f"job_id={booking_job_id}, user={user_key}, lane={lane_id}, error={exc}"
+                            )
 
-                raw = rt.manager.pay_field(
-                    user_key,
-                    court_id,
-                    target_field.field_id,
-                    stock_id,
-                    do_jump=False,
-                    captcha_bundle=bundle,
-                )
-                result = self._normalize_booking_result(raw)
+                    raw = rt.manager.pay_field(
+                        user_key,
+                        court_id,
+                        target_field.field_id,
+                        stock_id,
+                        do_jump=False,
+                        captcha_bundle=bundle,
+                        session_override=session_override,
+                    )
+                    lane_result = self._normalize_booking_result(raw)
+                    lane_message = self._result_message(lane_result)
+                    if (
+                        self._is_success_result(lane_result)
+                        or self._is_terminal_result(lane_result)
+                        or self._is_login_expired_result(lane_result)
+                    ):
+                        submit_stop_event.set()
+
+                    with lane_results_lock:
+                        lane_results.append(
+                            {
+                                "lane_id": lane_id,
+                                "result": lane_result,
+                                "message": lane_message,
+                            }
+                        )
+
+                if parallel_submitters <= 1:
+                    _submit_lane(1)
+                else:
+                    threads = [
+                        threading.Thread(
+                            target=_submit_lane,
+                            args=(lane_id,),
+                            name=f"booking-{booking_job_id}-lane-{lane_id}",
+                            daemon=True,
+                        )
+                        for lane_id in range(1, parallel_submitters + 1)
+                    ]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join()
+
+                if not lane_results:
+                    result = None
+                else:
+                    def _lane_result_rank(item: Dict[str, Any]) -> int:
+                        item_result = item.get("result")
+                        if self._is_success_result(item_result):
+                            return 0
+                        if self._is_terminal_result(item_result):
+                            return 1
+                        if self._is_login_expired_result(item_result):
+                            return 2
+                        if self._is_before_booking_window_result(item_result):
+                            return 3
+                        if item_result is not None:
+                            return 4
+                        return 5
+
+                    lane_results.sort(key=_lane_result_rank)
+                    result = lane_results[0].get("result")
+
+                    if parallel_submitters > 1:
+                        logger.info(
+                            "🧵并发提交结果汇总："
+                            f"job_id={booking_job_id}, field_id={target_field.field_id}, "
+                            f"stock_id={stock_id}, parallel_submitters={parallel_submitters}, "
+                            f"results={[{'lane': i.get('lane_id'), 'message': i.get('message')} for i in lane_results]}"
+                        )
+
+                if result is None and lane_results:
+                    logger.warning(
+                        "⚠️本轮提交没有拿到有效预约结果："
+                        f"job_id={booking_job_id}, field_id={target_field.field_id}, "
+                        f"stock_id={stock_id}, parallel_submitters={parallel_submitters}, "
+                        f"results={[{'lane': i.get('lane_id'), 'message': i.get('message')} for i in lane_results]}"
+                    )
+
                 last_result = result
                 result_message = self._result_message(result)
 
@@ -4309,11 +4610,12 @@ class LegacyBookingBridge:
                                 "strategy_profile": strategy_profile.to_dict(),
                             },
                         )
-                        return final
+                        return _finish_booking(final)
 
                     relogin_done = True
 
                     try:
+                        _stop_realtime_captcha_refill()
                         self._ensure_booking_app_ready(
                             rt,
                             user_key,
@@ -4375,7 +4677,7 @@ class LegacyBookingBridge:
                                 "strategy_profile": strategy_profile.to_dict(),
                             },
                         )
-                        return final
+                        return _finish_booking(final)
 
                 if self._is_before_booking_window_result(result):
                     result_counters["before_open_rejected"] += 1
@@ -4443,7 +4745,7 @@ class LegacyBookingBridge:
                             "strategy_profile": strategy_profile.to_dict(),
                         },
                     )
-                    return final
+                    return _finish_booking(final)
 
                 if result is None:
                     result_counters["null_result"] += 1
@@ -4694,11 +4996,6 @@ class BackgroundJobManager:
                 f"抢场任务停留在 BOOKING 超过 {stale_seconds} 秒，已由主调度器自动标记失败"
             )
             db.mark_stale_booking_jobs_failed(stale_before, stale_message)
-
-            missed_message = (
-                f"抢场任务已错过执行时间超过 {stale_seconds} 秒，主调度器不再补跑"
-            )
-            db.mark_missed_pending_booking_jobs_failed(stale_before, missed_message)
 
             for row in db.list_pending_jobs_for_reschedule():
                 booking_job_id = int(row["job_id"])
