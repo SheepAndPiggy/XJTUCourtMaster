@@ -1149,7 +1149,6 @@ class Database:
                 "display_name": str(selector.get("display_name") or "").strip(),
                 "code_name": str(selector.get("code_name") or "").strip(),
                 "num": "" if selector.get("num") is None else str(selector.get("num")).strip(),
-                "field_priority": str(selector.get("field_priority") or "").strip(),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -1174,7 +1173,6 @@ class Database:
             "display_name": str(payload.get("display_name") or "").strip(),
             "code_name": str(payload.get("code_name") or "").strip(),
             "num": "" if payload.get("num") is None else str(payload.get("num")).strip(),
-            "field_priority": str(payload.get("field_priority") or "").strip(),
         }
 
     def find_active_duplicate_booking_job(
@@ -4583,9 +4581,9 @@ class LegacyBookingBridge:
                             return 0
                         if self._is_terminal_result(item_result):
                             return 1
-                        if self._is_login_expired_result(item_result):
-                            return 2
                         if self._is_before_booking_window_result(item_result):
+                            return 2
+                        if self._is_login_expired_result(item_result):
                             return 3
                         if item_result is not None:
                             return 4
@@ -5035,10 +5033,26 @@ class BackgroundJobManager:
             )
             db.mark_stale_booking_jobs_failed(stale_before, stale_message)
 
+            now_local = datetime.now(tz).replace(tzinfo=None)
+            late_grace_seconds = max(
+                1, int(_cfg(self.config, "BOOKING_RESCHEDULE_LATE_GRACE_SECONDS", 60))
+            )
+            late_before = now_local - timedelta(seconds=late_grace_seconds)
             for row in db.list_pending_jobs_for_reschedule():
                 booking_job_id = int(row["job_id"])
                 status_raw = str(row.get("status") or "").upper()
                 if status_raw == "BOOKING":
+                    continue
+                booking_run_at = _parse_dt(row.get("booking_run_at"))
+                if booking_run_at and booking_run_at < late_before:
+                    missed_message = (
+                        f"任务已错过抢场启动时间超过 {late_grace_seconds} 秒，"
+                        "主调度器不再反复补挂；如需再次执行请重新创建任务"
+                    )
+                    if str(row.get("last_message") or "") != missed_message:
+                        db.update_booking_job_status(
+                            booking_job_id, status_raw, missed_message
+                        )
                     continue
                 booking_missing = (
                     self.scheduler.get_job(self._booking_job_id(booking_job_id))
