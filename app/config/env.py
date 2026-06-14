@@ -117,7 +117,7 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "BOOKING_HOT_LEAD_SECONDS": env_float("BOOKING_HOT_LEAD_SECONDS", 9.0),
         "BOOKING_WARM_LEAD_SECONDS": env_float("BOOKING_WARM_LEAD_SECONDS", 8.0),
         "BOOKING_NORMAL_LEAD_SECONDS": env_float("BOOKING_NORMAL_LEAD_SECONDS", 7.0),
-        "CAPTCHA_PREFILL_EXTRA_SECONDS": env_float("CAPTCHA_PREFILL_EXTRA_SECONDS", 9.0),
+        "CAPTCHA_PREFILL_EXTRA_SECONDS": env_float("CAPTCHA_PREFILL_EXTRA_SECONDS", 15.0),
         "COURT_CLIENT_USER_AGENT": env_str(
             "COURT_CLIENT_USER_AGENT",
             "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",

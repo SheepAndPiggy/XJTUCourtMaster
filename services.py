@@ -3919,31 +3919,17 @@ class LegacyBookingBridge:
                 )
                 return final
 
-            # 获取当前会话，并尝试读取学校服务器与本机的时间差
+            # 抢场窗口直接使用本机时间控制。学校侧 Date 响应不一定等同于
+            # 预约接口开放判定时钟，继续用它修正提交窗口反而可能引入偏差。
             time_sep = 0.0
             time_sync_ok = False
-            try:
-                sess = rt.manager.get(user_key, validate=False)
-                if sess is not None:
-                    sep = sess.get_time_sep(
-                        samples=int(_cfg(self.config, "BOOKING_TIME_SYNC_SAMPLES", 3))
-                    )
-                    if sep is not None:
-                        time_sep = float(sep)
-                        time_sync_ok = True
-            except Exception:
-                time_sep = 0.0
-                time_sync_ok = False
-
-            if not time_sync_ok:
-                logger.warning(
-                    "⚠️未能校准学校服务器时间，将使用本机时间控制提交窗口："
-                    f"job_id={booking_job_id}, user={user_key}"
-                )
+            logger.info(
+                "⏱️抢场提交时间控制使用本机时间："
+                f"job_id={booking_job_id}, user={user_key}, time_sep={time_sep:.3f}"
+            )
 
             def _server_now() -> datetime:
-                # 用“本机时间 + 时间差”来近似学校服务器时间
-                return datetime.now(tz) + timedelta(seconds=time_sep)
+                return datetime.now(tz)
 
             def _update_runtime_snapshot(**extra: Any) -> None:
                 snapshot = {
@@ -3957,6 +3943,7 @@ class LegacyBookingBridge:
                     "parallel_submitters": parallel_submitters,
                     "slot_source_mode": "database_cache_only_during_booking",
                     "network_slot_refresh_during_booking": False,
+                    "time_control_source": "local_clock",
                     "time_sep": time_sep,
                     "time_sync_ok": time_sync_ok,
                     "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
@@ -3981,7 +3968,7 @@ class LegacyBookingBridge:
             }
             selected_field_info: Optional[Dict[str, Any]] = None
             captcha_prefill_extra_seconds = float(
-                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 6.0)
+                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 15.0)
             )
             early_submit_seconds = max(
                 0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 5.0))
@@ -4256,7 +4243,7 @@ class LegacyBookingBridge:
                 f"captcha_realtime_refill_interval={captcha_realtime_refill_interval:.3f}, "
                 f"captcha_realtime_refill_low_target={captcha_realtime_refill_low_target}, "
                 f"captcha_realtime_refill_batch_size={captcha_realtime_refill_batch_size}, "
-                f"time_sep={time_sep:.3f}, time_sync_ok={time_sync_ok}, "
+                f"time_control=local_clock, time_sep={time_sep:.3f}, "
                 f"immediate_simulated_open={bool(immediate)}"
             )
             if captcha_realtime_refill_enabled:
@@ -4659,20 +4646,6 @@ class LegacyBookingBridge:
                             force_jump=True,
                         )
                         rt.manager.clear_captcha_pool(user_key, reset_stats=True)
-
-                        try:
-                            sess = rt.manager.get(user_key, validate=False)
-                            if sess is not None:
-                                sep = sess.get_time_sep(
-                                    samples=int(
-                                        _cfg(self.config, "BOOKING_TIME_SYNC_SAMPLES", 3)
-                                    )
-                                )
-                                if sep is not None:
-                                    time_sep = float(sep)
-                                    time_sync_ok = True
-                        except Exception:
-                            pass
 
                         _update_runtime_snapshot(
                             stage="relogin_done",
