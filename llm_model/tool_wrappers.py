@@ -647,6 +647,8 @@ def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
         "CAPTCHA_REALTIME_REFILL_TRIGGER_RATIO",
         "CAPTCHA_REALTIME_REFILL_BATCH_SIZE",
         "CAPTCHA_FETCH_WORKERS",
+        "COURT_PAY_CONNECT_TIMEOUT",
+        "COURT_PAY_READ_TIMEOUT",
         "SCHEDULER_WORKERS",
         "SCHEDULER_HOT_WORKERS",
         "SCHEDULER_RECONCILE_SECONDS",

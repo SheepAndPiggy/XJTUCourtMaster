@@ -123,6 +123,8 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
             "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
         ),
         "COURT_DEFAULT_TIMEOUT": env_float("COURT_DEFAULT_TIMEOUT", 10.0),
+        "COURT_PAY_CONNECT_TIMEOUT": env_float("COURT_PAY_CONNECT_TIMEOUT", 0.5),
+        "COURT_PAY_READ_TIMEOUT": env_float("COURT_PAY_READ_TIMEOUT", 0.5),
         "COURT_REQUEST_RETRIES": env_int("COURT_REQUEST_RETRIES", 5),
         "COURT_REQUEST_BACKOFF": env_float("COURT_REQUEST_BACKOFF", 0.3),
         "COURT_VERIFY_SSL": env_bool("COURT_VERIFY_SSL", True),

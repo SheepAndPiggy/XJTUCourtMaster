@@ -38,6 +38,8 @@ DEFAULT_USER_AGENT = env_str(
     "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
 )
 DEFAULT_TIMEOUT = env_float("COURT_DEFAULT_TIMEOUT", 10.0)
+PAY_CONNECT_TIMEOUT = env_float("COURT_PAY_CONNECT_TIMEOUT", 0.5)
+PAY_READ_TIMEOUT = env_float("COURT_PAY_READ_TIMEOUT", 0.5)
 DEFAULT_RETRIES = env_int("COURT_REQUEST_RETRIES", 5)
 DEFAULT_BACKOFF = env_float("COURT_REQUEST_BACKOFF", 0.3)
 DEFAULT_VERIFY_SSL = env_bool("COURT_VERIFY_SSL", True)
@@ -1552,16 +1554,23 @@ class UserSessionManager:
                 )
             try:
                 response = session.post(
-                    Urls.PAY_URL, data=data, headers=headers, timeout=(0.8, 2.0)
+                    Urls.PAY_URL,
+                    data=data,
+                    headers=headers,
+                    timeout=(PAY_CONNECT_TIMEOUT, PAY_READ_TIMEOUT),
                 )
             finally:
                 if old_retries is not None:
                     adapter.max_retries = old_retries
             timing["submit"] = time.perf_counter() - t0
         except RequestException as exc:
+            submit_elapsed = time.perf_counter() - t0
             logger.error(
                 f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
-                f"message[未知网络请求问题] error[{type(exc).__name__}: {exc}]"
+                f"message[未知网络请求问题] "
+                f"submit_elapsed={submit_elapsed:.3f}s, "
+                f"timeout=({PAY_CONNECT_TIMEOUT:.3f}s,{PAY_READ_TIMEOUT:.3f}s), "
+                f"error[{type(exc).__name__}: {exc}]"
             )
             return None
 
