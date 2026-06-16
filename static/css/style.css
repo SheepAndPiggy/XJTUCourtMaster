@@ -141,8 +141,41 @@ body{
   border:1px solid #e2e8f0;
   color:#334155;
 }
+.admin-user-message-panel{
+  padding:.8rem;
+  border:1px solid rgba(148,163,184,.36);
+  border-radius:18px;
+  background:rgba(255,255,255,.78);
+  box-shadow:0 14px 32px rgba(15,23,42,.08);
+}
+.admin-user-message-panel-header{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:.75rem;
+  padding:.1rem .25rem .7rem;
+}
+.admin-user-message-list{
+  max-height:min(42vh, 360px);
+  overflow-y:auto;
+  padding:.1rem .35rem .1rem .1rem;
+  scrollbar-width:thin;
+}
+.admin-user-message-list::-webkit-scrollbar{
+  width:8px;
+}
+.admin-user-message-list::-webkit-scrollbar-thumb{
+  border-radius:999px;
+  background:#cbd5e1;
+}
+.admin-user-message-list::-webkit-scrollbar-track{
+  background:transparent;
+}
 .admin-user-message{
   border-radius:18px;
+}
+.admin-user-message-list .admin-user-message:last-child{
+  margin-bottom:0;
 }
 .admin-user-message-body{
   white-space:pre-line;
