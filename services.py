@@ -167,7 +167,7 @@ def compute_nearest_prepare_datetime(tz_name: str = "Asia/Shanghai") -> str:
 def compute_booking_run_datetime(
     open_day: str | date,
     *,
-    boot_lead_seconds: float = 25.0,
+    boot_lead_seconds: float = 45.0,
 ) -> str:
     lead = max(0.0, float(boot_lead_seconds or 0.0))
     open_dt = datetime.combine(_parse_date(open_day), time(8, 40, 0))
@@ -319,7 +319,7 @@ def build_booking_strategy_profile(
                 max(3, int(_cfg(config, "CAPTCHA_LOW_HOT", 3))),
                 int(_cfg(config, "CAPTCHA_HIGH_HOT", 6)),
             ),
-            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 24.0)),
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_HOT", 45.0)),
             prefetch_lead_seconds=float(_cfg(config, "BOOKING_HOT_LEAD_SECONDS", 9.0)),
             refresh_offsets=[],
             refresh_budget=0,
@@ -337,7 +337,7 @@ def build_booking_strategy_profile(
                 max(3, int(_cfg(config, "CAPTCHA_LOW_WARM", 3))),
                 int(_cfg(config, "CAPTCHA_HIGH_WARM", 5)),
             ),
-            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 24.0)),
+            captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_WARM", 45.0)),
             prefetch_lead_seconds=float(_cfg(config, "BOOKING_WARM_LEAD_SECONDS", 8.0)),
             refresh_offsets=[],
             refresh_budget=0,
@@ -354,7 +354,7 @@ def build_booking_strategy_profile(
             max(3, int(_cfg(config, "CAPTCHA_LOW_NORMAL", 3))),
             int(_cfg(config, "CAPTCHA_HIGH_NORMAL", 4)),
         ),
-        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 24.0)),
+        captcha_max_age_seconds=float(_cfg(config, "CAPTCHA_MAX_AGE_NORMAL", 45.0)),
         prefetch_lead_seconds=float(_cfg(config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)),
         refresh_offsets=[],
         refresh_budget=0,
@@ -2890,7 +2890,7 @@ class LegacyBookingBridge:
                     int(_cfg(self.config, "CAPTCHA_HIGH_NORMAL", 4)),
                 ),
                 captcha_max_age_seconds=float(
-                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 24.0)
+                    _cfg(self.config, "CAPTCHA_MAX_AGE_NORMAL", 45.0)
                 ),
                 prefetch_lead_seconds=float(
                     _cfg(self.config, "BOOKING_NORMAL_LEAD_SECONDS", 7.0)
@@ -3836,13 +3836,13 @@ class LegacyBookingBridge:
         now_local = datetime.now(tz)
 
         loop_lead_seconds = max(
-            0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 18.0))
+            0.0, float(_cfg(self.config, "BOOKING_LOOP_LEAD_SECONDS", 35.0))
         )
         if immediate:
             # 立即执行用于测试：立刻启动任务，但用模拟开放时间走正式抢场链路。
             immediate_open_delay_seconds = max(
                 1.0,
-                float(_cfg(self.config, "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 25.0)),
+                float(_cfg(self.config, "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 45.0)),
             )
             open_dt = now_local + timedelta(seconds=immediate_open_delay_seconds)
             start_dt = max(
@@ -3968,7 +3968,7 @@ class LegacyBookingBridge:
             }
             selected_field_info: Optional[Dict[str, Any]] = None
             captcha_prefill_extra_seconds = float(
-                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 15.0)
+                _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 25.0)
             )
             early_submit_seconds = max(
                 0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 5.0))

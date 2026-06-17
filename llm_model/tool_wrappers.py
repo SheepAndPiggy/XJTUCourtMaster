@@ -124,7 +124,7 @@ def _create_booking_job_for_user(
     booking_at = compute_booking_run_datetime(
         open_day,
         boot_lead_seconds=float(
-            (ctx.app_config or {}).get("BOOKING_BOOT_LEAD_SECONDS", 25.0)
+            (ctx.app_config or {}).get("BOOKING_BOOT_LEAD_SECONDS", 45.0)
         ),
     )
 

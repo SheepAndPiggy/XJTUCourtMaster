@@ -1273,7 +1273,7 @@ def create_app() -> Flask:
         prepare_at = compute_nearest_prepare_datetime(app.config["TZ_NAME"])
         booking_at = compute_booking_run_datetime(
             open_day,
-            boot_lead_seconds=float(app.config.get("BOOKING_BOOT_LEAD_SECONDS", 25.0)),
+            boot_lead_seconds=float(app.config.get("BOOKING_BOOT_LEAD_SECONDS", 45.0)),
         )
 
         payload = {
