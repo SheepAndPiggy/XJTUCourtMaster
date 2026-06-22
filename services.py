@@ -723,39 +723,95 @@ class Database:
 
     def list_users_with_booked_slot_summary(self) -> List[Dict[str, Any]]:
         """
-        管理员“成员场次汇总”与“我的场次”统一使用 user_order_sync 作为来源。
-        优先展示允许登录名单中的成员；若库里已有历史订单但允许名单中已不存在，
+        管理员“成员场次汇总”从本地数据库读取成员、成功场次与任务概览。
+        优先展示允许登录名单中的成员；若库里已有历史订单或任务但允许名单中已不存在，
         也会一并展示，避免遗漏历史数据。
         """
         rows = self._fetchall("""
-            SELECT t.username, t.user_note, t.booked_count, t.last_target_day
+            SELECT
+                base.username,
+                COALESCE(a.note, '') AS user_note,
+                COALESCE(o.booked_count, 0) AS booked_count,
+                o.last_target_day,
+                COALESCE(j.task_count, 0) AS task_count,
+                j.latest_task_target_day
             FROM (
-                SELECT
-                    a.username AS username,
-                    COALESCE(a.note, '') AS user_note,
-                    COUNT(u.sync_id) AS booked_count,
-                    MAX(u.target_day) AS last_target_day
-                FROM allowed_site_user a
-                LEFT JOIN user_order_sync u ON u.user_key = a.username
-                GROUP BY a.username, a.note
-
-                UNION ALL
-
-                SELECT
-                    u.user_key AS username,
-                    '' AS user_note,
-                    COUNT(u.sync_id) AS booked_count,
-                    MAX(u.target_day) AS last_target_day
-                FROM user_order_sync u
-                LEFT JOIN allowed_site_user a ON a.username = u.user_key
-                WHERE a.username IS NULL
-                GROUP BY u.user_key
-            ) t
-            ORDER BY t.username ASC
+                SELECT username FROM allowed_site_user
+                UNION
+                SELECT user_key AS username FROM user_order_sync
+                UNION
+                SELECT user_key AS username FROM booking_job
+            ) base
+            LEFT JOIN allowed_site_user a ON a.username = base.username
+            LEFT JOIN (
+                SELECT user_key, COUNT(sync_id) AS booked_count, MAX(target_day) AS last_target_day
+                FROM user_order_sync
+                GROUP BY user_key
+            ) o ON o.user_key = base.username
+            LEFT JOIN (
+                SELECT user_key, COUNT(job_id) AS task_count, MAX(target_day) AS latest_task_target_day
+                FROM booking_job
+                GROUP BY user_key
+            ) j ON j.user_key = base.username
+            ORDER BY base.username ASC
             """)
         for row in rows:
             row["booked_count"] = int(row.get("booked_count") or 0)
+            row["task_count"] = int(row.get("task_count") or 0)
         return rows
+
+    def list_booking_jobs_for_admin(
+        self,
+        *,
+        user_keys: Optional[Sequence[str]] = None,
+        target_day: Optional[str | date] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        管理员汇总页直接读取 booking_job，本地数据库查询，不触发任何网络请求。
+        日期口径使用任务目标日期 booking_job.target_day，不使用创建时间。
+        """
+        sql = """
+            SELECT bj.*, v.name AS venue_name, COALESCE(a.note, '') AS user_note
+            FROM booking_job bj
+            LEFT JOIN venue v ON v.venue_id = bj.venue_id
+            LEFT JOIN allowed_site_user a ON a.username = bj.user_key
+        """
+        params: List[Any] = []
+        conditions: List[str] = []
+
+        cleaned_users = [str(x).strip() for x in (user_keys or []) if str(x).strip()]
+        if cleaned_users:
+            placeholders = ", ".join(["%s"] * len(cleaned_users))
+            conditions.append(f"bj.user_key IN ({placeholders})")
+            params.extend(cleaned_users)
+
+        if target_day:
+            conditions.append("bj.target_day = %s")
+            params.append(_parse_date(target_day))
+
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+
+        sql += """
+            ORDER BY
+                bj.user_key ASC,
+                bj.target_day DESC,
+                bj.booking_run_at ASC,
+                bj.created_at DESC,
+                bj.job_id DESC
+        """
+
+        rows = self._fetchall(sql, tuple(params))
+        for row in rows:
+            if row.get("payload_json"):
+                try:
+                    row["payload"] = json.loads(row["payload_json"])
+                except Exception:
+                    row["payload"] = {}
+            else:
+                row["payload"] = {}
+
+        return [self._normalize_booking_job_row(row) for row in rows]
 
     def list_booked_slots_for_admin(
         self,

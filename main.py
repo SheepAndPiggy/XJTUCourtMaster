@@ -1012,7 +1012,7 @@ def create_app() -> Flask:
     @app.get("/admin/booked-slots")
     @admin_required
     def admin_booked_slots():
-        # 仅从本地数据库读取 user_order_sync；不在该页面触发任何网络同步。
+        # 仅从本地数据库读取 user_order_sync 与 booking_job；不在该页面触发任何网络同步。
         user_options = g.db.list_users_with_booked_slot_summary()
         user_map = {str(row.get("username") or ""): row for row in user_options}
 
@@ -1029,10 +1029,15 @@ def create_app() -> Flask:
             if username and username in user_map and username not in selected_users:
                 selected_users.append(username)
 
-        rows = []
+        booked_rows = []
+        task_rows = []
         grouped_rows = []
         if selected_users:
-            rows = g.db.list_booked_slots_for_admin(
+            booked_rows = g.db.list_booked_slots_for_admin(
+                user_keys=selected_users,
+                target_day=selected_day,
+            )
+            task_rows = g.db.list_booking_jobs_for_admin(
                 user_keys=selected_users,
                 target_day=selected_day,
             )
@@ -1040,22 +1045,40 @@ def create_app() -> Flask:
                 username: {
                     "username": username,
                     "note": (user_map.get(username) or {}).get("user_note") or "",
-                    "rows": [],
-                    "count": 0,
+                    "booked_rows": [],
+                    "task_rows": [],
+                    "booked_count": 0,
+                    "task_count": 0,
                 }
                 for username in selected_users
             }
-            for row in rows:
+            for row in booked_rows:
                 username = str(row.get("user_key") or "")
                 if username not in grouped_map:
                     grouped_map[username] = {
                         "username": username,
                         "note": row.get("user_note") or "",
-                        "rows": [],
-                        "count": 0,
+                        "booked_rows": [],
+                        "task_rows": [],
+                        "booked_count": 0,
+                        "task_count": 0,
                     }
-                grouped_map[username]["rows"].append(row)
-                grouped_map[username]["count"] += 1
+                grouped_map[username]["booked_rows"].append(row)
+                grouped_map[username]["booked_count"] += 1
+
+            for row in task_rows:
+                username = str(row.get("user_key") or "")
+                if username not in grouped_map:
+                    grouped_map[username] = {
+                        "username": username,
+                        "note": row.get("user_note") or "",
+                        "booked_rows": [],
+                        "task_rows": [],
+                        "booked_count": 0,
+                        "task_count": 0,
+                    }
+                grouped_map[username]["task_rows"].append(row)
+                grouped_map[username]["task_count"] += 1
 
             grouped_rows = [grouped_map[username] for username in selected_users]
 
@@ -1066,7 +1089,8 @@ def create_app() -> Flask:
             selected_day=selected_day,
             grouped_rows=grouped_rows,
             has_query=bool(selected_users),
-            total_count=len(rows),
+            total_count=len(booked_rows),
+            total_task_count=len(task_rows),
         )
 
     @app.get("/logout")

@@ -5,7 +5,7 @@
   <div>
     <div class="small text-uppercase text-secondary mb-2">Admin Console</div>
     <h1 class="h3 fw-bold mb-2">成员场次汇总</h1>
-    <p class="text-secondary mb-0">按日期查看指定成员的场次记录。页面支持全选、反选和快速查看详情，适合作为管理员本地数据库汇总页。</p>
+    <p class="text-secondary mb-0">按目标日期查看指定成员的成功场次和预约任务。页面支持全选、反选和快速查看详情，适合作为管理员本地数据库汇总页。</p>
   </div>
   <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_dashboard') }}">返回管理员面板</a>
 </div>
@@ -15,7 +15,7 @@
     <div class="col-lg-3">
       <label class="form-label fw-semibold">指定日期</label>
       <input class="form-control" type="date" name="day" value="{{ selected_day }}">
-      <div class="form-text">仅查询这一天的本地数据库场次记录。</div>
+      <div class="form-text">按场次日期与任务目标日期查询，不按任务创建日期查询。</div>
     </div>
 
     <div class="col-lg-9">
@@ -29,7 +29,7 @@
       </div>
 
       <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-        <div class="small text-secondary">会同时展示用户名、备注和记录数，方便辨认身份。</div>
+        <div class="small text-secondary">会同时展示用户名、备注、成功场次数和任务数，方便辨认身份。</div>
         <div class="small">
           已选成员：<strong id="selectedUsersCount">{{ selected_users|length }}</strong> 人
         </div>
@@ -51,15 +51,17 @@
             </div>
             <div class="small text-secondary d-grid gap-1">
               <div><span class="fw-semibold text-dark">备注：</span>{{ row.user_note or '—' }}</div>
-              <div><span class="fw-semibold text-dark">记录数：</span>{{ row.booked_count }} 条</div>
-              <div><span class="fw-semibold text-dark">最近日期：</span>{{ row.last_target_day or '—' }}</div>
+              <div><span class="fw-semibold text-dark">成功场次：</span>{{ row.booked_count }} 条</div>
+              <div><span class="fw-semibold text-dark">任务数：</span>{{ row.task_count or 0 }} 条</div>
+              <div><span class="fw-semibold text-dark">最近场次日期：</span>{{ row.last_target_day or '—' }}</div>
+              <div><span class="fw-semibold text-dark">最近任务目标：</span>{{ row.latest_task_target_day or '—' }}</div>
             </div>
           </label>
         </div>
         {% endfor %}
       </div>
       {% else %}
-      <div class="empty-panel">当前还没有可供汇总的成员场次记录。</div>
+      <div class="empty-panel">当前还没有可供汇总的成员场次或任务记录。</div>
       {% endif %}
     </div>
   </div>
@@ -75,7 +77,8 @@
   <div class="text-secondary">
     查询日期：<strong>{{ selected_day }}</strong>；
     已选成员 <strong>{{ selected_users|length }}</strong> 人；
-    共找到 <strong>{{ total_count }}</strong> 条记录。
+    成功场次 <strong>{{ total_count }}</strong> 条；
+    目标日期任务 <strong>{{ total_task_count or 0 }}</strong> 条。
   </div>
 </div>
 
@@ -86,10 +89,17 @@
         <div class="h5 mb-1">{{ group.username }}</div>
         <div class="text-secondary small">备注：{{ group.note or '—' }}</div>
       </div>
-      <span class="badge text-bg-dark">共 {{ group.rows|length }} 条</span>
+      <div class="d-flex gap-2 flex-wrap">
+        <span class="badge text-bg-dark">成功场次 {{ group.booked_rows|length }} 条</span>
+        <span class="badge text-bg-primary">目标任务 {{ group.task_rows|length }} 条</span>
+      </div>
     </div>
 
-    {% if group.rows %}
+    <div class="d-flex align-items-center justify-content-between mb-2 flex-wrap gap-2">
+      <div class="fw-semibold">成功场次</div>
+      <div class="small text-secondary">来自订单同步表，表示已经成功预定的场次。</div>
+    </div>
+    {% if group.booked_rows %}
     <div class="table-responsive">
       <table class="table align-middle mb-0">
         <thead>
@@ -106,7 +116,7 @@
           </tr>
         </thead>
         <tbody>
-          {% for row in group.rows %}
+          {% for row in group.booked_rows %}
           <tr>
             <td>{{ row.target_day or '-' }}</td>
             <td>{{ row.service_name or row.venue_name or row.venue_id or row.service_id or '-' }}</td>
@@ -141,6 +151,66 @@
     {% else %}
     <div class="empty-panel">该成员在 {{ selected_day }} 没有场次记录。</div>
     {% endif %}
+
+    <hr class="my-4">
+
+    <div class="d-flex align-items-center justify-content-between mb-2 flex-wrap gap-2">
+      <div class="fw-semibold">目标日期任务</div>
+      <div class="small text-secondary">来自预约任务表，日期筛选使用任务目标日期。</div>
+    </div>
+    {% if group.task_rows %}
+    <div class="table-responsive">
+      <table class="table align-middle mb-0">
+        <thead>
+          <tr>
+            <th>任务ID</th>
+            <th>场馆</th>
+            <th>时间段</th>
+            <th>场地策略</th>
+            <th>竞争模式</th>
+            <th>状态</th>
+            <th>抢场时间</th>
+            <th>最近信息</th>
+            <th class="text-end">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in group.task_rows %}
+          {% set payload = row.payload or {} %}
+          <tr>
+            <td><code>#{{ row.id or row.job_id }}</code></td>
+            <td>{{ row.venue_name or row.venue_id or '-' }}</td>
+            <td>{{ row.time_no or '-' }}</td>
+            <td>
+              {% if row.display_name or row.field_id %}
+                {{ row.display_name or row.field_id }}
+              {% elif payload.get('field_priority') %}
+                候选队列：{{ payload.get('field_priority') }}
+              {% else %}
+                自动匹配
+              {% endif %}
+            </td>
+            <td>
+              {% if (payload.get('parallel_submitters') or 1)|int > 1 %}
+                <span class="badge text-bg-danger">极强竞争 {{ payload.get('parallel_submitters') }} 路</span>
+              {% else %}
+                <span class="badge text-bg-light border">普通</span>
+              {% endif %}
+            </td>
+            <td><span class="badge text-bg-light border">{{ row.status or row.status_raw or '-' }}</span></td>
+            <td>{{ row.booking_run_at or '-' }}</td>
+            <td class="task-message-cell">{{ row.last_message or row.note or '—' }}</td>
+            <td class="text-end">
+              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id or row.job_id) }}">查看任务</a>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty-panel">该成员在 {{ selected_day }} 没有目标日期任务。</div>
+    {% endif %}
   </div>
   {% endfor %}
 {% else %}
@@ -156,6 +226,12 @@
     transform: translateY(-1px);
     box-shadow: 0 .5rem 1rem rgba(0,0,0,.08) !important;
     border-color: rgba(13, 110, 253, .28) !important;
+  }
+  .task-message-cell {
+    max-width: 18rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>
 
