@@ -14,7 +14,7 @@ from email.utils import parsedate_to_datetime
 from http.cookiejar import Cookie
 from json import JSONDecodeError
 from threading import Lock, RLock
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import requests
 from requests import RequestException
@@ -1462,6 +1462,7 @@ class UserSessionManager:
         do_jump=True,
         captcha_bundle: Optional[CaptchaBundle] = None,
         session_override: Optional[UserSession] = None,
+        pay_timeout: Optional[Tuple[float, float]] = None,
     ):
         session = session_override or self.get(user_key, validate=False)
         if session is None:
@@ -1538,6 +1539,11 @@ class UserSessionManager:
             "Accept": "*/*",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         }
+        connect_timeout = PAY_CONNECT_TIMEOUT
+        read_timeout = PAY_READ_TIMEOUT
+        if pay_timeout is not None:
+            connect_timeout = max(0.05, float(pay_timeout[0]))
+            read_timeout = max(0.05, float(pay_timeout[1]))
 
         try:
             t0 = time.perf_counter()
@@ -1557,7 +1563,7 @@ class UserSessionManager:
                     Urls.PAY_URL,
                     data=data,
                     headers=headers,
-                    timeout=(PAY_CONNECT_TIMEOUT, PAY_READ_TIMEOUT),
+                    timeout=(connect_timeout, read_timeout),
                 )
             finally:
                 if old_retries is not None:
@@ -1569,7 +1575,7 @@ class UserSessionManager:
                 f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
                 f"message[未知网络请求问题] "
                 f"submit_elapsed={submit_elapsed:.3f}s, "
-                f"timeout=({PAY_CONNECT_TIMEOUT:.3f}s,{PAY_READ_TIMEOUT:.3f}s), "
+                f"timeout=({connect_timeout:.3f}s,{read_timeout:.3f}s), "
                 f"error[{type(exc).__name__}: {exc}]"
             )
             return None

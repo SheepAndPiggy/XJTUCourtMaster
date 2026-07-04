@@ -3987,6 +3987,27 @@ class LegacyBookingBridge:
             def _server_now() -> datetime:
                 return datetime.now(tz)
 
+            def _pay_timeout_for(now_dt: datetime) -> Tuple[Tuple[float, float], str]:
+                open_delta = (now_dt - open_dt).total_seconds()
+                if -3.0 <= open_delta <= 3.0:
+                    return (0.2, 0.2), "hot_0_2"
+                if -5.0 <= open_delta < -3.0:
+                    return (0.5, 0.5), "steady_0_5"
+                return (0.5, 0.5), "tail_0_5"
+
+            def _is_aggressive_timeout_window(now_dt: datetime) -> bool:
+                open_delta = (now_dt - open_dt).total_seconds()
+                return -3.0 <= open_delta <= 3.0
+
+            def _next_submit_retry_wait(now_dt: datetime) -> float:
+                if _is_aggressive_timeout_window(now_dt):
+                    return random.uniform(0.03, 0.05)
+                return self._next_booking_wait_seconds(
+                    now_dt,
+                    open_dt,
+                    profile=strategy_profile,
+                )
+
             def _update_runtime_snapshot(**extra: Any) -> None:
                 snapshot = {
                     "active": True,
@@ -4066,7 +4087,6 @@ class LegacyBookingBridge:
             next_captcha_prefill_retry_at: Optional[datetime] = None
             first_submit_logged = False
             attempt_lock = threading.Lock()
-            captcha_fill_lock = threading.Lock()
             captcha_realtime_refill_enabled = bool(
                 _cfg(self.config, "CAPTCHA_REALTIME_REFILL_ENABLED", True)
             )
@@ -4095,8 +4115,14 @@ class LegacyBookingBridge:
                 parallel_submitters,
                 int(_cfg(self.config, "CAPTCHA_REALTIME_REFILL_BATCH_SIZE", 3)),
             )
+            captcha_realtime_refill_threads = max(
+                1, int(_cfg(self.config, "CAPTCHA_REALTIME_REFILL_THREADS", 2))
+            )
+            captcha_fill_semaphore = threading.BoundedSemaphore(
+                captcha_realtime_refill_threads
+            )
             captcha_refill_stop_event = threading.Event()
-            captcha_refill_thread: Optional[threading.Thread] = None
+            captcha_refill_threads: List[threading.Thread] = []
             captcha_refill_start_lock = threading.Lock()
 
             candidate_fields = self._load_target_fields_from_db(
@@ -4126,7 +4152,7 @@ class LegacyBookingBridge:
                     if high_watermark is None
                     else max(low, int(high_watermark))
                 )
-                fill_lock_acquired = captcha_fill_lock.acquire(
+                fill_lock_acquired = captcha_fill_semaphore.acquire(
                     blocking=not skip_if_busy
                 )
                 if not fill_lock_acquired:
@@ -4196,12 +4222,13 @@ class LegacyBookingBridge:
                     )
                     return None
                 finally:
-                    captcha_fill_lock.release()
+                    captcha_fill_semaphore.release()
 
-            def _realtime_captcha_refill_worker() -> None:
+            def _realtime_captcha_refill_worker(worker_id: int) -> None:
                 logger.info(
                     "🧩验证码池实时补充线程启动："
                     f"job_id={booking_job_id}, user={user_key}, "
+                    f"worker_id={worker_id}/{captcha_realtime_refill_threads}, "
                     f"trigger_low={captcha_realtime_refill_low_target}, "
                     f"hard_low={captcha_low_target}, high={captcha_high_target}, "
                     f"batch_size={captcha_realtime_refill_batch_size}, "
@@ -4221,7 +4248,7 @@ class LegacyBookingBridge:
                                 max(refill_low, pool_size + captcha_realtime_refill_batch_size),
                             )
                             _fill_captcha_pool_for_booking(
-                                "realtime_captcha_refill",
+                                f"realtime_captcha_refill#{worker_id}",
                                 low_watermark=refill_low,
                                 high_watermark=refill_high,
                                 skip_if_busy=True,
@@ -4237,32 +4264,37 @@ class LegacyBookingBridge:
 
                 logger.info(
                     "🧩验证码池实时补充线程停止："
-                    f"job_id={booking_job_id}, user={user_key}"
+                    f"job_id={booking_job_id}, user={user_key}, "
+                    f"worker_id={worker_id}/{captcha_realtime_refill_threads}"
                 )
 
             def _start_realtime_captcha_refill() -> None:
-                nonlocal captcha_refill_thread
                 if not captcha_realtime_refill_enabled:
                     return
                 with captcha_refill_start_lock:
-                    if (
-                        captcha_refill_thread is not None
-                        and captcha_refill_thread.is_alive()
-                    ):
+                    captcha_refill_threads[:] = [
+                        thread for thread in captcha_refill_threads if thread.is_alive()
+                    ]
+                    if len(captcha_refill_threads) >= captcha_realtime_refill_threads:
                         return
                     captcha_refill_stop_event.clear()
-                    captcha_refill_thread = threading.Thread(
-                        target=_realtime_captcha_refill_worker,
-                        name=f"booking-{booking_job_id}-captcha-refill",
-                        daemon=True,
-                    )
-                    captcha_refill_thread.start()
+                    while len(captcha_refill_threads) < captcha_realtime_refill_threads:
+                        worker_id = len(captcha_refill_threads) + 1
+                        thread = threading.Thread(
+                            target=_realtime_captcha_refill_worker,
+                            args=(worker_id,),
+                            name=f"booking-{booking_job_id}-captcha-refill-{worker_id}",
+                            daemon=True,
+                        )
+                        captcha_refill_threads.append(thread)
+                        thread.start()
 
             def _stop_realtime_captcha_refill() -> None:
                 captcha_refill_stop_event.set()
-                thread = captcha_refill_thread
-                if thread is not None and thread.is_alive():
-                    thread.join(timeout=1.0)
+                for thread in list(captcha_refill_threads):
+                    if thread.is_alive():
+                        thread.join(timeout=1.0)
+                captcha_refill_threads.clear()
 
             def _finish_booking(final: Dict[str, Any]) -> Dict[str, Any]:
                 _stop_realtime_captcha_refill()
@@ -4285,6 +4317,7 @@ class LegacyBookingBridge:
                 captcha_realtime_refill_trigger_ratio=captcha_realtime_refill_trigger_ratio,
                 captcha_realtime_refill_low_target=captcha_realtime_refill_low_target,
                 captcha_realtime_refill_batch_size=captcha_realtime_refill_batch_size,
+                captcha_realtime_refill_threads=captcha_realtime_refill_threads,
             )
             logger.info(
                 "⏱️抢场提前提交窗口："
@@ -4299,6 +4332,7 @@ class LegacyBookingBridge:
                 f"captcha_realtime_refill_interval={captcha_realtime_refill_interval:.3f}, "
                 f"captcha_realtime_refill_low_target={captcha_realtime_refill_low_target}, "
                 f"captcha_realtime_refill_batch_size={captcha_realtime_refill_batch_size}, "
+                f"captcha_realtime_refill_threads={captcha_realtime_refill_threads}, "
                 f"time_control=local_clock, time_sep={time_sep:.3f}, "
                 f"immediate_simulated_open={bool(immediate)}"
             )
@@ -4318,6 +4352,7 @@ class LegacyBookingBridge:
                     f"trigger_low={captcha_realtime_refill_low_target}, "
                     f"high={captcha_high_target}, "
                     f"batch_size={captcha_realtime_refill_batch_size}, "
+                    f"threads={captcha_realtime_refill_threads}, "
                     "submit_thread_wait=False"
                 )
 
@@ -4499,6 +4534,7 @@ class LegacyBookingBridge:
                         return
 
                     submit_now_dt = _server_now()
+                    pay_timeout, pay_timeout_stage = _pay_timeout_for(submit_now_dt)
                     pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
                     pool_after_size = _safe_int(
                         (pool_after_acquire or {}).get("pool_size"), 0
@@ -4518,7 +4554,9 @@ class LegacyBookingBridge:
                                 f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
                                 f"captcha_age={captcha_age_seconds:.3f}s, "
                                 f"pool_after_acquire={pool_after_size}, "
-                                f"parallel_submitters={parallel_submitters}, lane={lane_id}"
+                                f"parallel_submitters={parallel_submitters}, lane={lane_id}, "
+                                f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
+                                f"pay_timeout_stage={pay_timeout_stage}"
                             )
                             first_submit_logged = True
                         attempt += 1
@@ -4535,6 +4573,8 @@ class LegacyBookingBridge:
                         captcha_pool_after_acquire=pool_after_acquire,
                         parallel_submitters=parallel_submitters,
                         lane_id=lane_id,
+                        pay_timeout=pay_timeout,
+                        pay_timeout_stage=pay_timeout_stage,
                     )
 
                     logger.info(
@@ -4546,7 +4586,9 @@ class LegacyBookingBridge:
                         f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
                         f"field_id={target_field.field_id}, stock_id={stock_id}, "
                         f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
-                        f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}"
+                        f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}, "
+                        f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
+                        f"pay_timeout_stage={pay_timeout_stage}"
                     )
 
                     logger.info(
@@ -4554,6 +4596,8 @@ class LegacyBookingBridge:
                         f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
                         f"field_id={target_field.field_id}, stock_id={stock_id}, "
                         f"lane={lane_id}/{parallel_submitters}, "
+                        f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
+                        f"pay_timeout_stage={pay_timeout_stage}, "
                         "captcha_source=prefetched, slot_source=database_cache"
                     )
 
@@ -4579,6 +4623,7 @@ class LegacyBookingBridge:
                         do_jump=False,
                         captcha_bundle=bundle,
                         session_override=session_override,
+                        pay_timeout=pay_timeout,
                     )
                     lane_result = self._normalize_booking_result(raw)
                     lane_message = self._result_message(lane_result)
@@ -4748,7 +4793,9 @@ class LegacyBookingBridge:
                     result_counters["before_open_rejected"] += 1
                     now_for_wait = _server_now()
                     seconds_to_open = (open_dt - now_for_wait).total_seconds()
-                    if seconds_to_open > 0.25:
+                    if _is_aggressive_timeout_window(now_for_wait):
+                        wait_seconds = random.uniform(0.03, 0.05)
+                    elif seconds_to_open > 0.25:
                         target_margin = max(0.15, early_submit_seconds * 0.35)
                         wait_seconds = min(
                             max(seconds_to_open - target_margin, 0.08),
@@ -4822,11 +4869,7 @@ class LegacyBookingBridge:
                         last_result_message="<none>",
                     )
                     _time.sleep(
-                        self._next_booking_wait_seconds(
-                            _server_now(),
-                            open_dt,
-                            profile=strategy_profile,
-                        )
+                        _next_submit_retry_wait(_server_now())
                     )
                     continue
 
@@ -4848,11 +4891,7 @@ class LegacyBookingBridge:
                     unknown_retry_count=dict(unknown_retry_count),
                 )
                 _time.sleep(
-                    self._next_booking_wait_seconds(
-                        _server_now(),
-                        open_dt,
-                        profile=strategy_profile,
-                    )
+                    _next_submit_retry_wait(_server_now())
                 )
 
 
