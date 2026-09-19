@@ -169,9 +169,12 @@ class CaptchaLoader:
         _, _, sl = cv2.split(s_hsv)
         mask = sl > 10
         coords = np.column_stack(np.where(mask))
-        y_min, x_min = coords.min(axis=0)
-        y_max, x_max = coords.max(axis=0)
-        sl = sl[y_min : y_max + 1, x_min : x_max + 1]
+        if coords.shape[0] > 0:
+            y_min, x_min = coords.min(axis=0)
+            y_max, x_max = coords.max(axis=0)
+            sl = sl[y_min : y_max + 1, x_min : x_max + 1]
+        # 滑块图全空白（如纯色/全透明）时不裁剪，直接用整张滑块匹配，
+        # 避免 np.min/np.max 在空数组上抛错导致验证码识别崩溃。
 
         bg = cls.features(bg)
         sl = cls.features(sl)

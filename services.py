@@ -371,6 +371,7 @@ def build_booking_strategy_profile(
 class Database:
     def __init__(self, config: Dict[str, Any]):
         self.config = dict(config)
+        self._conn_lock = threading.Lock()
         self.conn = self._connect()
 
     def _connect(self):
@@ -386,20 +387,28 @@ class Database:
         )
 
     def _ensure_conn(self) -> None:
-        try:
-            self.conn.ping(reconnect=True)
-        except Exception:
+        """保证连接可用；重建时加锁，避免多线程并发 ping 失败后重复 _connect()
+        导致旧连接泄漏、self.conn 被乱序覆盖。"""
+        with self._conn_lock:
+            try:
+                self.conn.ping(reconnect=True)
+                return
+            except Exception:
+                pass
+            old = self.conn
+            self.conn = self._connect()
+            if old is not None and old is not self.conn:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._conn_lock:
             try:
                 self.conn.close()
             except Exception:
                 pass
-            self.conn = self._connect()
-
-    def close(self) -> None:
-        try:
-            self.conn.close()
-        except Exception:
-            pass
 
     def _fetchone(
         self, sql: str, params: Sequence[Any] | None = None
@@ -1732,6 +1741,20 @@ class Database:
             (status, message, job_id),
         )
 
+    def heartbeat_booking_job(self, job_id: int, message: str = "") -> None:
+        """热抢阶段心跳：只刷新 updated_at，不改变 status，防止主调度器把
+        仍在正常抢场（长时间重试/换候选/重登）的任务误判为卡死而标记 FAILED。
+        仅在 status 仍为 BOOKING 时生效，避免把已结束任务重新“救活”。"""
+        self._execute(
+            """
+            UPDATE booking_job
+            SET updated_at = CURRENT_TIMESTAMP,
+                last_message = IF(%s = '', last_message, %s)
+            WHERE job_id = %s AND status = 'BOOKING'
+            """,
+            (message, message, job_id),
+        )
+
     def count_venues(self) -> int:
         row = self._fetchone("SELECT COUNT(*) AS c FROM venue")
         return int((row or {}).get("c") or 0)
@@ -2898,6 +2921,9 @@ class LegacyBookingBridge:
         with self._bind_lock:
             self.config = dict(config)
 
+    _RUNTIME_SNAPSHOT_MAX_ENTRIES = 200
+    _RUNTIME_SNAPSHOT_TTL_SECONDS = 900.0  # 15 分钟
+
     def _set_runtime_snapshot(
         self, job_id: Optional[int], snapshot: Optional[Dict[str, Any]]
     ) -> None:
@@ -2914,6 +2940,39 @@ class LegacyBookingBridge:
                 ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
             ).isoformat()
             self._runtime_snapshots[int(job_id)] = merged
+            self._prune_runtime_snapshots()
+
+    def _prune_runtime_snapshots(self) -> None:
+        """内存有界：清理已结束(active=False)超过 TTL 的快照，并限制总条目数，
+        防止长期运行后字典无限增长导致内存泄漏。"""
+        now = datetime.now(
+            ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+        )
+        # _parse_dt 解析为 naive datetime，这里同样用 naive 比较
+        stale_before = now.replace(tzinfo=None) - timedelta(
+            seconds=self._RUNTIME_SNAPSHOT_TTL_SECONDS
+        )
+        try:
+            to_drop: List[int] = []
+            for job_id, snap in self._runtime_snapshots.items():
+                updated = snap.get("updated_at")
+                if updated and not snap.get("active"):
+                    parsed = _parse_dt(updated)
+                    if parsed is None or parsed < stale_before:
+                        to_drop.append(job_id)
+            for job_id in to_drop:
+                self._runtime_snapshots.pop(job_id, None)
+        except Exception:
+            pass
+        # 兜底：只保留最近写入的 MAX_ENTRIES 条
+        if len(self._runtime_snapshots) > self._RUNTIME_SNAPSHOT_MAX_ENTRIES:
+            ordered = sorted(
+                self._runtime_snapshots.items(),
+                key=lambda kv: str((kv[1] or {}).get("updated_at") or ""),
+                reverse=True,
+            )
+            for job_id, _ in ordered[self._RUNTIME_SNAPSHOT_MAX_ENTRIES:]:
+                self._runtime_snapshots.pop(job_id, None)
 
     def get_runtime_snapshot(
         self, *, job_id: Optional[int] = None, user_key: str = ""
@@ -4303,6 +4362,13 @@ class LegacyBookingBridge:
 
             def _finish_booking(final: Dict[str, Any]) -> Dict[str, Any]:
                 _stop_realtime_captcha_refill()
+                nonlocal heartbeat_db
+                if heartbeat_db is not None:
+                    try:
+                        heartbeat_db.close()
+                    except Exception:
+                        pass
+                    heartbeat_db = None
                 return final
 
             _update_runtime_snapshot(
@@ -4361,430 +4427,560 @@ class LegacyBookingBridge:
                     "submit_thread_wait=False"
                 )
 
-            while True:
-                now_dt = _server_now()
+            heartbeat_interval = max(
+                10.0, float(_cfg(self.config, "BOOKING_HEARTBEAT_SECONDS", 20.0))
+            )
+            last_heartbeat_at: Optional[datetime] = None
+            heartbeat_db: Optional[Database] = None
 
-                if now_dt < start_dt:
-                    import time as _time
-
-                    _update_runtime_snapshot(
-                        stage="waiting_open_window", attempt=attempt
-                    )
-                    _time.sleep(min((start_dt - now_dt).total_seconds(), 1.0))
-                    continue
-
+            def _booking_heartbeat() -> None:
+                """热抢心跳：长时间重试/换候选/重登期间保持 updated_at 新鲜，
+                避免主调度器把仍在正常工作的任务误判为卡死。
+                惰性打开一个连接并在整个抢场期间复用，结束时关闭。"""
+                nonlocal last_heartbeat_at, heartbeat_db
+                now = _server_now()
                 if (
-                    not captcha_prefill_done
-                    and now_dt >= captcha_prefill_dt
-                    and (
-                        next_captcha_prefill_retry_at is None
-                        or now_dt >= next_captcha_prefill_retry_at
+                    booking_job_id is None
+                    or (
+                        last_heartbeat_at is not None
+                        and (now - last_heartbeat_at).total_seconds()
+                        < heartbeat_interval
                     )
                 ):
-                    captcha_prefill_attempts += 1
-                    snapshot = _fill_captcha_pool_for_booking(
-                        "prefilling_captcha_pool"
-                    )
-                    pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
-                    captcha_prefill_done = pool_size >= captcha_low_target
-                    if not captcha_prefill_done:
-                        next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
-                        if captcha_prefill_attempts >= 3:
-                            captcha_prefill_done = True
-                    _start_realtime_captcha_refill()
-
-                if now_dt > end_dt:
-                    status, message = self._booking_status_from_result(last_result)
-                    if last_result is None:
-                        status, message = "FAILED", "抢场窗口结束，未获得有效结果"
-
-                    final = {
-                        "ok": status == "SUCCESS",
-                        "status": status,
-                        "message": message,
-                        "result": asdict(last_result) if last_result else None,
-                        "attempts": attempt,
-                        "time_sep": time_sep,
-                        "immediate": immediate,
-                        "strategy_profile": strategy_profile.to_dict(),
-                        "attempt_counters": dict(result_counters),
-                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
-                    }
-                    if selected_field_info:
-                        final["selected_field"] = selected_field_info
-                    self._set_runtime_snapshot(
+                    return
+                last_heartbeat_at = now
+                try:
+                    if heartbeat_db is None:
+                        heartbeat_db = Database(self.config)
+                    heartbeat_db.heartbeat_booking_job(
                         booking_job_id,
-                        {
-                            "active": False,
-                            "stage": "finished",
-                            "attempt": attempt,
+                        f"抢场进行中 attempt={attempt}",
+                    )
+                except Exception:
+                    logger.warning(
+                        f"⚠️心跳写入失败（忽略，不影响抢场）：job_id={booking_job_id}"
+                    )
+
+            try:
+                while True:
+                    now_dt = _server_now()
+                    _booking_heartbeat()
+    
+                    if now_dt < start_dt:
+                        import time as _time
+    
+                        _update_runtime_snapshot(
+                            stage="waiting_open_window", attempt=attempt
+                        )
+                        _time.sleep(min((start_dt - now_dt).total_seconds(), 1.0))
+                        continue
+    
+                    if (
+                        not captcha_prefill_done
+                        and now_dt >= captcha_prefill_dt
+                        and (
+                            next_captcha_prefill_retry_at is None
+                            or now_dt >= next_captcha_prefill_retry_at
+                        )
+                    ):
+                        captcha_prefill_attempts += 1
+                        snapshot = _fill_captcha_pool_for_booking(
+                            "prefilling_captcha_pool"
+                        )
+                        pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                        captcha_prefill_done = pool_size >= captcha_low_target
+                        if not captcha_prefill_done:
+                            next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
+                            if captcha_prefill_attempts >= 3:
+                                captcha_prefill_done = True
+                        _start_realtime_captcha_refill()
+    
+                    if now_dt > end_dt:
+                        status, message = self._booking_status_from_result(last_result)
+                        if last_result is None:
+                            status, message = "FAILED", "抢场窗口结束，未获得有效结果"
+    
+                        final = {
+                            "ok": status == "SUCCESS",
                             "status": status,
                             "message": message,
-                            "selected_field": selected_field_info,
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
-                                user_key
-                            ),
+                            "result": asdict(last_result) if last_result else None,
+                            "attempts": attempt,
+                            "time_sep": time_sep,
+                            "immediate": immediate,
                             "strategy_profile": strategy_profile.to_dict(),
-                        },
-                    )
-                    return _finish_booking(final)
-
-                if not candidate_fields:
-                    result_counters["missing_cached_candidates"] += 1
-                    message = (
-                        "数据库缓存中的候选场次已全部尝试完毕，抢场阶段不会联网刷新场次"
-                        if excluded_stock_ids
-                        else "数据库缓存中没有匹配的候选场次，抢场阶段不会联网拉取场次"
-                    )
-                    final = {
-                        "ok": False,
-                        "status": "FAILED",
-                        "message": message,
-                        "result": asdict(last_result) if last_result else None,
-                        "attempts": attempt,
-                        "time_sep": time_sep,
-                        "immediate": immediate,
-                        "strategy_profile": strategy_profile.to_dict(),
-                        "attempt_counters": dict(result_counters),
-                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
-                    }
-                    logger.warning(
-                        f"⚠️{message}：job_id={booking_job_id}, user={user_key}, "
-                        f"court_id={court_id}, target_day={target_day.isoformat()}, "
-                        f"time_no={payload.get('time_no')}, excluded_stock_count={len(excluded_stock_ids)}"
-                    )
-                    _update_runtime_snapshot(
-                        stage="failed",
-                        attempt=attempt,
-                        active=False,
-                        status="FAILED",
-                        message=message,
-                        excluded_stock_count=len(excluded_stock_ids),
-                        candidate_queue_size=0,
-                    )
-                    return _finish_booking(final)
-
-                if now_dt < submit_start_dt:
-                    import time as _time
-
-                    _update_runtime_snapshot(
-                        stage="waiting_submit_window",
-                        attempt=attempt,
-                        candidate_queue_size=len(candidate_fields),
-                        excluded_stock_count=len(excluded_stock_ids),
-                    )
-                    _time.sleep(
-                        min(
-                            max((submit_start_dt - now_dt).total_seconds(), 0.05),
-                            0.25,
+                            "attempt_counters": dict(result_counters),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                        }
+                        if selected_field_info:
+                            final["selected_field"] = selected_field_info
+                        self._set_runtime_snapshot(
+                            booking_job_id,
+                            {
+                                "active": False,
+                                "stage": "finished",
+                                "attempt": attempt,
+                                "status": status,
+                                "message": message,
+                                "selected_field": selected_field_info,
+                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                    user_key
+                                ),
+                                "strategy_profile": strategy_profile.to_dict(),
+                            },
                         )
-                    )
-                    continue
-
-                target_field = candidate_fields[0]
-                stock_id = self._field_stock_id(target_field)
-                if stock_id is None:
-                    candidate_fields.pop(0)
-                    continue
-
-                selected_field_info = {
-                    "field_id": target_field.field_id,
-                    "display_name": target_field.display_name,
-                    "code_name": target_field.code_name,
-                    "num": target_field.num,
-                    "stock_id": stock_id,
-                }
-
-                _start_realtime_captcha_refill()
-
-                needed_bundles = max(1, parallel_submitters)
-                pool_before_batch = rt.manager.get_captcha_pool_snapshot(user_key)
-                if _safe_int((pool_before_batch or {}).get("pool_size"), 0) < needed_bundles:
-                    if captcha_realtime_refill_enabled:
+                        return _finish_booking(final)
+    
+                    if not candidate_fields:
+                        result_counters["missing_cached_candidates"] += 1
+                        message = (
+                            "数据库缓存中的候选场次已全部尝试完毕，抢场阶段不会联网刷新场次"
+                            if excluded_stock_ids
+                            else "数据库缓存中没有匹配的候选场次，抢场阶段不会联网拉取场次"
+                        )
+                        final = {
+                            "ok": False,
+                            "status": "FAILED",
+                            "message": message,
+                            "result": asdict(last_result) if last_result else None,
+                            "attempts": attempt,
+                            "time_sep": time_sep,
+                            "immediate": immediate,
+                            "strategy_profile": strategy_profile.to_dict(),
+                            "attempt_counters": dict(result_counters),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                        }
                         logger.warning(
-                            "⚠️提交窗口验证码不足，提交线程不等待补池："
-                            f"job_id={booking_job_id}, user={user_key}, "
-                            f"pool_size={_safe_int((pool_before_batch or {}).get('pool_size'), 0)}, "
-                            f"needed={needed_bundles}, parallel_submitters={parallel_submitters}"
+                            f"⚠️{message}：job_id={booking_job_id}, user={user_key}, "
+                            f"court_id={court_id}, target_day={target_day.isoformat()}, "
+                            f"time_no={payload.get('time_no')}, excluded_stock_count={len(excluded_stock_ids)}"
                         )
-                    else:
-                        _fill_captcha_pool_for_booking(
-                            "submit_batch_captcha_topup",
-                            low_watermark=needed_bundles,
-                            high_watermark=needed_bundles,
+                        _update_runtime_snapshot(
+                            stage="failed",
+                            attempt=attempt,
+                            active=False,
+                            status="FAILED",
+                            message=message,
+                            excluded_stock_count=len(excluded_stock_ids),
+                            candidate_queue_size=0,
                         )
-
-                submit_stop_event = threading.Event()
-                lane_results: List[Dict[str, Any]] = []
-                lane_results_lock = threading.Lock()
-
-                def _submit_lane(lane_id: int) -> None:
-                    nonlocal attempt, first_submit_logged
-                    if submit_stop_event.is_set():
-                        return
-
-                    bundle = rt.manager.acquire_captcha_bundle(
-                        user_key,
-                        max_age_seconds=strategy_profile.captcha_max_age_seconds,
-                    )
-                    if bundle is None:
+                        return _finish_booking(final)
+    
+                    if now_dt < submit_start_dt:
+                        import time as _time
+    
+                        _update_runtime_snapshot(
+                            stage="waiting_submit_window",
+                            attempt=attempt,
+                            candidate_queue_size=len(candidate_fields),
+                            excluded_stock_count=len(excluded_stock_ids),
+                        )
+                        _time.sleep(
+                            min(
+                                max((submit_start_dt - now_dt).total_seconds(), 0.05),
+                                0.25,
+                            )
+                        )
+                        continue
+    
+                    target_field = candidate_fields[0]
+                    stock_id = self._field_stock_id(target_field)
+                    if stock_id is None:
+                        candidate_fields.pop(0)
+                        continue
+    
+                    selected_field_info = {
+                        "field_id": target_field.field_id,
+                        "display_name": target_field.display_name,
+                        "code_name": target_field.code_name,
+                        "num": target_field.num,
+                        "stock_id": stock_id,
+                    }
+    
+                    _start_realtime_captcha_refill()
+    
+                    needed_bundles = max(1, parallel_submitters)
+                    pool_before_batch = rt.manager.get_captcha_pool_snapshot(user_key)
+                    if _safe_int((pool_before_batch or {}).get("pool_size"), 0) < needed_bundles:
+                        if captcha_realtime_refill_enabled:
+                            logger.warning(
+                                "⚠️提交窗口验证码不足，提交线程不等待补池："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"pool_size={_safe_int((pool_before_batch or {}).get('pool_size'), 0)}, "
+                                f"needed={needed_bundles}, parallel_submitters={parallel_submitters}"
+                            )
+                        else:
+                            _fill_captcha_pool_for_booking(
+                                "submit_batch_captcha_topup",
+                                low_watermark=needed_bundles,
+                                high_watermark=needed_bundles,
+                            )
+    
+                    submit_stop_event = threading.Event()
+                    lane_results: List[Dict[str, Any]] = []
+                    lane_results_lock = threading.Lock()
+    
+                    def _submit_lane(lane_id: int) -> None:
+                        nonlocal attempt, first_submit_logged
+                        if submit_stop_event.is_set():
+                            return
+    
+                        bundle = rt.manager.acquire_captcha_bundle(
+                            user_key,
+                            max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                        )
+                        if bundle is None:
+                            with lane_results_lock:
+                                lane_results.append(
+                                    {
+                                        "lane_id": lane_id,
+                                        "result": None,
+                                        "message": "缺少可用预取验证码",
+                                    }
+                                )
+                            return
+    
+                        submit_now_dt = _server_now()
+                        pay_timeout, pay_timeout_stage = _pay_timeout_for(submit_now_dt)
+                        pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
+                        pool_after_size = _safe_int(
+                            (pool_after_acquire or {}).get("pool_size"), 0
+                        )
+                        captcha_age_seconds = (
+                            datetime.now(timezone.utc) - bundle.fetched_at
+                        ).total_seconds()
+                        next_expire_at = (pool_after_acquire or {}).get("next_expire_at")
+    
+                        with attempt_lock:
+                            if not first_submit_logged:
+                                logger.info(
+                                    "⏱️首次提交实际时间："
+                                    f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
+                                    f"planned={submit_start_dt.isoformat()}, "
+                                    f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
+                                    f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                                    f"captcha_age={captcha_age_seconds:.3f}s, "
+                                    f"pool_after_acquire={pool_after_size}, "
+                                    f"parallel_submitters={parallel_submitters}, lane={lane_id}, "
+                                    f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
+                                    f"pay_timeout_stage={pay_timeout_stage}"
+                                )
+                                first_submit_logged = True
+                            attempt += 1
+                            lane_attempt = attempt
+    
+                        _update_runtime_snapshot(
+                            stage="booking",
+                            attempt=lane_attempt,
+                            selected_field=selected_field_info,
+                            candidate_queue_size=len(candidate_fields),
+                            excluded_stock_count=len(excluded_stock_ids),
+                            captcha_bundle_source="prefetched",
+                            captcha_age_seconds=round(captcha_age_seconds, 3),
+                            captcha_pool_after_acquire=pool_after_acquire,
+                            parallel_submitters=parallel_submitters,
+                            lane_id=lane_id,
+                            pay_timeout=pay_timeout,
+                            pay_timeout_stage=pay_timeout_stage,
+                        )
+    
+                        logger.info(
+                            "🔎提交前状态："
+                            f"job_id={booking_job_id}, user={user_key}, attempt={lane_attempt}, "
+                            f"lane={lane_id}/{parallel_submitters}, "
+                            f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
+                            f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
+                            f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                            f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                            f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
+                            f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}, "
+                            f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
+                            f"pay_timeout_stage={pay_timeout_stage}"
+                        )
+    
+                        logger.info(
+                            "🚀提交预约请求："
+                            f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
+                            f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                            f"lane={lane_id}/{parallel_submitters}, "
+                            f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
+                            f"pay_timeout_stage={pay_timeout_stage}, "
+                            "captcha_source=prefetched, slot_source=database_cache"
+                        )
+    
+                        session_override = None
+                        if parallel_submitters > 1:
+                            try:
+                                base_session = rt.manager.get(user_key, validate=False)
+                                if base_session is not None:
+                                    session_override = base_session.__class__.from_state(
+                                        base_session.export_state()
+                                    )
+                            except Exception as exc:
+                                logger.warning(
+                                    "⚠️并发提交克隆会话失败，将回退使用当前会话："
+                                    f"job_id={booking_job_id}, user={user_key}, lane={lane_id}, error={exc}"
+                                )
+    
+                        try:
+                            raw = rt.manager.pay_field(
+                                user_key,
+                                court_id,
+                                target_field.field_id,
+                                stock_id,
+                                do_jump=False,
+                                captcha_bundle=bundle,
+                                session_override=session_override,
+                                pay_timeout=pay_timeout,
+                            )
+                        except Exception as exc:
+                            # 单条 lane 提交异常不得让整个抢场线程崩掉：
+                            # 记录错误、归还验证码，让主循环继续重试/换候选。
+                            logger.exception(
+                                f"❌lane {lane_id} 提交预约异常（验证码已归还）："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"field_id={target_field.field_id}, stock_id={stock_id}, error={exc}"
+                            )
+                            rt.manager.release_captcha_bundle(user_key, bundle)
+                            with lane_results_lock:
+                                lane_results.append(
+                                    {
+                                        "lane_id": lane_id,
+                                        "result": None,
+                                        "message": f"提交异常：{exc}",
+                                        "error": str(exc),
+                                    }
+                                )
+                            return
+                        lane_result = self._normalize_booking_result(raw)
+                        lane_message = self._result_message(lane_result)
+                        if lane_result is None:
+                            # pay_field 返回 (None, '100') 等无结果值时，验证码未被真正消费，
+                            # 归还给池复用，避免热抢窗口内验证码快速耗尽。
+                            rt.manager.release_captcha_bundle(user_key, bundle)
+                        if (
+                            self._is_success_result(lane_result)
+                            or self._is_terminal_result(lane_result)
+                            or self._is_login_expired_result(lane_result)
+                        ):
+                            submit_stop_event.set()
+    
                         with lane_results_lock:
                             lane_results.append(
                                 {
                                     "lane_id": lane_id,
-                                    "result": None,
-                                    "message": "缺少可用预取验证码",
+                                    "result": lane_result,
+                                    "message": lane_message,
                                 }
                             )
-                        return
-
-                    submit_now_dt = _server_now()
-                    pay_timeout, pay_timeout_stage = _pay_timeout_for(submit_now_dt)
-                    pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
-                    pool_after_size = _safe_int(
-                        (pool_after_acquire or {}).get("pool_size"), 0
-                    )
-                    captcha_age_seconds = (
-                        datetime.now(timezone.utc) - bundle.fetched_at
-                    ).total_seconds()
-                    next_expire_at = (pool_after_acquire or {}).get("next_expire_at")
-
-                    with attempt_lock:
-                        if not first_submit_logged:
+    
+                    if parallel_submitters <= 1:
+                        _submit_lane(1)
+                    else:
+                        threads = [
+                            threading.Thread(
+                                target=_submit_lane,
+                                args=(lane_id,),
+                                name=f"booking-{booking_job_id}-lane-{lane_id}",
+                                daemon=True,
+                            )
+                            for lane_id in range(1, parallel_submitters + 1)
+                        ]
+                        for thread in threads:
+                            thread.start()
+                        for thread in threads:
+                            thread.join()
+    
+                    if not lane_results:
+                        result = None
+                    else:
+                        def _lane_result_rank(item: Dict[str, Any]) -> int:
+                            item_result = item.get("result")
+                            if self._is_success_result(item_result):
+                                return 0
+                            if self._is_terminal_result(item_result):
+                                return 1
+                            if self._is_before_booking_window_result(item_result):
+                                return 2
+                            if self._is_login_expired_result(item_result):
+                                return 3
+                            if item_result is not None:
+                                return 4
+                            return 5
+    
+                        lane_results.sort(key=_lane_result_rank)
+                        result = lane_results[0].get("result")
+    
+                        if parallel_submitters > 1:
                             logger.info(
-                                "⏱️首次提交实际时间："
-                                f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
-                                f"planned={submit_start_dt.isoformat()}, "
-                                f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                                f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                                f"captcha_age={captcha_age_seconds:.3f}s, "
-                                f"pool_after_acquire={pool_after_size}, "
-                                f"parallel_submitters={parallel_submitters}, lane={lane_id}, "
-                                f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
-                                f"pay_timeout_stage={pay_timeout_stage}"
+                                "🧵并发提交结果汇总："
+                                f"job_id={booking_job_id}, field_id={target_field.field_id}, "
+                                f"stock_id={stock_id}, parallel_submitters={parallel_submitters}, "
+                                f"results={[{'lane': i.get('lane_id'), 'message': i.get('message')} for i in lane_results]}"
                             )
-                            first_submit_logged = True
-                        attempt += 1
-                        lane_attempt = attempt
-
-                    _update_runtime_snapshot(
-                        stage="booking",
-                        attempt=lane_attempt,
-                        selected_field=selected_field_info,
-                        candidate_queue_size=len(candidate_fields),
-                        excluded_stock_count=len(excluded_stock_ids),
-                        captcha_bundle_source="prefetched",
-                        captcha_age_seconds=round(captcha_age_seconds, 3),
-                        captcha_pool_after_acquire=pool_after_acquire,
-                        parallel_submitters=parallel_submitters,
-                        lane_id=lane_id,
-                        pay_timeout=pay_timeout,
-                        pay_timeout_stage=pay_timeout_stage,
-                    )
-
-                    logger.info(
-                        "🔎提交前状态："
-                        f"job_id={booking_job_id}, user={user_key}, attempt={lane_attempt}, "
-                        f"lane={lane_id}/{parallel_submitters}, "
-                        f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
-                        f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                        f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                        f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                        f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
-                        f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}, "
-                        f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
-                        f"pay_timeout_stage={pay_timeout_stage}"
-                    )
-
-                    logger.info(
-                        "🚀提交预约请求："
-                        f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
-                        f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                        f"lane={lane_id}/{parallel_submitters}, "
-                        f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
-                        f"pay_timeout_stage={pay_timeout_stage}, "
-                        "captcha_source=prefetched, slot_source=database_cache"
-                    )
-
-                    session_override = None
-                    if parallel_submitters > 1:
-                        try:
-                            base_session = rt.manager.get(user_key, validate=False)
-                            if base_session is not None:
-                                session_override = base_session.__class__.from_state(
-                                    base_session.export_state()
-                                )
-                        except Exception as exc:
-                            logger.warning(
-                                "⚠️并发提交克隆会话失败，将回退使用当前会话："
-                                f"job_id={booking_job_id}, user={user_key}, lane={lane_id}, error={exc}"
-                            )
-
-                    raw = rt.manager.pay_field(
-                        user_key,
-                        court_id,
-                        target_field.field_id,
-                        stock_id,
-                        do_jump=False,
-                        captcha_bundle=bundle,
-                        session_override=session_override,
-                        pay_timeout=pay_timeout,
-                    )
-                    lane_result = self._normalize_booking_result(raw)
-                    lane_message = self._result_message(lane_result)
-                    if (
-                        self._is_success_result(lane_result)
-                        or self._is_terminal_result(lane_result)
-                        or self._is_login_expired_result(lane_result)
-                    ):
-                        submit_stop_event.set()
-
-                    with lane_results_lock:
-                        lane_results.append(
-                            {
-                                "lane_id": lane_id,
-                                "result": lane_result,
-                                "message": lane_message,
-                            }
-                        )
-
-                if parallel_submitters <= 1:
-                    _submit_lane(1)
-                else:
-                    threads = [
-                        threading.Thread(
-                            target=_submit_lane,
-                            args=(lane_id,),
-                            name=f"booking-{booking_job_id}-lane-{lane_id}",
-                            daemon=True,
-                        )
-                        for lane_id in range(1, parallel_submitters + 1)
-                    ]
-                    for thread in threads:
-                        thread.start()
-                    for thread in threads:
-                        thread.join()
-
-                if not lane_results:
-                    result = None
-                else:
-                    def _lane_result_rank(item: Dict[str, Any]) -> int:
-                        item_result = item.get("result")
-                        if self._is_success_result(item_result):
-                            return 0
-                        if self._is_terminal_result(item_result):
-                            return 1
-                        if self._is_before_booking_window_result(item_result):
-                            return 2
-                        if self._is_login_expired_result(item_result):
-                            return 3
-                        if item_result is not None:
-                            return 4
-                        return 5
-
-                    lane_results.sort(key=_lane_result_rank)
-                    result = lane_results[0].get("result")
-
-                    if parallel_submitters > 1:
-                        logger.info(
-                            "🧵并发提交结果汇总："
+    
+                    if result is None and lane_results:
+                        logger.warning(
+                            "⚠️本轮提交没有拿到有效预约结果："
                             f"job_id={booking_job_id}, field_id={target_field.field_id}, "
                             f"stock_id={stock_id}, parallel_submitters={parallel_submitters}, "
                             f"results={[{'lane': i.get('lane_id'), 'message': i.get('message')} for i in lane_results]}"
                         )
-
-                if result is None and lane_results:
-                    logger.warning(
-                        "⚠️本轮提交没有拿到有效预约结果："
-                        f"job_id={booking_job_id}, field_id={target_field.field_id}, "
-                        f"stock_id={stock_id}, parallel_submitters={parallel_submitters}, "
-                        f"results={[{'lane': i.get('lane_id'), 'message': i.get('message')} for i in lane_results]}"
-                    )
-
-                last_result = result
-                result_message = self._result_message(result)
-
-                if self._is_login_expired_result(result):
-                    result_counters["login_expired"] += 1
-                    self._clear_booking_app_jump_ready(user_key)
-                    if relogin_done:
-                        final = {
-                            "ok": False,
-                            "status": "FAILED",
-                            "message": "重登并重建预约应用登录态后，仍返回 USERNOTLOGINYET",
-                            "result": asdict(result) if result else None,
-                            "attempts": attempt,
-                            "time_sep": time_sep,
-                            "immediate": immediate,
-                            "strategy_profile": strategy_profile.to_dict(),
-                            "attempt_counters": dict(result_counters),
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
-                                user_key
-                            ),
-                        }
-                        if selected_field_info:
-                            final["selected_field"] = selected_field_info
-                        self._set_runtime_snapshot(
-                            booking_job_id,
-                            {
-                                "active": False,
-                                "stage": "failed",
-                                "attempt": attempt,
+    
+                    last_result = result
+                    result_message = self._result_message(result)
+    
+                    if self._is_login_expired_result(result):
+                        result_counters["login_expired"] += 1
+                        self._clear_booking_app_jump_ready(user_key)
+                        if relogin_done:
+                            final = {
+                                "ok": False,
                                 "status": "FAILED",
-                                "message": final["message"],
-                                "selected_field": selected_field_info,
+                                "message": "重登并重建预约应用登录态后，仍返回 USERNOTLOGINYET",
+                                "result": asdict(result) if result else None,
+                                "attempts": attempt,
+                                "time_sep": time_sep,
+                                "immediate": immediate,
+                                "strategy_profile": strategy_profile.to_dict(),
+                                "attempt_counters": dict(result_counters),
                                 "captcha_pool": rt.manager.get_captcha_pool_snapshot(
                                     user_key
                                 ),
+                            }
+                            if selected_field_info:
+                                final["selected_field"] = selected_field_info
+                            self._set_runtime_snapshot(
+                                booking_job_id,
+                                {
+                                    "active": False,
+                                    "stage": "failed",
+                                    "attempt": attempt,
+                                    "status": "FAILED",
+                                    "message": final["message"],
+                                    "selected_field": selected_field_info,
+                                    "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                        user_key
+                                    ),
+                                    "strategy_profile": strategy_profile.to_dict(),
+                                },
+                            )
+                            return _finish_booking(final)
+    
+                        relogin_done = True
+    
+                        try:
+                            _stop_realtime_captcha_refill()
+                            self._ensure_booking_app_ready(
+                                rt,
+                                user_key,
+                                force_relogin=True,
+                                force_jump=True,
+                            )
+                            rt.manager.clear_captcha_pool(user_key, reset_stats=True)
+    
+                            _update_runtime_snapshot(
+                                stage="relogin_done",
+                                attempt=attempt,
+                                last_result_message=result_message,
+                            )
+                            continue
+    
+                        except Exception as exc:
+                            final = {
+                                "ok": False,
+                                "status": "FAILED",
+                                "message": f"重登并重建预约应用登录态失败：{exc}",
+                                "result": asdict(result) if result else None,
+                                "attempts": attempt,
+                                "time_sep": time_sep,
+                                "immediate": immediate,
                                 "strategy_profile": strategy_profile.to_dict(),
-                            },
-                        )
-                        return _finish_booking(final)
-
-                    relogin_done = True
-
-                    try:
-                        _stop_realtime_captcha_refill()
-                        self._ensure_booking_app_ready(
-                            rt,
-                            user_key,
-                            force_relogin=True,
-                            force_jump=True,
-                        )
-                        rt.manager.clear_captcha_pool(user_key, reset_stats=True)
-
+                                "attempt_counters": dict(result_counters),
+                                "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                    user_key
+                                ),
+                            }
+                            if selected_field_info:
+                                final["selected_field"] = selected_field_info
+                            self._set_runtime_snapshot(
+                                booking_job_id,
+                                {
+                                    "active": False,
+                                    "stage": "failed",
+                                    "attempt": attempt,
+                                    "status": "FAILED",
+                                    "message": final["message"],
+                                    "selected_field": selected_field_info,
+                                    "captcha_pool": rt.manager.get_captcha_pool_snapshot(
+                                        user_key
+                                    ),
+                                    "strategy_profile": strategy_profile.to_dict(),
+                                },
+                            )
+                            return _finish_booking(final)
+    
+                    if self._is_before_booking_window_result(result):
+                        result_counters["before_open_rejected"] += 1
+                        now_for_wait = _server_now()
+                        seconds_to_open = (open_dt - now_for_wait).total_seconds()
+                        if _is_aggressive_timeout_window(now_for_wait):
+                            wait_seconds = random.uniform(0.03, 0.05)
+                        elif seconds_to_open > 0.25:
+                            target_margin = max(0.15, early_submit_seconds * 0.35)
+                            wait_seconds = min(
+                                max(seconds_to_open - target_margin, 0.08),
+                                0.35,
+                            )
+                        else:
+                            wait_seconds = 0.06
                         _update_runtime_snapshot(
-                            stage="relogin_done",
+                            stage="waiting_exact_open_after_early_reject",
                             attempt=attempt,
                             last_result_message=result_message,
+                            seconds_to_open=seconds_to_open,
+                            next_wait_seconds=wait_seconds,
+                        )
+                        import time as _time
+    
+                        _time.sleep(wait_seconds)
+                        continue
+    
+                    if self._is_occupied_result(result) and not specified_field:
+                        result_counters["occupied"] += 1
+                        excluded_stock_ids.add(stock_id)
+                        candidate_fields.pop(0)
+                        _update_runtime_snapshot(
+                            stage="switching_candidate",
+                            attempt=attempt,
+                            last_result_message=result_message,
+                            excluded_stock_count=len(excluded_stock_ids),
                         )
                         continue
-
-                    except Exception as exc:
+    
+                    if self._is_terminal_result(result):
+                        status, message = self._booking_status_from_result(result)
                         final = {
-                            "ok": False,
-                            "status": "FAILED",
-                            "message": f"重登并重建预约应用登录态失败：{exc}",
+                            "ok": status == "SUCCESS",
+                            "status": status,
+                            "message": message,
                             "result": asdict(result) if result else None,
                             "attempts": attempt,
                             "time_sep": time_sep,
                             "immediate": immediate,
+                            "selected_field": selected_field_info,
                             "strategy_profile": strategy_profile.to_dict(),
                             "attempt_counters": dict(result_counters),
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
-                                user_key
-                            ),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                         }
-                        if selected_field_info:
-                            final["selected_field"] = selected_field_info
                         self._set_runtime_snapshot(
                             booking_job_id,
                             {
                                 "active": False,
-                                "stage": "failed",
+                                "stage": "finished",
                                 "attempt": attempt,
-                                "status": "FAILED",
-                                "message": final["message"],
+                                "status": status,
+                                "message": message,
                                 "selected_field": selected_field_info,
                                 "captcha_pool": rt.manager.get_captcha_pool_snapshot(
                                     user_key
@@ -4793,113 +4989,53 @@ class LegacyBookingBridge:
                             },
                         )
                         return _finish_booking(final)
-
-                if self._is_before_booking_window_result(result):
-                    result_counters["before_open_rejected"] += 1
-                    now_for_wait = _server_now()
-                    seconds_to_open = (open_dt - now_for_wait).total_seconds()
-                    if _is_aggressive_timeout_window(now_for_wait):
-                        wait_seconds = random.uniform(0.03, 0.05)
-                    elif seconds_to_open > 0.25:
-                        target_margin = max(0.15, early_submit_seconds * 0.35)
-                        wait_seconds = min(
-                            max(seconds_to_open - target_margin, 0.08),
-                            0.35,
+    
+                    if result is None:
+                        result_counters["null_result"] += 1
+                        import time as _time
+    
+                        _update_runtime_snapshot(
+                            stage="retry_current_candidate",
+                            attempt=attempt,
+                            last_result_message="<none>",
                         )
-                    else:
-                        wait_seconds = 0.06
+                        _time.sleep(
+                            _next_submit_retry_wait(_server_now())
+                        )
+                        continue
+    
+                    result_counters["unknown"] += 1
+                    unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
+                    if (
+                        not specified_field
+                        and _server_now() >= open_dt
+                        and unknown_retry_count[stock_id] > 1
+                    ):
+                        candidate_fields.pop(0)
+    
+                    import time as _time
+    
                     _update_runtime_snapshot(
-                        stage="waiting_exact_open_after_early_reject",
+                        stage="unknown_result_retry",
                         attempt=attempt,
                         last_result_message=result_message,
-                        seconds_to_open=seconds_to_open,
-                        next_wait_seconds=wait_seconds,
-                    )
-                    import time as _time
-
-                    _time.sleep(wait_seconds)
-                    continue
-
-                if self._is_occupied_result(result) and not specified_field:
-                    result_counters["occupied"] += 1
-                    excluded_stock_ids.add(stock_id)
-                    candidate_fields.pop(0)
-                    _update_runtime_snapshot(
-                        stage="switching_candidate",
-                        attempt=attempt,
-                        last_result_message=result_message,
-                        excluded_stock_count=len(excluded_stock_ids),
-                    )
-                    continue
-
-                if self._is_terminal_result(result):
-                    status, message = self._booking_status_from_result(result)
-                    final = {
-                        "ok": status == "SUCCESS",
-                        "status": status,
-                        "message": message,
-                        "result": asdict(result) if result else None,
-                        "attempts": attempt,
-                        "time_sep": time_sep,
-                        "immediate": immediate,
-                        "selected_field": selected_field_info,
-                        "strategy_profile": strategy_profile.to_dict(),
-                        "attempt_counters": dict(result_counters),
-                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
-                    }
-                    self._set_runtime_snapshot(
-                        booking_job_id,
-                        {
-                            "active": False,
-                            "stage": "finished",
-                            "attempt": attempt,
-                            "status": status,
-                            "message": message,
-                            "selected_field": selected_field_info,
-                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(
-                                user_key
-                            ),
-                            "strategy_profile": strategy_profile.to_dict(),
-                        },
-                    )
-                    return _finish_booking(final)
-
-                if result is None:
-                    result_counters["null_result"] += 1
-                    import time as _time
-
-                    _update_runtime_snapshot(
-                        stage="retry_current_candidate",
-                        attempt=attempt,
-                        last_result_message="<none>",
+                        unknown_retry_count=dict(unknown_retry_count),
                     )
                     _time.sleep(
                         _next_submit_retry_wait(_server_now())
                     )
-                    continue
-
-                result_counters["unknown"] += 1
-                unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
-                if (
-                    not specified_field
-                    and _server_now() >= open_dt
-                    and unknown_retry_count[stock_id] > 1
-                ):
-                    candidate_fields.pop(0)
-
-                import time as _time
-
-                _update_runtime_snapshot(
-                    stage="unknown_result_retry",
-                    attempt=attempt,
-                    last_result_message=result_message,
-                    unknown_retry_count=dict(unknown_retry_count),
-                )
-                _time.sleep(
-                    _next_submit_retry_wait(_server_now())
-                )
-
-
+    
+    
+            finally:
+                # 无论循环正常结束还是抛出异常，都确保实时补码线程被停止，
+                # 避免异常路径泄漏后台线程；心跳连接一并关闭。
+                _stop_realtime_captcha_refill()
+                if heartbeat_db is not None:
+                    try:
+                        heartbeat_db.close()
+                    except Exception:
+                        pass
+                    heartbeat_db = None
 # ---------------------------------------------------------------------------
 # Web 调度器：对接 booking_job 表，并真正调用 LegacyBookingBridge
 # ---------------------------------------------------------------------------

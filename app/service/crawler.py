@@ -1028,6 +1028,7 @@ class UserSessionManager:
                     "acquired": 0,
                     "hit": 0,
                     "miss": 0,
+                    "returned": 0,
                     "expired": 0,
                     "cleared": 0,
                     "last_prefetched_at": None,
@@ -1059,6 +1060,7 @@ class UserSessionManager:
                         "acquired": 0,
                         "hit": 0,
                         "miss": 0,
+                        "returned": 0,
                         "expired": 0,
                         "cleared": 1,
                         "last_prefetched_at": None,
@@ -1182,6 +1184,28 @@ class UserSessionManager:
 
             stats["miss"] = int(stats.get("miss") or 0) + 1
             return None
+
+    def release_captcha_bundle(
+        self, user_key: str, bundle: Optional[CaptchaBundle]
+    ) -> None:
+        """把未消费的验证码 bundle 归还到池中，避免提交失败/异常时白白浪费预取验证码。
+
+        仅在 bundle 仍有效（未过期）时归还，过期直接丢弃并计入 expired。
+        """
+        if bundle is None:
+            return
+        lock = self._get_captcha_lock(user_key)
+        with lock:
+            self._drop_expired_captcha_locked(user_key)
+            now = datetime.now(timezone.utc)
+            if bundle.expire_at <= now:
+                stats = self._ensure_captcha_stats(user_key)
+                stats["expired"] = int(stats.get("expired") or 0) + 1
+                return
+            pool = self._captcha_pools.setdefault(user_key, deque())
+            pool.appendleft(bundle)
+            stats = self._ensure_captcha_stats(user_key)
+            stats["returned"] = int(stats.get("returned") or 0) + 1
 
     def set(
         self,
