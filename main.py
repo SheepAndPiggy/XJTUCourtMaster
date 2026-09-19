@@ -1,4 +1,5 @@
 import base64
+import hmac
 import io
 import json
 import mimetypes
@@ -8,6 +9,7 @@ import secrets
 from datetime import date, datetime, timedelta
 from functools import wraps
 from pathlib import Path
+from typing import Optional
 
 from flask import (
     Flask,
@@ -318,8 +320,91 @@ def create_app() -> Flask:
     def _is_ajax_request() -> bool:
         return request.headers.get("X-Requested-With") == "XMLHttpRequest"
 
+    # ------------------------------------------------------------------
+    # CSRF 防护：服务端签名 cookie 存 token + 请求头校验（无状态、无 DB 依赖）
+    # ------------------------------------------------------------------
+    CSRF_EXEMPT_ENDPOINTS = {"sms_forwarder_mfa"}
+
+    def _generate_csrf_token() -> str:
+        """生成或复用当前浏览器会话的 CSRF token，并写入签名 cookie。
+
+        Flask 的 session cookie 本身是签名（HMAC-SHA1 + SECRET_KEY）的，
+        我们只需保证 token 随机且不可被伪造即可。
+        """
+        token = session.get("_csrf_token")
+        if not token:
+            token = secrets.token_urlsafe(32)
+            session["_csrf_token"] = token
+        return token
+
+    @app.before_request
+    def _protect_csrf():
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return None
+        if request.endpoint in CSRF_EXEMPT_ENDPOINTS:
+            return None
+
+        expected = session.get("_csrf_token")
+        if not expected:
+            # 匿名 POST（如未渲染过登录页直接提交）没有 token，明确拒绝
+            return jsonify({"ok": False, "message": "CSRF token 缺失，请刷新页面后重试。"}), 403
+
+        supplied = (
+            request.headers.get("X-CSRF-Token")
+            or request.headers.get("X-CSRFToken")
+            or request.form.get("_csrf_token")
+        )
+        if not supplied or not hmac.compare_digest(str(supplied), str(expected)):
+            return jsonify({"ok": False, "message": "CSRF 校验失败，请刷新页面后重试。"}), 403
+        return None
+
     def _cleanup_pending_mfa():
         g.db.cleanup_expired_pending_mfa_logins()
+
+    def _new_mfa_challenge(
+        *,
+        purpose: str,
+        username: str,
+        password: str,
+        device_id: str,
+        mfa_state: str,
+        gid: str,
+        phone: Optional[str],
+        next_url: Optional[str],
+        session_state=None,
+    ) -> dict:
+        """创建短信验证码挑战，并把一个随机 nonce 绑定到当前浏览器会话。
+
+        nonce 同时写入数据库行和 session。只有持有该 nonce 的浏览器
+        （即发起挑战的那个浏览器）才能通过轮询/手动提交让登录自动完成，
+        防止其他浏览器拿着 challenge_id 消费别人的验证码。
+        SmsForwarder / 后台任务（booking_login）不走浏览器，不受此限制。
+        """
+        challenge_id = secrets.token_urlsafe(24)
+        browser_nonce = secrets.token_urlsafe(24)
+        g.db.save_pending_mfa_login(
+            challenge_id=challenge_id,
+            purpose=purpose,
+            username=username,
+            password=password,
+            device_id=device_id,
+            mfa_state=mfa_state,
+            gid=gid,
+            phone=phone,
+            next_url=next_url,
+            expire_at=datetime.now() + timedelta(minutes=5),
+            session_state=session_state,
+            browser_nonce=browser_nonce,
+        )
+        session["_mfa_browser_nonce"] = browser_nonce
+        return {
+            "challenge_id": challenge_id,
+            "browser_nonce": browser_nonce,
+            "masked_phone": phone,
+            "username": username,
+            "status_url": url_for("pending_mfa_status", challenge_id=challenge_id),
+            "mfa_status_url": url_for("pending_mfa_status", challenge_id=challenge_id),
+        }
 
     def _complete_pending_mfa_challenge(
         challenge_id: str,
@@ -327,6 +412,7 @@ def create_app() -> Flask:
         *,
         source: str = "manual",
         raw_payload=None,
+        require_browser_nonce: bool = True,
     ) -> dict:
         challenge_id = str(challenge_id or "").strip()
         phone_code = str(phone_code or "").strip()
@@ -336,6 +422,22 @@ def create_app() -> Flask:
         item = g.db.get_pending_mfa_login(challenge_id)
         if not item:
             return {"ok": False, "message": "验证码会话不存在或已过期", "status": "EXPIRED"}
+
+        purpose = str(item.get("purpose") or "").strip()
+        # 浏览器发起的挑战必须由发起它的浏览器消费。
+        # SmsForwarder（已鉴权外部服务）与后台 booking_login 任务不受此限制。
+        if require_browser_nonce and purpose in {"login", "force_refresh_login"}:
+            expected_nonce = session.get("_mfa_browser_nonce")
+            row_nonce = item.get("browser_nonce")
+            if not expected_nonce or not row_nonce or not hmac.compare_digest(
+                str(expected_nonce), str(row_nonce)
+            ):
+                return {
+                    "ok": False,
+                    "message": "该验证码挑战不属于当前浏览器，请在发起验证的页面操作。",
+                    "status": "FORBIDDEN",
+                    "item": item,
+                }
 
         status = str(item.get("status") or "PENDING").upper()
         if status == "SUCCESS":
@@ -457,6 +559,7 @@ def create_app() -> Flask:
             "ai_disabled_reason": app.extensions.get("ai_disabled_reason", ""),
             "pending_mfa_count": pending_mfa_count,
             "admin_user_messages": admin_user_messages,
+            "csrf_token": _generate_csrf_token(),
         }
 
     def login_required(fn):
@@ -630,9 +733,7 @@ def create_app() -> Flask:
                     return redirect(referrer)
 
                 except MFARequiredError as e:
-                    challenge_id = secrets.token_urlsafe(24)
-                    g.db.save_pending_mfa_login(
-                        challenge_id=challenge_id,
+                    challenge = _new_mfa_challenge(
                         purpose="force_refresh_login",
                         username=user_key,
                         password=password,
@@ -641,9 +742,9 @@ def create_app() -> Flask:
                         gid=e.gid,
                         phone=e.phone,
                         next_url=referrer,
-                        expire_at=datetime.now() + timedelta(minutes=5),
                         session_state=sess_obj.export_state(),
                     )
+                    challenge_id = challenge["challenge_id"]
 
                     message = "该账号需要手机验证码，请输入验证码继续完成强制刷新登录。"
 
@@ -656,7 +757,7 @@ def create_app() -> Flask:
                                 "challenge_id": challenge_id,
                                 "masked_phone": e.phone,
                                 "username": user_key,
-                                "status_url": url_for("pending_mfa_status", challenge_id=challenge_id),
+                                "status_url": challenge["status_url"],
                             }
                         )
 
@@ -667,7 +768,7 @@ def create_app() -> Flask:
                         challenge_id=challenge_id,
                         masked_phone=e.phone,
                         username=user_key,
-                        mfa_status_url=url_for("pending_mfa_status", challenge_id=challenge_id),
+                        mfa_status_url=challenge["mfa_status_url"],
                     )
 
         except Exception as e:
@@ -755,9 +856,7 @@ def create_app() -> Flask:
                 return redirect(next_url or url_for("home"))
 
             except MFARequiredError as e:
-                challenge_id = secrets.token_urlsafe(24)
-                g.db.save_pending_mfa_login(
-                    challenge_id=challenge_id,
+                challenge = _new_mfa_challenge(
                     purpose="login",
                     username=username,
                     password=password,
@@ -766,9 +865,9 @@ def create_app() -> Flask:
                     gid=e.gid,
                     phone=e.phone,
                     next_url=next_url,
-                    expire_at=datetime.now() + timedelta(minutes=5),
                     session_state=sess_obj.export_state(),
                 )
+                challenge_id = challenge["challenge_id"]
                 flash("该账号需要手机验证码，请输入验证码继续登录。", "warning")
                 return render_template(
                     "login.html",
@@ -776,7 +875,7 @@ def create_app() -> Flask:
                     challenge_id=challenge_id,
                     masked_phone=e.phone,
                     username=username,
-                    mfa_status_url=url_for("pending_mfa_status", challenge_id=challenge_id),
+                    mfa_status_url=challenge["mfa_status_url"],
                 )
 
             except Exception as e:
@@ -883,11 +982,26 @@ def create_app() -> Flask:
             "message": message,
             "username": item.get("username"),
         }
+
+        # 只有发起挑战的浏览器（持有匹配 nonce）才能在验证码成功后自动完成登录
+        is_bound_browser = bool(
+            purpose in {"login", "force_refresh_login"}
+            and session.get("_mfa_browser_nonce")
+            and item.get("browser_nonce")
+            and hmac.compare_digest(
+                str(session.get("_mfa_browser_nonce")), str(item.get("browser_nonce"))
+            )
+        )
         if status == "SUCCESS" and purpose == "login":
-            session.clear()
-            session["user_key"] = item["username"]
-            session["is_admin"] = False
-            response["redirect_url"] = item.get("next_url") or url_for("home")
+            if is_bound_browser:
+                session.clear()
+                session["user_key"] = item["username"]
+                session["is_admin"] = False
+                response["redirect_url"] = item.get("next_url") or url_for("home")
+            else:
+                # 非绑定浏览器只能看到已处理完成，不执行自动登录
+                response["resolved"] = False
+                response["auto_login"] = False
         elif status == "SUCCESS" and purpose == "force_refresh_login":
             response["reload"] = True
         return jsonify(response)
@@ -908,7 +1022,11 @@ def create_app() -> Flask:
             or (payload.get("token") if isinstance(payload, dict) else None)
             or ""
         ).strip()
-        if secret and provided_secret != secret:
+        # 未配置 SMS_FORWARDER_SECRET 时默认拒绝，避免匿名可触发短信验证码处理
+        if not secret:
+            app.logger.warning("SMS_FORWARDER_SECRET 未配置，拒绝 SmsForwarder 推送请求。")
+            return jsonify({"ok": False, "message": "SmsForwarder 未配置鉴权密钥"}), 403
+        if not hmac.compare_digest(provided_secret, secret):
             return jsonify({"ok": False, "message": "unauthorized"}), 403
 
         message = _extract_sms_message(payload)
@@ -935,6 +1053,7 @@ def create_app() -> Flask:
                 phone_code,
                 source="smsforwarder",
                 raw_payload=payload,
+                require_browser_nonce=False,
             )
             results.append(
                 {

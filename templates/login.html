@@ -88,6 +88,7 @@
       {% if mfa_required %}
       <form method="post" action="{{ url_for('login_mfa') }}" class="p-4 p-md-5 login-form-rich">
         <input type="hidden" name="challenge_id" value="{{ challenge_id }}">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
         <div class="form-welcome mb-4">
           <div class="form-chip">短信验证</div>
           <h2 class="h3 fw-bold mb-2">请输入验证码</h2>
@@ -129,6 +130,7 @@
       {% else %}
       <form method="post" class="p-4 p-md-5 login-form-rich">
         <input type="hidden" name="next" value="{{ request.args.get('next','') }}">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
 
         <div class="form-welcome mb-4">
           <div class="form-chip">欢迎登录</div>

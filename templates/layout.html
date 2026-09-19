@@ -10,6 +10,55 @@
   <link href="{{ url_for('static', filename='css/ai-chat.css') }}" rel="stylesheet">
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+  {% if current_user_key %}
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <script>
+  (function () {
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    if (!meta) return;
+    var token = meta.content;
+
+    // 1) 所有同源 fetch 的写请求自动带上 X-CSRF-Token 请求头
+    var origFetch = window.fetch;
+    window.fetch = function (input, init) {
+      init = init || {};
+      var method = String((init.method || (input && input.method) || 'GET')).toUpperCase();
+      if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+        return origFetch.apply(this, arguments);
+      }
+      var isSameOrigin = false;
+      try {
+        var urlStr = (typeof input === 'string') ? input : (input && input.url) || '';
+        var url = new URL(urlStr, window.location.href);
+        isSameOrigin = url.origin === window.location.origin;
+      } catch (e) { isSameOrigin = false; }
+      if (!isSameOrigin) {
+        return origFetch.apply(this, arguments);
+      }
+      var headers = new Headers(init.headers || (input && input.headers) || {});
+      if (!headers.has('X-CSRF-Token')) {
+        headers.set('X-CSRF-Token', token);
+      }
+      init.headers = headers;
+      return origFetch.call(this, input, init);
+    };
+
+    // 2) 所有 method=post 的表单自动注入 _csrf_token 隐藏字段
+    document.addEventListener('submit', function (e) {
+      var form = e.target;
+      if (!form || form.tagName !== 'FORM') return;
+      var method = String(form.method || 'GET').toUpperCase();
+      if (method !== 'POST') return;
+      if (form.querySelector('input[name="_csrf_token"]')) return;
+      var input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = '_csrf_token';
+      input.value = token;
+      form.appendChild(input);
+    }, true);
+  })();
+  </script>
+  {% endif %}
 </head>
 <body>
 {% if session.get("acting_as_user") and session.get("impersonator_admin") %}

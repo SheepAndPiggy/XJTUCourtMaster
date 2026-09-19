@@ -1884,6 +1884,7 @@ class Database:
         next_url: str | None,
         expire_at: datetime,
         session_state: Dict[str, Any] | None = None,
+        browser_nonce: Optional[str] = None,
     ) -> None:
         session_state_json = (
             json.dumps(session_state, ensure_ascii=False, default=_json_default)
@@ -1895,10 +1896,10 @@ class Database:
             INSERT INTO pending_mfa_login (
                 challenge_id, purpose, username, password,
                 device_id, mfa_state, gid, phone, next_url, expire_at,
-                session_state, status, last_message, phone_code, code_source,
+                session_state, browser_nonce, status, last_message, phone_code, code_source,
                 raw_sms_json, resolved_at, code_received_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', NULL, NULL, NULL, NULL, NULL, NULL)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING', NULL, NULL, NULL, NULL, NULL, NULL)
             ON DUPLICATE KEY UPDATE
                 purpose = VALUES(purpose),
                 username = VALUES(username),
@@ -1910,6 +1911,7 @@ class Database:
                 next_url = VALUES(next_url),
                 expire_at = VALUES(expire_at),
                 session_state = VALUES(session_state),
+                browser_nonce = VALUES(browser_nonce),
                 status = 'PENDING',
                 last_message = NULL,
                 phone_code = NULL,
@@ -1930,6 +1932,7 @@ class Database:
                 next_url,
                 expire_at,
                 session_state_json,
+                browser_nonce,
             ),
         )
 
@@ -1939,7 +1942,7 @@ class Database:
             SELECT
                 challenge_id, purpose, username, password,
                 device_id, mfa_state, gid, phone, next_url, expire_at,
-                session_state, status, last_message, phone_code, code_source,
+                session_state, browser_nonce, status, last_message, phone_code, code_source,
                 raw_sms_json, resolved_at, code_received_at, created_at, updated_at
             FROM pending_mfa_login
             WHERE challenge_id = %s
@@ -2320,6 +2323,7 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 next_url       VARCHAR(1024) NULL,
                 expire_at      DATETIME NOT NULL,
                 session_state  LONGTEXT NULL,
+                browser_nonce  VARCHAR(64) NULL,
                 status         VARCHAR(32) NOT NULL DEFAULT 'PENDING',
                 last_message   VARCHAR(255) NULL,
                 phone_code     VARCHAR(32) NULL,
@@ -2403,7 +2407,8 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
             )
 
         pending_mfa_extra_columns = {
-            "status": "ALTER TABLE pending_mfa_login ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'PENDING' AFTER session_state",
+            "browser_nonce": "ALTER TABLE pending_mfa_login ADD COLUMN browser_nonce VARCHAR(64) NULL AFTER session_state",
+            "status": "ALTER TABLE pending_mfa_login ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'PENDING' AFTER browser_nonce",
             "last_message": "ALTER TABLE pending_mfa_login ADD COLUMN last_message VARCHAR(255) NULL AFTER status",
             "phone_code": "ALTER TABLE pending_mfa_login ADD COLUMN phone_code VARCHAR(32) NULL AFTER last_message",
             "code_source": "ALTER TABLE pending_mfa_login ADD COLUMN code_source VARCHAR(32) NULL AFTER phone_code",
@@ -3990,7 +3995,7 @@ class LegacyBookingBridge:
             def _pay_timeout_for(now_dt: datetime) -> Tuple[Tuple[float, float], str]:
                 open_delta = (now_dt - open_dt).total_seconds()
                 if -3.0 <= open_delta <= 3.0:
-                    return (0.2, 0.2), "hot_0_2"
+                    return (0.5, 0.2), "hot_connect_0_5_read_0_2"
                 if -5.0 <= open_delta < -3.0:
                     return (0.5, 0.5), "steady_0_5"
                 return (0.5, 0.5), "tail_0_5"

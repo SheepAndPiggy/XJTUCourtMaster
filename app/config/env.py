@@ -1,4 +1,5 @@
 import os
+import secrets
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,6 +46,29 @@ def env_path(name: str, default: str | Path) -> str:
     return str(Path(raw).expanduser())
 
 
+def _load_or_create_secret(secret_file: Path) -> str:
+    """读取持久化的随机密钥；不存在则生成并落盘，保证重启后 session 不失效。
+
+    仅当管理员未显式配置 SECRET_KEY 时使用，避免使用可预测的静态默认值。
+    """
+    try:
+        if secret_file.exists():
+            value = secret_file.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        value = secrets.token_hex(32)
+        secret_file.parent.mkdir(parents=True, exist_ok=True)
+        secret_file.write_text(value + "\n", encoding="utf-8")
+        try:
+            secret_file.chmod(0o600)
+        except OSError:
+            pass
+        return value
+    except OSError:
+        # 磁盘不可写时退化为随机密钥（每次启动更换，可接受）
+        return secrets.token_hex(32)
+
+
 def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
     base_path = Path(base_dir or DEFAULT_BASE_DIR).resolve()
     data_dir = base_path / "data"
@@ -54,7 +78,8 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
     xjtu_app_host = env_str("XJTU_APP_HOST", "http://202.117.17.144:8080")
 
     return {
-        "SECRET_KEY": env_str("SECRET_KEY", "change-me-in-production"),
+        "SECRET_KEY": env_str("SECRET_KEY")
+        or _load_or_create_secret(data_dir / ".secret_key"),
         "ADMIN_USERNAME": env_str("ADMIN_USERNAME", "admin"),
         "ADMIN_PASSWORD": env_str("ADMIN_PASSWORD", "admin"),
         "TZ_NAME": env_str("TZ_NAME", "Asia/Shanghai"),

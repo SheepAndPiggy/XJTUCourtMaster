@@ -20,6 +20,9 @@ test/
 # captcha data
 data/captcha.db
 
+# 持久化随机 SECRET_KEY（每实例独立，禁止入库）
+data/.secret_key
+
 # sync sh file
 sync_code.sh
 
