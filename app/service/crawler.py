@@ -974,11 +974,11 @@ class UserSession(requests.Session):
 class UserSessionManager:
     def __init__(
         self,
-        credict_store: Optional[UserCredictStore] = UserCredictStore(),
+        credict_store: Optional[UserCredictStore] = None,
         *,
-        store: Optional[UserSessionStore] = UserSessionStore(),
-        venue_store: Optional[VenueStore] = VenueStore(),
-        field_store: Optional[FieldStore] = FieldStore(),
+        store: Optional[UserSessionStore] = None,
+        venue_store: Optional[VenueStore] = None,
+        field_store: Optional[FieldStore] = None,
         default_ttl_seconds: Optional[int] = 3600,
         validator: Optional[
             Callable[["UserSession", str, "UserCredictStore"], bool]
@@ -989,8 +989,17 @@ class UserSessionManager:
         default_ttl_seconds: 默认 TTL（None 表示不基于时间过期，只靠 validator/业务返回判定）
         validator: 会话有效性验证函数，签名 (session, user_key) -> bool
         """
+        # 默认值在 __init__ 签名里用 None 而非实例，避免模块导入时立即建库连接，
+        # 也避免所有实例共享同一个 store。调用方显式传入时保持不变。
+        if credict_store is None:
+            credict_store = UserCredictStore()
         if store is None:
+            store = UserSessionStore()
             logger.warning(f"⚠️没有提供用户session数据库！")
+        if venue_store is None:
+            venue_store = VenueStore()
+        if field_store is None:
+            field_store = FieldStore()
 
         self._credict_store = credict_store
         self._store = store
