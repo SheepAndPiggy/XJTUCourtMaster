@@ -4799,7 +4799,13 @@ class LegacyBookingBridge:
                             )
                             for lane_id in range(1, parallel_submitters + 1)
                         ]
-                        for thread in threads:
+                        # S4: lane 启动抖动（30~90ms 错开），让并发请求到达学校网关的
+                        # 时间戳不再毫秒级对齐，更像"快速人工重试"而非脚本齐发。
+                        # 抖动发生在 acquire 之前，不影响热窗计时精度（acquire 后才取
+                        # submit_now_dt）。
+                        for idx, thread in enumerate(threads):
+                            if idx > 0:
+                                pytime.sleep(random.uniform(0.03, 0.09))
                             thread.start()
                         for thread in threads:
                             thread.join()
