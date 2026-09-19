@@ -1011,6 +1011,8 @@ class UserSessionManager:
         self._captcha_pools: Dict[str, deque[CaptchaBundle]] = {}
         self._captcha_pool_locks: Dict[str, Lock] = {}
         self._captcha_stats: Dict[str, Dict[str, Any]] = {}
+        # S2: 学校 Date 响应头测得的时钟偏移样本（秒），供诊断/可选补偿。
+        self._clock_offset_samples: deque = deque(maxlen=24)
 
     def _get_user_lock(self, user_key: str) -> Lock:
         with self._lock:
@@ -1469,6 +1471,42 @@ class UserSessionManager:
             )
             return None
 
+    def _record_clock_offset_sample(self, response: "requests.Response") -> None:
+        """从响应 Date 头测学校时钟偏移并去抖记录（S2）。
+
+        偏移 = school_utc - local_utc（秒），用请求往返中点近似减少 RTT 影响，
+        取中位数去抖。仅用于诊断/日志，不直接改写提交窗口，避免引入振荡。
+        """
+        try:
+            date_header = response.headers.get("Date")
+            if not date_header:
+                return
+            server_dt = parsedate_to_datetime(date_header)
+            if server_dt.tzinfo is None:
+                server_dt = server_dt.replace(tzinfo=timezone.utc)
+            # 用本地发请求前一刻近似往返中点，进一步消除单向时延偏差。
+            before_ts = getattr(response, "_xjt_recorded_before_ts", None)
+            if before_ts is None:
+                before_ts = time.time()
+            sep = server_dt.timestamp() - before_ts
+            if abs(sep) <= 120:
+                with self._lock:
+                    self._clock_offset_samples.append(sep)
+        except Exception:
+            return
+
+    def get_clock_offset_seconds(self) -> Optional[float]:
+        """学校时钟偏移（秒）的中位数（偶数取中间两值平均）；未测量时 None。"""
+        with self._lock:
+            samples = list(self._clock_offset_samples)
+        if not samples:
+            return None
+        samples.sort()
+        n = len(samples)
+        if n % 2 == 1:
+            return float(samples[n // 2])
+        return float((samples[n // 2 - 1] + samples[n // 2]) / 2.0)
+
     def get_captcha_result(self, user_key, *, session_override: Optional[UserSession] = None):
         """
         获取验证码
@@ -1480,7 +1518,13 @@ class UserSessionManager:
             logger.error(f"❌获取验证码失败：用户{user_key}没有可用session")
             return None, None, None
 
+        before_ts = time.time()
         response = session.get(Urls.CAPTCHA_URL)
+        response._xjt_recorded_before_ts = before_ts
+        try:
+            self._record_clock_offset_sample(response)
+        except Exception:
+            pass
         try:
             captcha_result = response.json()
         except JSONDecodeError as e:

@@ -4043,6 +4043,14 @@ class LegacyBookingBridge:
             # 预约接口开放判定时钟，继续用它修正提交窗口反而可能引入偏差。
             time_sep = 0.0
             time_sync_ok = False
+            # S2: 顺带测量学校 Date 响应头时钟偏移（只测量、只诊断，不改提交窗口）。
+            school_clock_offset = rt.manager.get_clock_offset_seconds()
+            if school_clock_offset is not None:
+                logger.info(
+                    "⏱️学校 Date 响应头时钟偏移测量（仅诊断）："
+                    f"job_id={booking_job_id}, user={user_key}, "
+                    f"school_minus_local_ms={school_clock_offset * 1000.0:.0f}"
+                )
             logger.info(
                 "⏱️抢场提交时间控制使用本机时间："
                 f"job_id={booking_job_id}, user={user_key}, time_sep={time_sep:.3f}"
@@ -4087,6 +4095,11 @@ class LegacyBookingBridge:
                     "time_control_source": "local_clock",
                     "time_sep": time_sep,
                     "time_sync_ok": time_sync_ok,
+                    "school_clock_offset_ms": (
+                        round(school_clock_offset * 1000.0)
+                        if school_clock_offset is not None
+                        else None
+                    ),
                     "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
                 }
                 snapshot.update(extra)
