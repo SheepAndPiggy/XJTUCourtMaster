@@ -428,18 +428,58 @@ class Database:
 
     def _execute(self, sql: str, params: Sequence[Any] | None = None) -> int:
         self._ensure_conn()
-        try:
-            with self.conn.cursor() as cur:
-                affected = cur.execute(sql, params or ())
-            self.conn.commit()
-            return int(affected)
-        except Exception:
+        clipped = self._clip_long_params(sql, params)
+        for attempt in range(2):
             try:
-                if getattr(self.conn, "open", False):
-                    self.conn.rollback()
-            except Exception:
-                pass
-            raise
+                with self.conn.cursor() as cur:
+                    affected = cur.execute(sql, clipped)
+                self.conn.commit()
+                return int(affected)
+            except Exception as exc:
+                # MySQL 1213 死锁 / 1205 锁等待超时：并发抢场提交与状态更新竞争时偶发。
+                # 回滚后立刻重试一次（重试前释放旧游标），避免整个抢场任务被锁异常打断。
+                if attempt == 0 and self._is_lock_related_error(exc):
+                    try:
+                        if getattr(self.conn, "open", False):
+                            self.conn.rollback()
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    if getattr(self.conn, "open", False):
+                        self.conn.rollback()
+                except Exception:
+                    pass
+                raise
+        raise RuntimeError("数据库写入重试两次后仍失败")  # pragma: no cover
+
+    @staticmethod
+    def _is_lock_related_error(exc: Exception) -> bool:
+        msg = str(exc)
+        return "1213" in msg or "1205" in msg or "Deadlock" in msg or "deadlock" in msg
+
+    @staticmethod
+    def _clip_long_params(sql: str, params: Sequence[Any] | None) -> Sequence[Any] | None:
+        """把写入文本列的过长字符串截断，避免 MySQL 1406（Data too long）炸掉整个事务。
+
+        生产数据已出现多次 1406：update_booking_job_status / mark_booking_run /
+        heartbeat_booking_job 写入的 last_message（varchar(255)）偶尔超过 255 字符，
+        导致任务状态更新失败、真实失败原因被掩盖。这里只在 SQL 涉及
+        last_message / message 文本列时截断对应字符串参数，其余列不受影响。
+        """
+        if not params:
+            return params
+        sql_lower = sql.lower()
+        targets = sql_lower.count("last_message") + sql_lower.count("message")
+        if targets == 0:
+            return params
+        clipped: List[Any] = []
+        for value in params:
+            if isinstance(value, str) and len(value) > 255:
+                clipped.append(value[:255])
+            else:
+                clipped.append(value)
+        return clipped
 
     def _executemany(self, sql: str, params_list: Sequence[Sequence[Any]]) -> int:
         self._ensure_conn()
@@ -3240,7 +3280,11 @@ class LegacyBookingBridge:
         return datetime.now(ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai")))
 
     def _ensure_login(
-        self, rt: LegacyRuntime, user_key: str, force_relogin: bool = False
+        self,
+        rt: LegacyRuntime,
+        user_key: str,
+        force_relogin: bool = False,
+        max_mfa_wait_seconds: Optional[float] = None,
     ) -> None:
         try:
             rt.manager.get_or_login(
@@ -3271,11 +3315,15 @@ class LegacyBookingBridge:
                 db.close()
 
             wait_seconds = int(_cfg(self.config, "SMS_MFA_WAIT_SECONDS", 180))
+            if max_mfa_wait_seconds is not None:
+                wait_seconds = int(max(5, min(wait_seconds, float(max_mfa_wait_seconds))))
             poll_interval = float(_cfg(self.config, "SMS_MFA_POLL_INTERVAL", 2.0))
             logger.warning(
-                f"⚠️用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），已创建挑战 {challenge_id}，等待 SmsForwarder 或网页手动输入"
+                f"⚠️用户 {user_key} 当前重登需要短信验证码（手机号 {e.phone}），已创建挑战 {challenge_id}，"
+                f"等待 SmsForwarder 或网页手动输入（最多 {wait_seconds} 秒）"
             )
             deadline = pytime.time() + max(5, wait_seconds)
+            next_progress_log = pytime.time() + 30  # 每 30 秒提示一次进度，避免静默长等
             while pytime.time() < deadline:
                 db = Database(self.config)
                 try:
@@ -3291,6 +3339,13 @@ class LegacyBookingBridge:
                 if status == "CANCELLED":
                     raise RuntimeError(
                         f"用户 {user_key} 的短信验证码挑战已被删除。挑战ID={challenge_id}"
+                    )
+                if pytime.time() >= next_progress_log:
+                    next_progress_log = pytime.time() + 30
+                    remaining = max(0, deadline - pytime.time())
+                    logger.warning(
+                        f"⏳用户 {user_key} 仍在等待短信验证码，剩余约 {int(remaining)} 秒"
+                        f"（手机号 {e.phone}），可前往 /mfa/pending 手动输入"
                     )
                 pytime.sleep(max(0.5, poll_interval))
 
@@ -3361,6 +3416,7 @@ class LegacyBookingBridge:
         *,
         force_relogin: bool = False,
         force_jump: bool = False,
+        max_mfa_wait_seconds: Optional[float] = None,
     ) -> None:
         if force_relogin:
             self._clear_booking_app_jump_ready(user_key)
@@ -3410,6 +3466,7 @@ class LegacyBookingBridge:
                 user_key,
                 force_relogin=force_relogin,
                 force_jump=force_jump,
+                max_mfa_wait_seconds=max_mfa_wait_seconds,
             )
             if force_jump:
                 self._mark_booking_app_jump_ready(user_key)
@@ -3425,8 +3482,12 @@ class LegacyBookingBridge:
         *,
         force_relogin: bool = False,
         force_jump: bool = False,
+        max_mfa_wait_seconds: Optional[float] = None,
     ) -> None:
-        self._ensure_login(rt, user_key, force_relogin=force_relogin)
+        self._ensure_login(
+            rt, user_key, force_relogin=force_relogin,
+            max_mfa_wait_seconds=max_mfa_wait_seconds,
+        )
 
         jump_ok = False
         try:
@@ -3451,7 +3512,10 @@ class LegacyBookingBridge:
             f"⚠️用户{user_key}首次进入预约应用失败，尝试强制重登后重建预约态"
         )
 
-        self._ensure_login(rt, user_key, force_relogin=True)
+        self._ensure_login(
+            rt, user_key, force_relogin=True,
+            max_mfa_wait_seconds=max_mfa_wait_seconds,
+        )
         try:
             jump_ok = self._jump_to_booking_app_checked(
                 rt,
@@ -3569,9 +3633,6 @@ class LegacyBookingBridge:
                 force_relogin=force_relogin,
                 force_jump=True,
             )
-            session = rt.manager.get(user_key, validate=False)
-            if session is None:
-                raise RuntimeError(f"用户 {user_key} 没有可用会话，无法同步订单")
 
             headers = {
                 "Accept": "application/json, text/plain, */*",
@@ -3581,8 +3642,8 @@ class LegacyBookingBridge:
                 "Referer": f"{_cfg(self.config, 'XJTU_APP_HOST', 'http://202.117.17.144:8080').rstrip('/')}/web/order/orderlist.html",
             }
 
-            for page in range(1, max_pages + 1):
-                response = session.get(
+            def _fetch_page(session, page: int):
+                return session.get(
                     Urls.RESULT_URL.value,
                     params={
                         "page": page,
@@ -3597,21 +3658,67 @@ class LegacyBookingBridge:
                     timeout=(1.0, 5.0),
                 )
 
+            def _is_session_lost(response, text: str) -> bool:
+                """会话失效检测：searchorder 应返回 JSON 数组；
+                若返回登录页 HTML 或认证链重定向，说明预约子系统登录态已失效，
+                需要重登重建（否则会天天在固定时刻静默失败）。"""
                 final_url = str(getattr(response, "url", "") or "")
                 if (
                     "login.xjtu.edu.cn" in final_url
                     or "org.xjtu.edu.cn/openplatform/oauth" in final_url
                 ):
-                    raise RuntimeError(
-                        "同步订单时会话被重定向回认证链，预约子系统登录态已失效"
-                    )
+                    return True
+                head = text.lstrip()[:400].lower()
+                return head.startswith("<!doctype html") or "<html" in head[:120]
+
+            session = rt.manager.get(user_key, validate=False)
+            if session is None:
+                raise RuntimeError(f"用户 {user_key} 没有可用会话，无法同步订单")
+
+            relogin_attempted = False
+            for page in range(1, max_pages + 1):
+                response = _fetch_page(session, page)
+                response.encoding = "utf-8"
+                text = str(getattr(response, "text", "") or "")
+                if _is_session_lost(response, text):
+                    if not relogin_attempted:
+                        # 会话已失效：强制重登重建预约应用登录态后重试一次，
+                        # 避免"searchorder 返回 HTML 登录页"被当成 JSON 解析失败直接放弃。
+                        logger.warning(
+                            f"⚠️同步订单时检测到会话失效（返回登录页/认证链重定向），"
+                            f"触发强制重登后重试：user={user_key}"
+                        )
+                        relogin_attempted = True
+                        self._ensure_booking_app_ready(
+                            rt,
+                            user_key,
+                            force_relogin=True,
+                            force_jump=True,
+                        )
+                        session = rt.manager.get(user_key, validate=False)
+                        if session is None:
+                            raise RuntimeError(
+                                f"用户 {user_key} 重登后仍没有可用会话，无法同步订单"
+                            )
+                        response = _fetch_page(session, page)
+                        response.encoding = "utf-8"
+                        text = str(getattr(response, "text", "") or "")
+                        if _is_session_lost(response, text):
+                            raise RuntimeError(
+                                f"同步订单失败：重登重建预约应用登录态后，searchorder 仍返回登录页/认证链，"
+                                f"HTTP={response.status_code}，片段={(text or '')[:120]}"
+                            )
+                    else:
+                        raise RuntimeError(
+                            f"同步订单失败：searchorder 返回登录页/认证链（会话失效），"
+                            f"重登后仍无法解析，HTTP={response.status_code}，片段={(text or '')[:120]}"
+                        )
 
                 try:
                     payload = response.json()
                 except Exception as exc:
-                    response.encoding = "utf-8"
                     raise RuntimeError(
-                        f"同步订单失败：无法解析 searchorder 返回值，HTTP={response.status_code}，片段={(response.text or '')[:180]}"
+                        f"同步订单失败：无法解析 searchorder 返回值，HTTP={response.status_code}，片段={(text or '')[:180]}"
                     ) from exc
 
                 if not isinstance(payload, list):
@@ -4003,11 +4110,19 @@ class LegacyBookingBridge:
                     f"job_id={booking_job_id}, user={user_key}, "
                     f"loop_start={start_dt.isoformat()}, open={open_dt.isoformat()}"
                 )
+                # 抢场前置的验证码等待上限：绝不能让短信验证码把 8:40 黄金窗口吞掉。
+                # 前置最晚必须在开窗前完成，否则提交会错过窗口；因此 MFA 等待最多
+                # 容忍到 "loop_lead - 缓冲"，验证码在窗口前到达就继续，没到就快速失败，
+                # 把"验证码卡 180 秒拖到 08:42 才失败"变成"开窗前快速暴露，留出重试/人工介入空间"。
+                mfa_wait_cap = max(
+                    5.0, float(loop_lead_seconds - 10.0)
+                ) if not immediate else None
                 self._ensure_booking_app_ready(
                     rt,
                     user_key,
                     force_relogin=bool(payload.get("force_relogin")),
                     force_jump=True,
+                    max_mfa_wait_seconds=mfa_wait_cap,
                 )
                 logger.info(
                     f"✅抢场前置准备完成：job_id={booking_job_id}, user={user_key}"
@@ -4890,11 +5005,29 @@ class LegacyBookingBridge:
     
                         try:
                             _stop_realtime_captcha_refill()
+                            # 抢场中途重登：已经进入 8:40 窗口，验证码等待绝不能再拖满 180 秒。
+                            # 最多容忍到抢场结束时刻（open+10s），否则直接快速失败，
+                            # 避免"重登等验证码"把整个收尾阶段卡死。
+                            relogin_mfa_cap = 20.0
+                            if not immediate:
+                                try:
+                                    tz_now = datetime.now(
+                                        ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+                                    )
+                                    _open_dt = datetime.combine(
+                                        tz_now.date(), time(8, 40, 0), tzinfo=tz_now.tzinfo
+                                    )
+                                    end_dt = _open_dt + timedelta(seconds=10)
+                                    remain = (end_dt - tz_now).total_seconds()
+                                    relogin_mfa_cap = max(10.0, remain)
+                                except Exception:
+                                    pass
                             self._ensure_booking_app_ready(
                                 rt,
                                 user_key,
                                 force_relogin=True,
                                 force_jump=True,
+                                max_mfa_wait_seconds=relogin_mfa_cap,
                             )
                             rt.manager.clear_captcha_pool(user_key, reset_stats=True)
     
