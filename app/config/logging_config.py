@@ -213,15 +213,22 @@ def setup_logging(log_dir: str = "logs", level: str = "INFO") -> None:
     access_logger.addHandler(access_file)
 
     # 抢场业务日志专用 logger：booking.log
-    booking_logger = logging.getLogger("booking")
-    booking_logger.setLevel(logging.INFO)
-    booking_logger.propagate = True  # 同时进 app.log
+    # 除 "booking" 命名空间外，抢场核心模块（services / crawler / scheduler）的日志
+    # 也同时进 booking.log，便于按天复盘抢场全过程。
     booking_file = LockedFileHandler(
         str(log_dir / "booking.log"), when="midnight", backup_count=60
     )
     booking_file.setLevel(logging.INFO)
     booking_file.setFormatter(file_formatter)
-    booking_logger.addHandler(booking_file)
+    for _name in ("booking", "services", "app.service.crawler", "app.scheduler"):
+        _lg = logging.getLogger(_name)
+        _lg.setLevel(logging.INFO)
+        # 移除该 logger 上可能残留的旧 booking handler，避免重复追加
+        for _h in list(_lg.handlers):
+            if getattr(_h, "booking_channel", False):
+                _lg.removeHandler(_h)
+        _lg.addHandler(booking_file)
+    booking_file.booking_channel = True  # 标记，供幂等去重
 
     # 第三方库降噪
     for noisy in ("urllib3", "httpx", "asyncio", "apscheduler", "requests", "selenium"):
