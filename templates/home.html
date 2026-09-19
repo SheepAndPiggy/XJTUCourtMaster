@@ -48,6 +48,10 @@
 </div>
 
 {% if not venues %}
-<div class="empty-panel">没有匹配到任何场馆。</div>
+<div class="empty-panel">
+  <span class="empty-icon"><i class="bi bi-buildings"></i></span>
+  <div class="empty-title">没有匹配到任何场馆</div>
+  <div class="empty-sub">换个关键词再试试，或回到广场查看全部场馆。</div>
+</div>
 {% endif %}
 {% endblock %}

@@ -73,15 +73,31 @@
   </div>
   <div class="col-lg-7">
     <div class="panel-card shadow-sm">
-      <h2 class="h6 fw-bold mb-3">执行日志</h2>
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <h2 class="h6 fw-bold mb-0">执行日志</h2>
+        {% if logs %}
+        <span class="badge text-bg-light border">{{ logs|length }} 条</span>
+        {% endif %}
+      </div>
       <div class="log-list">
         {% for item in logs %}
         <div class="log-item">
-          <div class="small text-secondary">{{ item.created_at }} · {{ item.stage }} · {{ item.level }}</div>
-          <div>{{ item.message }}</div>
+          <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+            <span class="small text-secondary">{{ item.created_at }}</span>
+            <span class="log-stage-tag">{{ item.stage or 'info' }}</span>
+            <span class="log-level-tag {{ (item.level or 'info')|lower }}">{{ item.level or 'info' }}</span>
+          </div>
+          <div class="log-message">{{ item.message }}</div>
         </div>
         {% endfor %}
       </div>
+      {% if not logs %}
+      <div class="empty-panel">
+        <span class="empty-icon"><i class="bi bi-file-earmark-text"></i></span>
+        <div class="empty-title">暂无执行日志</div>
+        <div class="empty-sub">任务运行过程中产生的日志会显示在这里。</div>
+      </div>
+      {% endif %}
     </div>
   </div>
 </div>

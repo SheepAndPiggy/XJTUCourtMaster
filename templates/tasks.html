@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block title %}我的任务{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
+<div class="page-toolbar">
   <div>
     <h1 class="h3 fw-bold mb-1">我的预约任务</h1>
     <div class="text-secondary">
@@ -11,13 +11,15 @@
   <form method="post"
         action="{{ url_for('delete_expired_tasks') }}"
         onsubmit="return confirm('确定删除目标日期早于今天的过期任务吗？任务日志也会一起删除；管理员创建的任务会保留。');">
-    <button class="btn btn-outline-danger" type="submit">删除过期任务</button>
+    <button class="btn btn-outline-danger" type="submit">
+      <i class="bi bi-trash3 me-1"></i>删除过期任务
+    </button>
   </form>
 </div>
 
 <div class="panel-card shadow-sm">
   <div class="table-responsive">
-    <table class="table align-middle mb-0">
+    <table class="table align-middle table-hover mb-0">
       <thead>
         <tr>
           <th>ID</th>
@@ -33,7 +35,7 @@
       <tbody>
         {% for row in rows %}
         <tr>
-          <td>#{{ row.id }}</td>
+          <td class="text-monospace-sm">#{{ row.id }}</td>
           <td>{{ row.venue_name or row.venue_id }}</td>
           <td>{{ row.target_day }}</td>
           <td>{{ row.time_no }}</td>
@@ -41,25 +43,33 @@
           <td><span class="status-pill {{ row.prepare_status|lower }}">{{ row.prepare_status }}</span></td>
           <td><span class="status-pill {{ row.booking_status|lower }}">{{ row.booking_status }}</span></td>
           <td>
-            <div class="d-flex gap-2 flex-wrap">
-              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">详情</a>
+            <div class="table-actions">
+              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">
+                <i class="bi bi-eye me-1"></i>详情
+              </a>
                 {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
                 <form method="post"
                       action="{{ url_for('run_task_now', job_id=row.id) }}"
                       onsubmit="return confirm('确定要启动立即模拟抢场吗？系统会立刻开始正式链路测试：预热登录态、预取验证码、等待模拟开放时间后提交真实预约请求。');">
-                  <button class="btn btn-sm btn-outline-primary">模拟抢场</button>
+                  <button class="btn btn-sm btn-outline-primary">
+                    <i class="bi bi-lightning-charge me-1"></i>模拟抢场
+                  </button>
                 </form>
                 {% endif %}
 
               {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
               <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
-                <button class="btn btn-sm btn-outline-danger">取消</button>
+                <button class="btn btn-sm btn-outline-danger">
+                  <i class="bi bi-x-circle me-1"></i>取消
+                </button>
               </form>
               {% endif %}
 
               <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
                     onsubmit="return confirm('确定要删除这个任务吗？删除后日志也会一起清除，无法恢复。');">
-                <button class="btn btn-sm btn-danger">删除</button>
+                <button class="btn btn-sm btn-danger">
+                  <i class="bi bi-trash me-1"></i>删除
+                </button>
               </form>
             </div>
           </td>
@@ -71,6 +81,13 @@
 </div>
 
 {% if not rows %}
-<div class="empty-panel mt-4">当前没有任务。</div>
+<div class="empty-panel mt-4">
+  <span class="empty-icon"><i class="bi bi-clipboard-check"></i></span>
+  <div class="empty-title">当前没有任务</div>
+  <div class="empty-sub">先在某个场馆的场次矩阵里点开一个可预订时段，创建第一个预约任务吧。</div>
+  <a class="btn btn-dark mt-3" href="{{ url_for('home') }}">
+    <i class="bi bi-compass me-1"></i>去选场馆
+  </a>
+</div>
 {% endif %}
 {% endblock %}

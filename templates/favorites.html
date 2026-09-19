@@ -12,7 +12,9 @@
 <div class="masonry-grid">
   {% for venue in venues %}
   <article class="venue-card shadow-sm">
-    <img class="venue-cover" src="{{ venue.cover_url }}" alt="{{ venue.name }}">
+    <a href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="text-decoration-none text-reset venue-cover-link">
+      <img class="venue-cover" src="{{ venue.cover_url }}" alt="{{ venue.name }}">
+    </a>
     <div class="p-3">
       <div class="venue-title">{{ venue.name }}</div>
       <div class="venue-address"><i class="bi bi-geo-alt me-1"></i>{{ venue.address }}</div>
@@ -29,6 +31,13 @@
 </div>
 
 {% if not venues %}
-<div class="empty-panel">你还没有收藏任何场馆。</div>
+<div class="empty-panel">
+  <span class="empty-icon"><i class="bi bi-heart"></i></span>
+  <div class="empty-title">你还没有收藏任何场馆</div>
+  <div class="empty-sub">在场馆广场点击卡片右上角的爱心，就能把喜欢的场馆收进这里。</div>
+  <a class="btn btn-dark mt-3" href="{{ url_for('home') }}">
+    <i class="bi bi-compass me-1"></i>去逛逛场馆
+  </a>
+</div>
 {% endif %}
 {% endblock %}

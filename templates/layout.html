@@ -91,17 +91,17 @@
     <div class="collapse navbar-collapse" id="navMain">
       <ul class="navbar-nav me-auto mb-2 mb-lg-0">
         {% if not is_admin %}
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('home') }}">场馆广场</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('favorites') }}">我的收藏</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('tasks') }}">我的任务</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('my_courts') }}">我的场次</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('pending_mfa_list') }}">短信验证{% if pending_mfa_count %}<span class="badge text-bg-warning ms-1">{{ pending_mfa_count }}</span>{% endif %}</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'home' %}active{% endif %}" href="{{ url_for('home') }}">场馆广场</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'favorites' %}active{% endif %}" href="{{ url_for('favorites') }}">我的收藏</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'tasks' or request.endpoint == 'task_detail' or request.endpoint == 'book_form' %}active{% endif %}" href="{{ url_for('tasks') }}">我的任务</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'my_courts' or request.endpoint == 'my_court_detail' %}active{% endif %}" href="{{ url_for('my_courts') }}">我的场次</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'pending_mfa_list' %}active{% endif %}" href="{{ url_for('pending_mfa_list') }}">短信验证{% if pending_mfa_count %}<span class="badge text-bg-warning ms-1">{{ pending_mfa_count }}</span>{% endif %}</a></li>
         <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% else %}
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_dashboard') }}">管理员面板</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_allowlist') }}">允许登录名单</a></li>
-        <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_user_messages') }}">用户留言</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_dashboard' %}active{% endif %}" href="{{ url_for('admin_dashboard') }}">管理员面板</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_allowlist' %}active{% endif %}" href="{{ url_for('admin_allowlist') }}">允许登录名单</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_user_messages' %}active{% endif %}" href="{{ url_for('admin_user_messages') }}">用户留言</a></li>
+          <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_booked_slots' %}active{% endif %}" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% endif %}
       </ul>

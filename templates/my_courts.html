@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block title %}我的场次{% endblock %}
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
+<div class="page-toolbar">
   <div>
     <h1 class="h3 fw-bold mb-1">我的场次</h1>
     <div class="text-secondary">这里展示的是从学校 showorderlist 接口同步并入库的订单记录，可手动同步，也会在抢场任务结束后自动补同步。</div>
@@ -15,7 +15,7 @@
 
 <div class="panel-card shadow-sm">
   <div class="table-responsive">
-    <table class="table align-middle mb-0">
+    <table class="table align-middle table-hover mb-0">
       <thead>
         <tr>
           <th>订单号</th>
@@ -32,7 +32,7 @@
       <tbody>
         {% for row in rows %}
         <tr>
-          <td><code>{{ row.order_id }}</code></td>
+          <td><code class="text-monospace-sm">{{ row.order_id }}</code></td>
           <td>{{ row.service_name or '-' }}</td>
           <td>{{ row.target_day or '-' }}</td>
           <td>{{ row.time_no or '-' }}</td>
@@ -58,7 +58,14 @@
 
 {% if not rows %}
 <div class="empty-panel mt-4">
-  当前还没有同步到订单记录。你可以先点击“手动同步订单”，或者等待抢场任务结束后的自动同步。
+  <span class="empty-icon"><i class="bi bi-calendar2-check"></i></span>
+  <div class="empty-title">当前还没有同步到订单记录</div>
+  <div class="empty-sub">你可以先点击“手动同步订单”，或者等待抢场任务结束后的自动同步。</div>
+  <form method="post" action="{{ url_for('sync_my_courts') }}">
+    <button class="btn btn-primary mt-3">
+      <i class="bi bi-arrow-repeat me-1"></i>现在同步
+    </button>
+  </form>
 </div>
 {% endif %}
 {% endblock %}
