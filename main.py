@@ -2,10 +2,12 @@ import base64
 import hmac
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
+import time
 from datetime import date, datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -546,6 +548,35 @@ def create_app() -> Flask:
     @app.before_request
     def _open_db():
         g.db = Database(app.config)
+        g.request_start = time.monotonic()
+
+    @app.after_request
+    def _log_request(resp):
+        """记录 HTTP 访问日志到 access.log（不记录 /static 与 /health 以避免刷屏）。"""
+        try:
+            start = getattr(g, "request_start", None)
+            duration_ms = (
+                round((time.monotonic() - start) * 1000, 1) if start else 0.0
+            )
+            if request.path.startswith(("/static/", "/health")):
+                return resp
+            remote = request.headers.get(
+                "X-Forwarded-For", request.remote_addr or "-"
+            )
+            ua = request.user_agent
+            ua_str = ua.string[:60] if ua and ua.string else "-"
+            logging.getLogger("access").info(
+                "%s %s -> %d %.1fms from %s ua=%s",
+                request.method,
+                request.path,
+                resp.status_code,
+                duration_ms,
+                remote,
+                ua_str,
+            )
+        except Exception:
+            pass  # 访问日志失败绝不影响业务
+        return resp
 
     @app.teardown_request
     def _close_db(exc):
