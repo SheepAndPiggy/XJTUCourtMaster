@@ -17,6 +17,24 @@ from app.config.env import env_int, env_str
 from .data import Field
 
 
+class _ReconnectMixin:
+    """MySQL 连接保活：每次取 cursor 前先 ping(reconnect=True)，
+    让长生命周期 Store 在连接被 MySQL 断开（wait_timeout 等）后自动重建，
+    避免运行一段时间后所有查询静默失败。"""
+
+    def cursor(self, *args, **kwargs):
+        try:
+            self.conn.ping(reconnect=True)
+        except Exception:
+            # ping 失败（如连接已死且无法重建）时，尝试重新连接一次
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = self._connect()
+        return self.conn.cursor(*args, **kwargs)
+
+
 def _default_db_host() -> str:
     return env_str("DB_HOST", "127.0.0.1")
 
@@ -37,11 +55,14 @@ def _default_db_name() -> str:
     return env_str("DB_NAME", "xjtu_court_credict")
 
 
-class UserCredictStore:
+class UserCredictStore(_ReconnectMixin):
     """用户凭证数据库（user_cred 表）"""
 
     def __init__(self):
-        self.conn: Connection = pymysql.connect(
+        self.conn: Connection = self._connect()
+
+    def _connect(self) -> Connection:
+        return pymysql.connect(
             host=_default_db_host(),
             port=_default_db_port(),
             user=_default_db_user(),
@@ -214,13 +235,16 @@ def _normalize_for_json(obj: Any) -> Any:
     return str(obj)
 
 
-class UserSessionStore:
+class UserSessionStore(_ReconnectMixin):
     """
     MySQL 实现：把 state 序列化为 JSON 存到 user_session.state_json
     """
 
     def __init__(self):
-        self.conn: Connection = pymysql.connect(
+        self.conn: Connection = self._connect()
+
+    def _connect(self) -> Connection:
+        return pymysql.connect(
             host=_default_db_host(),
             port=_default_db_port(),
             user=_default_db_user(),
@@ -320,7 +344,7 @@ def _parse_datetime(s: Any) -> Optional[datetime]:
         return None
 
 
-class VenueStore:
+class VenueStore(_ReconnectMixin):
     """
     场馆数据仓库（venue 表）
     - 单表设计：核心字段 + raw_json（完整保留原始响应）
@@ -337,22 +361,20 @@ class VenueStore:
         charset: str = "utf8mb4",
         autocommit: bool = True,
     ):
-        host = host or _default_db_host()
-        port = _default_db_port() if port is None else port
-        user = user or _default_db_user()
-        password = _default_db_password() if password is None else password
-        database = database or _default_db_name()
-
-        self.conn: Connection = pymysql.connect(
-            host=host,
-            port=port,
-            user=user,
-            password=password,
-            database=database,
+        self._db_params = dict(
+            host=host or _default_db_host(),
+            port=_default_db_port() if port is None else port,
+            user=user or _default_db_user(),
+            password=_default_db_password() if password is None else password,
+            database=database or _default_db_name(),
             charset=charset,
             cursorclass=DictCursor,
             autocommit=autocommit,
         )
+        self.conn: Connection = self._connect()
+
+    def _connect(self) -> Connection:
+        return pymysql.connect(**self._db_params)
 
     def close(self) -> None:
         try:
@@ -747,7 +769,7 @@ def _parse_date(v: Any) -> Optional[date]:
         return None
 
 
-class FieldStore:
+class FieldStore(_ReconnectMixin):
     """
     场地时段数据仓库（field_slot 表）
     - 单表设计：一条记录 = 一个场地在某一天某个 time_no 的一个时段库存
@@ -765,22 +787,20 @@ class FieldStore:
         charset: str = "utf8mb4",
         autocommit: bool = True,
     ):
-        host = host or _default_db_host()
-        port = _default_db_port() if port is None else port
-        user = user or _default_db_user()
-        password = _default_db_password() if password is None else password
-        database = database or _default_db_name()
-
-        self.conn: Connection = pymysql.connect(
-            host=host,
-            port=port,
-            user=user,
-            password=password,
-            database=database,
+        self._db_params = dict(
+            host=host or _default_db_host(),
+            port=_default_db_port() if port is None else port,
+            user=user or _default_db_user(),
+            password=_default_db_password() if password is None else password,
+            database=database or _default_db_name(),
             charset=charset,
             cursorclass=DictCursor,
             autocommit=autocommit,
         )
+        self.conn: Connection = self._connect()
+
+    def _connect(self) -> Connection:
+        return pymysql.connect(**self._db_params)
 
     def close(self) -> None:
         try:

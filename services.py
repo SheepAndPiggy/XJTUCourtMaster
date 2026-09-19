@@ -2668,7 +2668,7 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
         }
 
     def _field_sort_key(x: str):
-        m = re.search(r"(\\d+)", x or "")
+        m = re.search(r"(\d+)", x or "")
         return int(m.group(1)) if m else 9999
 
     field_labels.sort(key=_field_sort_key)

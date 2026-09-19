@@ -140,13 +140,29 @@ def _extract_sms_code(message: str) -> str:
     msg = str(message or "")
     patterns = [
         r"(?:验证码|校验码|动态码|动态验证码|verification code|code)[^0-9]{0,10}(\d{4,8})",
-        r"(\d{4,8})",
+        r"\b(\d{4,8})\b",
     ]
     for pattern in patterns:
         match = re.search(pattern, msg, flags=re.IGNORECASE)
         if match:
             return match.group(1)
     return ""
+
+
+def _safe_redirect_target(value: str) -> Optional[str]:
+    """仅允许站内相对路径的跳转目标，防开放重定向。
+    拒绝：//evil.com（协议相对）、https://evil.com（绝对 URL）、
+    含反斜杠或控制字符的路径。返回 None 表示不安全，调用方应回退到默认页。"""
+    if not value:
+        return None
+    v = str(value).strip()
+    if not v.startswith("/"):
+        return None
+    if v.startswith("//") or "\\" in v:
+        return None
+    if any(ord(c) < 0x20 for c in v):
+        return None
+    return v
 
 
 def _build_school_asset_url(app_host: str, asset_path: str) -> str:
@@ -663,11 +679,11 @@ def create_app() -> Flask:
             return redirect(url_for("admin_dashboard"))
         if session.get("acting_as_user"):
             flash("当前是管理员代入用户视角，不能替用户确认留言。", "warning")
-            return redirect(request.referrer or url_for("home"))
+            return redirect(_safe_redirect_target(request.referrer) or url_for("home"))
 
         ok = g.db.mark_admin_user_message_read(message_id, session.get("user_key"))
         flash("留言已确认。" if ok else "这条留言已经处理或不存在。", "success" if ok else "warning")
-        return redirect(request.referrer or url_for("home"))
+        return redirect(_safe_redirect_target(request.referrer) or url_for("home"))
 
     @app.get("/health")
     def health():
@@ -681,14 +697,14 @@ def create_app() -> Flask:
     @login_required
     def force_refresh_login():
         _cleanup_pending_mfa()
-        referrer = request.referrer or url_for("home")
+        referrer = _safe_redirect_target(request.referrer) or url_for("home")
 
         if session.get("is_admin"):
             message = "管理员账号不支持强制刷新登录。"
             if _is_ajax_request():
                 return jsonify({"ok": False, "message": message}), 400
             flash(message, "warning")
-            return redirect(request.referrer or url_for("admin_dashboard"))
+            return redirect(_safe_redirect_target(request.referrer) or url_for("admin_dashboard"))
 
         user_key = session["user_key"]
 
@@ -804,7 +820,9 @@ def create_app() -> Flask:
                 flash("该用户未被管理员加入允许登录名单。", "danger")
                 return render_template("login.html")
 
-            next_url = request.args.get("next") or request.form.get("next")
+            next_url = _safe_redirect_target(
+                request.args.get("next") or request.form.get("next")
+            )
 
             user = g.db.load_user_cred(username)
 
@@ -1246,7 +1264,7 @@ def create_app() -> Flask:
         is_now_favorite = g.db.toggle_favorite(session["user_key"], venue_id)
         if request.headers.get("X-Requested-With") == "fetch":
             return jsonify({"ok": True, "is_favorite": is_now_favorite})
-        return redirect(request.referrer or url_for("home"))
+        return redirect(_safe_redirect_target(request.referrer) or url_for("home"))
 
     @app.get("/venues/<int:venue_id>")
     @login_required
@@ -1482,7 +1500,7 @@ def create_app() -> Flask:
                 slot_prepare_result = {
                     "ok": False,
                     "count": 0,
-                    "message": f"创建任务时准备场次失败：{exc}",
+                    "message": "创建任务时准备场次失败，请查看服务端日志。",
                 }
 
             try:
@@ -1499,7 +1517,7 @@ def create_app() -> Flask:
                 candidate_summary = {
                     "ok": False,
                     "count": 0,
-                    "message": f"校验数据库候选场次失败：{exc}",
+                    "message": "校验数据库候选场次失败，请查看服务端日志。",
                 }
 
             if not candidate_summary.get("ok"):
@@ -1610,7 +1628,7 @@ def create_app() -> Flask:
         job_manager.cancel_booking_pair(job_id)
         g.db.update_booking_job_status(job_id, "CANCELLED", "用户手动取消")
         flash("任务已取消。", "success")
-        return redirect(request.referrer or url_for("tasks"))
+        return redirect(_safe_redirect_target(request.referrer) or url_for("tasks"))
 
     @app.post("/tasks/<int:job_id>/run-now")
     @login_required
@@ -1631,7 +1649,7 @@ def create_app() -> Flask:
         except Exception as e:
             flash(f"立即执行失败：{e}", "danger")
 
-        return redirect(request.referrer or url_for("tasks"))
+        return redirect(_safe_redirect_target(request.referrer) or url_for("tasks"))
 
     @app.get("/my-courts")
     @login_required
@@ -1671,6 +1689,7 @@ def create_app() -> Flask:
                 target_url,
                 params=request.args,
                 timeout=(3.0, 15.0),
+                allow_redirects=False,
                 headers={"User-Agent": request.headers.get("User-Agent", "Mozilla/5.0")},
             )
         except requests.RequestException as exc:
@@ -1905,7 +1924,7 @@ def create_app() -> Flask:
     def deactivate_admin_user_message(message_id: int):
         ok = g.db.deactivate_admin_user_message(message_id)
         flash("留言已关闭。" if ok else "这条留言已经关闭或不存在。", "success" if ok else "warning")
-        return redirect(request.referrer or url_for("admin_user_messages"))
+        return redirect(_safe_redirect_target(request.referrer) or url_for("admin_user_messages"))
 
     @app.get("/admin/allowlist")
     @admin_required
