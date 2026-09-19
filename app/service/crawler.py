@@ -62,6 +62,11 @@ class CaptchaBundle:
     track_list: list
     fetched_at: datetime
     expire_at: datetime
+    # S1: 滑块定位参数（target_x/source_width/display_width），供提交时同落点
+    # 重打时间轴，避免同一轨迹被多次提交。
+    track_position: Optional[Dict[str, float]] = None
+    # S3: 出池消费时刻；release 归还时若已消费则丢弃而非复用。
+    consumed_at: Optional[datetime] = None
 
 
 class MFARequiredError(Exception):
@@ -1097,7 +1102,7 @@ class UserSessionManager:
                 session_override = base_session.__class__.from_state(
                     base_session.export_state()
                 )
-        captcha_id, track_list = self.get_captcha_result(
+        captcha_id, track_list, track_position = self.get_captcha_result(
             user_key, session_override=session_override
         )
         if not captcha_id or not track_list:
@@ -1109,6 +1114,7 @@ class UserSessionManager:
             track_list=list(track_list),
             fetched_at=now,
             expire_at=now + timedelta(seconds=max(1.0, float(max_age_seconds))),
+            track_position=dict(track_position) if track_position else None,
         )
         stats = self._ensure_captcha_stats(user_key)
         stats["prefetched"] = int(stats.get("prefetched") or 0) + 1
@@ -1177,6 +1183,7 @@ class UserSessionManager:
                     continue
 
                 now = datetime.now(timezone.utc)
+                bundle.consumed_at = now
                 stats["acquired"] = int(stats.get("acquired") or 0) + 1
                 stats["hit"] = int(stats.get("hit") or 0) + 1
                 stats["last_acquired_at"] = now.isoformat()
@@ -1191,6 +1198,8 @@ class UserSessionManager:
         """把未消费的验证码 bundle 归还到池中，避免提交失败/异常时白白浪费预取验证码。
 
         仅在 bundle 仍有效（未过期）时归还，过期直接丢弃并计入 expired。
+        若 bundle 已出池消费过（consumed_at 已设置，即已作为 yzm 提交过），
+        直接丢弃而非复用，杜绝同一轨迹被多次提交（S3）。
         """
         if bundle is None:
             return
@@ -1201,6 +1210,11 @@ class UserSessionManager:
             if bundle.expire_at <= now:
                 stats = self._ensure_captcha_stats(user_key)
                 stats["expired"] = int(stats.get("expired") or 0) + 1
+                return
+            if bundle.consumed_at is not None:
+                # 已消费过（轨迹可能已提交给学校），不允许再进池复用。
+                stats = self._ensure_captcha_stats(user_key)
+                stats["returned"] = int(stats.get("returned") or 0) + 1
                 return
             pool = self._captcha_pools.setdefault(user_key, deque())
             pool.appendleft(bundle)
@@ -1458,12 +1472,13 @@ class UserSessionManager:
     def get_captcha_result(self, user_key, *, session_override: Optional[UserSession] = None):
         """
         获取验证码
-        :return: 验证码id和验证码背景图片，滑块图片
+        :return: (验证码id, 轨迹列表, 滑块定位参数)
+        第三个返回值 track_position 供提交瞬间同落点重打时间轴（S1）。
         """
         session = session_override or self.get(user_key, validate=False)
         if session is None:
             logger.error(f"❌获取验证码失败：用户{user_key}没有可用session")
-            return None, None
+            return None, None, None
 
         response = session.get(Urls.CAPTCHA_URL)
         try:
@@ -1474,7 +1489,8 @@ class UserSessionManager:
         captcha_id = captcha_result["id"]
         h = CaptchaHandler(captcha_result["captcha"])
         track_list = h.get_track()
-        return captcha_id, track_list
+        track_position = h.track_position()
+        return captcha_id, track_list, track_position
 
     def pay_field(
         self,
@@ -1516,11 +1532,17 @@ class UserSessionManager:
             t0 = time.perf_counter()
             if captcha_bundle is not None:
                 captcha_id = captcha_bundle.captcha_id
-                track_list = captcha_bundle.track_list
+                # S1：不在预取时刻就固定轨迹；提交瞬间用同一滑块落点重新采样
+                # 时间轴，使每次提交的轨迹时间轴都不同，杜绝同一轨迹重复提交。
+                track_list = CaptchaHandler.regenerate_track_timing(
+                    captcha_bundle.track_position
+                )
                 timing["captcha"] = 0.0
                 timing["captcha_source"] = "prefetched"
             else:
-                captcha_id, track_list = self.get_captcha_result(user_key)
+                captcha_id, track_list, _track_position = self.get_captcha_result(
+                    user_key
+                )
                 timing["captcha"] = time.perf_counter() - t0
                 timing["captcha_source"] = "sync"
         except Exception:

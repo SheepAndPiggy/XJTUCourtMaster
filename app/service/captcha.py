@@ -393,6 +393,44 @@ class CaptchaHandler(object):
             seed=seed,
         )
 
+    def track_position(self) -> Dict[str, float]:
+        """返回本验证码的滑块定位参数（供提交时同落点重打时间轴）。
+
+        返回的 target_x 在原始坐标系下，source_width/display_width 为坐标缩放
+        所需的宽度。提交时用同一组参数重新采样时间轴，可保证滑块落点不变、
+        但每次提交的时间轴都不同。
+        """
+        center_x = (self.bx + self.hx) / 2
+        target_x = center_x - self.slider_image_width / 2
+        return {
+            "target_x": float(target_x),
+            "source_width": float(self.background_image_width),
+            "display_width": 260.0,
+        }
+
+    @staticmethod
+    def regenerate_track_timing(
+        track_position: Optional[Dict[str, float]] = None,
+        *,
+        seed: Optional[int] = None,
+    ) -> List[Dict[str, int | str]]:
+        """用与预取时相同的滑块落点，重新采样时间轴生成一条全新轨迹。
+
+        预取时图片已下载、滑块位置已解出，但轨迹时间轴是随机生成的；若预取
+        轨迹被直接复用，同一 `captcha_id` 会被多次提交完全相同的时间轴，这是
+        强风控指纹。本方法在提交瞬间以同一落点（track_position）重打时间轴：
+        `captcha_id` 不变（验证码仍有效）、落点不变（识别结果一致）、时间轴
+        每次不同（杜绝同一轨迹重复提交）。纯 CPU 计算，不进网络。
+        """
+        handler = CaptchaHandler.__new__(CaptchaHandler)
+        position = track_position or {}
+        return handler.generate_drag_track(
+            target_x=float(position.get("target_x") or 0.0),
+            source_width=float(position.get("source_width") or 260.0),
+            display_width=float(position.get("display_width") or 260.0),
+            seed=seed,
+        )
+
 
 if __name__ == "__main__":
     database = CaptchaDatabase()
