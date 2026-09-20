@@ -1627,29 +1627,23 @@ def create_app() -> Flask:
     @app.post("/tasks/delete-expired")
     @login_required
     def delete_expired_tasks():
-        if session.get("is_admin"):
-            flash("管理员账号没有普通用户过期任务需要清理。", "warning")
-            return redirect(url_for("admin_dashboard"))
-
+        # 管理员账号也可以使用（会归档管理员自己名下的过期任务）
         result = g.db.delete_expired_booking_jobs(
             user_key=session["user_key"],
             before_day=date.today(),
-            exclude_admin_created=True,
+            exclude_admin_created=False,
         )
         deleted = int(result.get("deleted") or 0)
-        skipped_admin = int(result.get("skipped_admin") or 0)
+        archived = int(result.get("archived") or 0)
         if deleted:
             flash(
-                f"已删除 {deleted} 个过期任务及其日志。"
-                f"{' 已保留 ' + str(skipped_admin) + ' 个管理员创建的过期任务。' if skipped_admin else ''}",
+                f"已归档 {deleted} 个过期任务（数据保留在归档库供分析）。"
+                if archived >= deleted
+                else f"已删除 {deleted} 个过期任务。",
                 "success",
             )
         else:
-            flash(
-                "没有可删除的过期任务。"
-                f"{' 已保留 ' + str(skipped_admin) + ' 个管理员创建的过期任务。' if skipped_admin else ''}",
-                "info",
-            )
+            flash("没有可归档的过期任务。", "info")
         return redirect(url_for("tasks"))
 
     @app.get("/tasks/<int:job_id>")

@@ -10,7 +10,7 @@
   </div>
   <form method="post"
         action="{{ url_for('delete_expired_tasks') }}"
-        onsubmit="return confirm('确定归档目标日期早于今天的过期任务吗？任务会归档（数据保留供分析）；管理员创建的任务会保留。');">
+        onsubmit="return confirm('确定归档目标日期早于今天的过期任务吗？任务会归档（数据保留在归档库供分析），包括管理员创建的任务。');">
     <button class="btn btn-outline-danger" type="submit">
       <i class="bi bi-archive me-1"></i>归档过期任务
     </button>
