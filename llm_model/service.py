@@ -481,9 +481,17 @@ class DeepSeekChatService:
         if reasoning_content:
             assistant_message["reasoning_content"] = reasoning_content
         if tool_call_buffers:
-            assistant_message["tool_calls"] = [
-                tool_call_buffers[index] for index in sorted(tool_call_buffers)
+            # 丢弃没有 id 且没有函数名的空 tool_call 占位（DeepSeek 流式偶尔先发空占位）。
+            # 若全部为空占位，则视为"没有工具调用"，不写 tool_calls 字段，
+            # 避免保存/回放时空数组或空对象被 API 拒绝。
+            non_empty_calls = [
+                tool_call_buffers[index]
+                for index in sorted(tool_call_buffers)
+                if (tool_call_buffers[index].get("id") or "")
+                or (tool_call_buffers[index].get("function", {}).get("name") or "")
             ]
+            if non_empty_calls:
+                assistant_message["tool_calls"] = non_empty_calls
 
         return {
             "message": assistant_message,
@@ -510,6 +518,32 @@ class DeepSeekChatService:
             payload["reasoning_effort"] = reasoning_effort
         return payload
 
+    @staticmethod
+    def _sanitize_messages(messages: List[Message]) -> List[Message]:
+        """发送前清洗 messages，避免 DeepSeek 拒绝非法结构。
+
+        已知问题：assistant 消息带空数组 tool_calls=[] 会被 API 拒绝
+        （Invalid 'messages[i].tool_calls': empty array）。
+        这里对每条消息做防御：
+        - assistant 消息：tool_calls 为空数组或非法时，删除该字段
+        - 其它角色消息保持原样
+        """
+        cleaned: List[Message] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                cleaned.append(msg)
+                continue
+            msg = dict(msg)
+            role = str(msg.get("role") or "")
+            tool_calls = msg.get("tool_calls")
+            if role == "assistant" and tool_calls is not None:
+                if isinstance(tool_calls, list) and not tool_calls:
+                    msg.pop("tool_calls", None)  # 空数组 → 删除
+                elif not isinstance(tool_calls, list):
+                    msg.pop("tool_calls", None)  # 非法结构 → 删除
+            cleaned.append(msg)
+        return cleaned
+
     def _build_chat_request_kwargs(
         self,
         *,
@@ -525,7 +559,7 @@ class DeepSeekChatService:
     ) -> Dict[str, Any]:
         kwargs: Dict[str, Any] = {
             "model": self.config.model,
-            "messages": messages,
+            "messages": self._sanitize_messages(messages),
             "user": self._build_user_id(session_id),
         }
         if stream:
@@ -573,18 +607,28 @@ class DeepSeekChatService:
         if tool_calls:
             serialized_tool_calls: List[Dict[str, Any]] = []
             for tool_call in tool_calls:
+                tool_call_name = ""
+                tool_call_args = ""
+                try:
+                    tool_call_name = getattr(tool_call.function, "name", "") or ""
+                    tool_call_args = getattr(tool_call.function, "arguments", "") or ""
+                except Exception:
+                    pass
+                # 丢弃空 tool_call（无 id 且无函数名）占位，避免回放被 API 拒绝
+                if not (getattr(tool_call, "id", "") or tool_call_name):
+                    continue
                 serialized_tool_calls.append(
                     {
                         "id": getattr(tool_call, "id", ""),
                         "type": getattr(tool_call, "type", "function"),
                         "function": {
-                            "name": getattr(tool_call.function, "name", ""),
-                            "arguments": getattr(tool_call.function, "arguments", "")
-                            or "",
+                            "name": tool_call_name,
+                            "arguments": tool_call_args,
                         },
                     }
                 )
-            result["tool_calls"] = serialized_tool_calls
+            if serialized_tool_calls:
+                result["tool_calls"] = serialized_tool_calls
         return result
 
     @staticmethod

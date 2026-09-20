@@ -76,9 +76,14 @@ class DatabaseSessionStore:
                 msg["tool_call_id"] = row["tool_call_id"]
             if row.get("tool_calls_json"):
                 try:
-                    msg["tool_calls"] = json.loads(row["tool_calls_json"])
+                    parsed = json.loads(row["tool_calls_json"])
+                    # 只保留"非空数组"的 tool_calls：
+                    # - 解析失败或非法结构 → 不设该字段（避免发空数组导致 API 400）
+                    # - 空数组 [] → 也不设该字段（DeepSeek 拒绝 messages[].tool_calls 为空数组）
+                    if isinstance(parsed, list) and parsed:
+                        msg["tool_calls"] = parsed
                 except Exception:
-                    msg["tool_calls"] = []
+                    pass
             result.append(msg)
         return result
 
