@@ -88,6 +88,19 @@
           <div class="small text-secondary mt-1">
             不锁定具体场地
           </div>
+          {% set cclaims = matrix.candidate_claimers_by_time.get(t, []) %}
+          {% if cclaims %}
+          <div class="candidate-claimers mt-1" title="这些用户正在抢本时段的候选队列">
+            <i class="bi bi-people-fill me-1"></i>
+            {% if cclaims|length == 1 %}
+              <span class="fw-semibold">{{ cclaims[0] }}</span> 抢候选队列
+            {% elif cclaims|length == 2 %}
+              <span class="fw-semibold">{{ cclaims[0] }}</span>、<span class="fw-semibold">{{ cclaims[1] }}</span> 抢候选队列
+            {% else %}
+              <span class="fw-semibold">{{ cclaims[0] }}</span> 等{{ cclaims|length }}人抢候选队列
+            {% endif %}
+          </div>
+          {% endif %}
         </td>
         {% for field_name in matrix.field_labels %}
           {% set cell = matrix.cell_map.get((t, field_name)) %}

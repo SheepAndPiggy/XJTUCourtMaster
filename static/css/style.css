@@ -331,6 +331,25 @@ body{
 }
 .slot-label{font-weight:700;}
 .slot-remain{font-size:.88rem;color:#475569;}
+/* 候选队列竞争展示：简洁清楚，突出用户学号 */
+.candidate-claimers{
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:.2rem;
+  flex-wrap:wrap;
+  font-size:.8rem;
+  color:#7c3aed;
+  background:rgba(124,58,237,.08);
+  border:1px solid rgba(124,58,237,.15);
+  border-radius:12px;
+  padding:.25rem .5rem;
+}
+.candidate-claimers .fw-semibold{
+  color:#6d28d9;
+  font-weight:700;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
 .panel-card,.empty-panel,.stat-card{
   padding:1.35rem 1.4rem;
 }

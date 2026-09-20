@@ -2794,6 +2794,27 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
                 (claim_time, claim_display_name), []
             ).append(claim)
 
+    # 每个时段"抢候选队列"（未锁定具体场地）的用户聚合。
+    # 这些任务 field_id / display_name / code_name / num 都为空，
+    # 表示用户在抢"本时段任意场地"，与具体场地格子分开展示。
+    candidate_claimers_by_time: Dict[str, List[str]] = {}
+    for claim in active_claims:
+        claim_time = str(claim.get("time_no") or "").strip()
+        if not claim_time:
+            continue
+        has_selector = any(
+            str(claim.get(k) or "").strip()
+            for k in ("field_id", "display_name", "code_name")
+        )
+        num_raw = str(claim.get("num") or "").strip()
+        if has_selector or num_raw:
+            continue  # 锁定了具体场地，不算候选队列
+        claim_user = str(claim.get("user_key") or "").strip()
+        if claim_user:
+            lst = candidate_claimers_by_time.setdefault(claim_time, [])
+            if claim_user not in lst:
+                lst.append(claim_user)
+
     for row in rows:
         time_no = str(row.get("time_no") or "").strip()
         field_name = str(
@@ -2858,6 +2879,8 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
             "reserved_by_user": reserved_by_user,
             "reserved_user_list": reserved_user_list,
             "has_active_claim": bool(matched_claims),
+            # 该时段"抢候选队列"的用户（未锁定具体场地）
+            "candidate_claimers": list(candidate_claimers_by_time.get(time_no, [])),
         }
 
     def _field_sort_key(x: str):
@@ -2872,6 +2895,8 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
         "field_labels": field_labels,
         "cell_map": cell_map,
         "rows": rows,
+        # 每个时段抢候选队列（未锁定具体场地）的用户，供"本时段任意场地"列展示
+        "candidate_claimers_by_time": candidate_claimers_by_time,
     }
 
 
