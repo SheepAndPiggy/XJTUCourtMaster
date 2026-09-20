@@ -791,7 +791,11 @@ def tool_run_booking_task_now(*, ctx: AIRequestContext, job_id: int) -> dict[str
     return {
         "ok": True,
         "job_id": int(job_id),
-        "message": "任务已设置为立即模拟抢场，会按正式链路预热并等待模拟开放时间后提交。",
+        "message": (
+            "任务已设置为立即模拟抢场，会按正式链路预热并等待模拟开放时间后向学校提交真实预约请求。"
+            "⚠️ 提交的是真实请求，频繁使用可能触发学校风控（已有账号因此被封号），"
+            "请仅在排查问题时使用，并优先用测试场馆(venue_id=161)验证。"
+        ),
     }
 
 
@@ -803,8 +807,43 @@ def tool_delete_booking_task(*, ctx: AIRequestContext, job_id: int) -> dict[str,
         raise AIToolError("无权删除该任务")
     if str(row.get("status") or "") not in FINAL_STATUSES:
         ctx.job_manager.cancel_booking_pair(int(job_id))
-    ctx.db.delete_booking_job(int(job_id), delete_logs=True)
-    return {"ok": True, "job_id": int(job_id), "message": "任务已删除"}
+    # 软删除：归档到独立分析库（booking_job_archive），数据保留供分析
+    ctx.db.delete_booking_job(
+        int(job_id),
+        delete_logs=True,
+        archive=True,
+    )
+    return {
+        "ok": True,
+        "job_id": int(job_id),
+        "message": "任务已删除（已归档，数据保留在 booking_job_archive 供后续分析）",
+    }
+
+
+def tool_list_archived_booking_jobs(
+    *, ctx: AIRequestContext, user_key: str | None = None, limit: int = 50
+) -> dict[str, Any]:
+    """查询已删除（归档）的任务，用于分析历史抢场数据。"""
+    if not ctx.is_admin:
+        raise AIToolError("只有管理员可以查看归档任务")
+    rows = ctx.db.list_archived_booking_jobs(
+        user_key=user_key or None, status=None, limit=min(int(limit), 200)
+    )
+    serialized = []
+    for r in rows:
+        serialized.append(
+            {
+                "job_id": r.get("id"),
+                "user_key": r.get("user_key"),
+                "venue_id": r.get("venue_id"),
+                "target_day": str(r.get("target_day") or ""),
+                "time_no": r.get("time_no"),
+                "status": r.get("status"),
+                "last_message": (r.get("last_message") or "")[:120],
+                "archived_at": str(r.get("archived_at") or r.get("updated_at") or ""),
+            }
+        )
+    return {"ok": True, "count": len(serialized), "archived": serialized}
 
 
 def tool_get_site_stats(*, ctx: AIRequestContext) -> dict[str, Any]:

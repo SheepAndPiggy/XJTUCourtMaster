@@ -21,6 +21,7 @@ from .tool_wrappers import (
     tool_get_user_summary,
     tool_get_venue_detail,
     tool_list_allowed_users,
+    tool_list_archived_booking_jobs,
     tool_list_booked_slots,
     tool_list_booking_jobs,
     tool_list_favorite_venues,
@@ -307,7 +308,7 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
     )
     registry.register(
         name="delete_booking_task",
-        description="删除一条任务及其日志。普通用户只能删除自己的任务；管理员可以删除任意用户任务。",
+        description="删除一条任务。注意：这是软删除——任务会归档到 booking_job_archive / booking_job_log_archive（数据保留供分析），不会物理消失。普通用户只能删除自己的任务；管理员可以删除任意用户任务。",
         parameters=_basic_object_schema(
             {"job_id": {"type": "integer", "description": "任务 ID。"}},
             required=["job_id"],
@@ -315,6 +316,19 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
         handler=tool_delete_booking_task,
         roles=("user", "admin"),
         read_only=False,
+    )
+    registry.register(
+        name="list_archived_booking_jobs",
+        description="查询已删除（归档）的任务，用于分析历史抢场数据、排查失败根因。仅管理员可用。",
+        parameters=_basic_object_schema(
+            {
+                "user_key": {"type": "string", "description": "可选。按用户筛选。"},
+                "limit": {"type": "integer", "description": "返回数量上限。"},
+            }
+        ),
+        handler=tool_list_archived_booking_jobs,
+        roles=("admin",),
+        read_only=True,
     )
 
     if not ctx.is_admin:
