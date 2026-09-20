@@ -134,6 +134,19 @@ def create_openai_client(config: DeepSeekConfig):
         from openai import OpenAI
     except ImportError as exc:
         raise ImportError("请先安装 openai 包：pip install openai") from exc
+
+    if config.auth_header == "x-litellm-api-key":
+        # LiteLLM 网关：nginx 层会拒绝 Authorization: Bearer（403）。
+        # 必须用 x-litellm-api-key header 认证，且不能发送 Authorization。
+        # 做法：api_key 传空字符串（SDK 不会发送 Authorization），
+        # 真实 key 通过 default_headers 的 x-litellm-api-key 发送。
+        return OpenAI(
+            api_key="",
+            base_url=config.base_url,
+            default_headers={"x-litellm-api-key": config.api_key},
+        )
+
+    # 标准 OpenAI 兼容（DeepSeek 官方等）：Authorization: Bearer <key>
     return OpenAI(api_key=config.api_key, base_url=config.base_url)
 
 

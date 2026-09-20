@@ -24,6 +24,10 @@ class DeepSeekConfig:
         "deepseek-v4-flash",
         "deepseek-v4-pro",
     )
+    # API 认证方式：
+    #   "authorization"  -> 用 Authorization: Bearer <key>（DeepSeek 官方等标准 OpenAI 兼容服务）
+    #   "x-litellm-api-key" -> 用 x-litellm-api-key: <key>（LiteLLM 网关；其 nginx 会拒绝 Bearer）
+    auth_header: str = "authorization"
 
     @classmethod
     def from_env(cls) -> "DeepSeekConfig":
@@ -52,6 +56,9 @@ class DeepSeekConfig:
             "on",
         }
         reasoning_effort = os.getenv("DEEPSEEK_REASONING_EFFORT", "high").strip()
+        auth_header = os.getenv(
+            "DEEPSEEK_AUTH_HEADER", "authorization"
+        ).strip().lower()
 
         return cls(
             api_key=api_key,
@@ -60,4 +67,5 @@ class DeepSeekConfig:
             model=model,
             thinking_enabled=thinking_enabled,
             reasoning_effort=reasoning_effort,
+            auth_header=auth_header,
         )
