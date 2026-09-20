@@ -50,7 +50,7 @@
                 {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
                 <form method="post"
                       action="{{ url_for('run_task_now', job_id=row.id) }}"
-                      onsubmit="return confirm('确定要启动立即模拟抢场吗？系统会立刻开始正式链路测试：预热登录态、预取验证码、等待模拟开放时间后提交真实预约请求。');">
+                      onsubmit="return confirm('确定要启动立即模拟抢场吗？\n\n这会走完整正式链路：预热登录态、预取验证码、等待模拟开放时间后向学校提交真实预约请求。\n\n⚠️ 提交的是真实请求，频繁使用可能触发学校风控（参考 3125103189 被封号案例）。请仅在排查问题时使用，并优先用测试场馆(161)验证。');">
                   <button class="btn btn-sm btn-outline-primary">
                     <i class="bi bi-lightning-charge me-1"></i>模拟抢场
                   </button>
