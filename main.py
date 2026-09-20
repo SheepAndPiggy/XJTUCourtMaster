@@ -1600,8 +1600,18 @@ def create_app() -> Flask:
                 },
             )
             job_manager.schedule_booking_pair(booking_job_id)
+            c_remain = candidate_summary.get("total_remain")
+            c_avail = candidate_summary.get("available_count")
+            c_count = candidate_summary.get("count") or 0
+            remain_hint = ""
+            if c_count:
+                remain_hint = (
+                    f" 该时段缓存共 {c_count} 个候选场次"
+                    f"，余量合计 {c_remain}，有余量场次 {c_avail}/{c_count}。"
+                )
             flash(
-                "任务已创建：场次信息已在创建任务时确认，抢场阶段只使用数据库缓存并直接执行验证码池和提交预约。",
+                "任务已创建：场次信息已在创建任务时确认，抢场阶段只使用数据库缓存并直接执行验证码池和提交预约。"
+                + remain_hint,
                 "success",
             )
             return redirect(url_for("tasks"))

@@ -4189,6 +4189,7 @@ class LegacyBookingBridge:
             candidates = self._load_target_fields_from_db(rt, payload)
 
         preview = []
+        remain_snapshot: List[int] = []
         for field in candidates[:8]:
             preview.append(
                 {
@@ -4197,8 +4198,25 @@ class LegacyBookingBridge:
                     "code_name": field.code_name,
                     "num": field.num,
                     "stock_id": self._field_stock_id(field),
+                    # 余量信息来自最近一次学校场次同步（服务器返回数据）：
+                    # 让用户在创建任务时就对候选竞争情况有预期。
+                    "remain": field.remain,
+                    "field_status": field.status,
+                    "stock_status": (field.stock.status if field.stock else None),
                 }
             )
+            r = field.remain
+            if r is not None:
+                remain_snapshot.append(int(r))
+
+        total_remain = sum(remain_snapshot)
+        available_count = sum(1 for r in remain_snapshot if r > 0)
+        message = (
+            f"数据库缓存中找到 {len(candidates)} 个候选场次"
+            f"（共余量 {total_remain}，有余量场次 {available_count}/{len(candidates)}）"
+            if candidates
+            else "数据库缓存中没有找到匹配的候选场次"
+        )
 
         return {
             "ok": bool(candidates),
@@ -4206,11 +4224,9 @@ class LegacyBookingBridge:
             "source": "database_cache",
             "network_fetch": False,
             "preview": preview,
-            "message": (
-                f"数据库缓存中找到 {len(candidates)} 个候选场次"
-                if candidates
-                else "数据库缓存中没有找到匹配的候选场次"
-            ),
+            "total_remain": total_remain,
+            "available_count": available_count,
+            "message": message,
         }
 
     def book_payload(
