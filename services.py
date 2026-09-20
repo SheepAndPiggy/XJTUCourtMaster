@@ -2893,12 +2893,17 @@ class LegacyRuntime:
             password=_cfg(self.config, "DB_PASSWORD", ""),
             database=_cfg(self.config, "DB_NAME", "xjtu_court_credict"),
         )
+        # 会话内存 TTL：学校 id_token 本身 30 天有效（JWT exp），
+        # 本地 TTL 不宜设得太短（否则 1 小时后每次访问都要重新从持久化恢复/重登）。
+        # 默认 7 天，配合 userOnlineDetect 探测做无感续期，大幅减少无谓重登。
         self.manager = UserSessionManager(
             credict_store=self.cred_store,
             store=self.session_store,
             venue_store=self.venue_store,
             field_store=self.field_store,
-            default_ttl_seconds=3600,
+            default_ttl_seconds=int(
+                _cfg(self.config, "SESSION_TTL_SECONDS", 7 * 24 * 3600)
+            ),
         )
         self.scheduler = CourtTaskScheduler(
             self.manager, tz_name=_cfg(self.config, "TZ_NAME", "Asia/Shanghai")
@@ -3285,10 +3290,17 @@ class LegacyBookingBridge:
         user_key: str,
         force_relogin: bool = False,
         max_mfa_wait_seconds: Optional[float] = None,
+        probe_online: bool = False,
     ) -> None:
         try:
+            # probe_online=True 时走 userOnlineDetect 轻量探测：
+            # id_token 仍有效（isAlive=true）→ 直接复用本地会话，不重登；
+            # 已失效 → get(validate=True) 内部会 invalidate 并返回 None，
+            # 由 get_or_login 触发真实重登。这样能大幅减少“无谓重登”的次数。
             rt.manager.get_or_login(
-                user_key, force_relogin=force_relogin, validate=False
+                user_key,
+                force_relogin=force_relogin,
+                validate=bool(probe_online),
             )
             return
         except MFARequiredError as e:
@@ -3417,6 +3429,7 @@ class LegacyBookingBridge:
         force_relogin: bool = False,
         force_jump: bool = False,
         max_mfa_wait_seconds: Optional[float] = None,
+        probe_online: bool = False,
     ) -> None:
         if force_relogin:
             self._clear_booking_app_jump_ready(user_key)
@@ -3467,6 +3480,7 @@ class LegacyBookingBridge:
                 force_relogin=force_relogin,
                 force_jump=force_jump,
                 max_mfa_wait_seconds=max_mfa_wait_seconds,
+                probe_online=probe_online,
             )
             if force_jump:
                 self._mark_booking_app_jump_ready(user_key)
@@ -3483,10 +3497,12 @@ class LegacyBookingBridge:
         force_relogin: bool = False,
         force_jump: bool = False,
         max_mfa_wait_seconds: Optional[float] = None,
+        probe_online: bool = False,
     ) -> None:
         self._ensure_login(
             rt, user_key, force_relogin=force_relogin,
             max_mfa_wait_seconds=max_mfa_wait_seconds,
+            probe_online=probe_online,
         )
 
         jump_ok = False
@@ -3632,6 +3648,7 @@ class LegacyBookingBridge:
                 user_key,
                 force_relogin=force_relogin,
                 force_jump=True,
+                probe_online=True,
             )
 
             headers = {
@@ -3753,6 +3770,7 @@ class LegacyBookingBridge:
                 user_key,
                 force_relogin=force_relogin,
                 force_jump=False,
+                probe_online=True,
             )
             venues = rt.manager.get_courts(
                 user_key=user_key, random_choice=False, save=True
@@ -3818,6 +3836,7 @@ class LegacyBookingBridge:
                 user_key,
                 force_relogin=force_relogin,
                 force_jump=False,
+                probe_online=True,
             )
             last_count = 0
             while self._now() <= end_time:
@@ -4123,6 +4142,7 @@ class LegacyBookingBridge:
                     force_relogin=bool(payload.get("force_relogin")),
                     force_jump=True,
                     max_mfa_wait_seconds=mfa_wait_cap,
+                    probe_online=True,
                 )
                 logger.info(
                     f"✅抢场前置准备完成：job_id={booking_job_id}, user={user_key}"
