@@ -1405,10 +1405,15 @@ def create_app() -> Flask:
         if row["status"] not in ["DONE", "FAILED", "CANCELLED"]:
             job_manager.cancel_booking_pair(job_id)
 
-        # 再彻底删除数据库里的任务和日志
-        g.db.delete_booking_job(job_id, delete_logs=True)
+        # 软删除：任务和日志归档到 booking_job_archive / booking_job_log_archive
+        # （保留完整数据供分析），再从主表移除。已归档数据可在管理后台查看。
+        g.db.delete_booking_job(
+            job_id,
+            delete_logs=True,
+            archive=True,
+        )
 
-        flash("任务已删除。", "success")
+        flash("任务已删除（已归档，数据保留供分析）。", "success")
         return redirect(url_for("tasks"))
 
     @app.post("/venues/<int:venue_id>/book")
@@ -1646,7 +1651,26 @@ def create_app() -> Flask:
         if not session.get("is_admin") and row["user_key"] != session["user_key"]:
             abort(403)
         logs = g.db.list_job_logs(job_id)
-        return render_template("task_detail.html", row=row, logs=logs)
+        # 候选场次竞争状态：按任务的目标日期+时段，从场次缓存表拉取该场馆全部场次，
+        # 展示每个候选场地的实时 remain / field_status / stock_status，便于用户了解
+        # 竞争情况（哪些候选已被占用、余量还剩多少）。
+        payload = row.get("payload") or {}
+        candidate_rows: List[Dict[str, Any]] = []
+        try:
+            target_day = row.get("target_day")
+            time_no = row.get("time_no")
+            venue_id = row.get("venue_id")
+            if target_day and time_no and venue_id:
+                all_rows = g.db.list_field_rows_for_venue_day(int(venue_id), target_day)
+                candidate_rows = [
+                    r for r in all_rows if (r.get("time_no") or "") == str(time_no)
+                ]
+        except Exception:
+            current_app.logger.exception("任务详情加载候选场次状态失败")
+            candidate_rows = []
+        return render_template(
+            "task_detail.html", row=row, logs=logs, candidate_rows=candidate_rows
+        )
 
     @app.post("/tasks/<int:job_id>/cancel")
     @login_required
@@ -1885,6 +1909,22 @@ def create_app() -> Flask:
         stats = load_site_stats(g.db)
         users = g.db.list_users_for_admin()
         return render_template("admin_dashboard.html", stats=stats, users=users)
+
+    @app.get("/admin/archived-tasks")
+    @admin_required
+    def admin_archived_tasks():
+        """归档任务分析页：用户删除的任务不会物理消失，这里可按用户/状态筛选查看。"""
+        user_filter = (request.args.get("user_key") or "").strip() or None
+        status_filter = (request.args.get("status") or "").strip() or None
+        archived = g.db.list_archived_booking_jobs(
+            user_key=user_filter, status=status_filter, limit=300
+        )
+        return render_template(
+            "admin_archived_tasks.html",
+            archived=archived,
+            user_filter=user_filter,
+            status_filter=status_filter,
+        )
 
     @app.get("/admin/messages")
     @admin_required

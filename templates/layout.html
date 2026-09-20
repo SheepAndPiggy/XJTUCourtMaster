@@ -102,6 +102,7 @@
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_allowlist' %}active{% endif %}" href="{{ url_for('admin_allowlist') }}">允许登录名单</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_user_messages' %}active{% endif %}" href="{{ url_for('admin_user_messages') }}">用户留言</a></li>
           <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_booked_slots' %}active{% endif %}" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a></li>
+          <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_archived_tasks' %}active{% endif %}" href="{{ url_for('admin_archived_tasks') }}">归档任务分析</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% endif %}
       </ul>

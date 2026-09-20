@@ -10,9 +10,9 @@
   </div>
   <form method="post"
         action="{{ url_for('delete_expired_tasks') }}"
-        onsubmit="return confirm('确定删除目标日期早于今天的过期任务吗？任务日志也会一起删除；管理员创建的任务会保留。');">
+        onsubmit="return confirm('确定归档目标日期早于今天的过期任务吗？任务会归档（数据保留供分析）；管理员创建的任务会保留。');">
     <button class="btn btn-outline-danger" type="submit">
-      <i class="bi bi-trash3 me-1"></i>删除过期任务
+      <i class="bi bi-archive me-1"></i>归档过期任务
     </button>
   </form>
 </div>
@@ -66,9 +66,9 @@
               {% endif %}
 
               <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
-                    onsubmit="return confirm('确定要删除这个任务吗？删除后日志也会一起清除，无法恢复。');">
+                    onsubmit="return confirm('确定要删除这个任务吗？任务会被归档（数据保留供后续分析），不再参与抢场。');">
                 <button class="btn btn-sm btn-danger">
-                  <i class="bi bi-trash me-1"></i>删除
+                  <i class="bi bi-archive me-1"></i>删除
                 </button>
               </form>
             </div>

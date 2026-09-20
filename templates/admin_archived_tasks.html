@@ -1,0 +1,83 @@
+{% extends "layout.html" %}
+{% block title %}归档任务分析{% endblock %}
+{% block content %}
+<div class="page-toolbar">
+  <div>
+    <h1 class="h3 fw-bold mb-1">
+      <i class="bi bi-archive me-2"></i>归档任务分析
+    </h1>
+    <div class="text-secondary">
+      用户删除的任务不会物理消失，而是归档到独立分析库（booking_job_archive）。
+      这里可按用户或状态筛选，用于排查抢场失败根因、优化策略。
+    </div>
+  </div>
+  <a class="btn btn-outline-secondary" href="{{ url_for('admin_dashboard') }}">
+    <i class="bi bi-arrow-left me-1"></i>返回管理后台
+  </a>
+</div>
+
+<div class="panel-card shadow-sm mb-3">
+  <form method="get" class="row g-2 align-items-center">
+    <div class="col-md-4">
+      <input class="form-control" name="user_key" placeholder="按用户学号筛选"
+             value="{{ user_filter or '' }}">
+    </div>
+    <div class="col-md-3">
+      <select class="form-select" name="status">
+        <option value="">全部状态</option>
+        {% for s in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'PREPARED', 'PREPARE_FAILED', 'SCHEDULED'] %}
+        <option value="{{ s }}" {{ 'selected' if status_filter == s else '' }}>{{ s }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="col-auto">
+      <button class="btn btn-dark" type="submit">
+        <i class="bi bi-funnel me-1"></i>筛选
+      </button>
+    </div>
+  </form>
+</div>
+
+<div class="panel-card shadow-sm">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h2 class="h6 fw-bold mb-0">归档记录（{{ archived|length }} 条）</h2>
+  </div>
+  <div class="table-responsive">
+    <table class="table align-middle table-hover mb-0">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>用户</th>
+          <th>场馆</th>
+          <th>目标日期</th>
+          <th>时段</th>
+          <th>状态</th>
+          <th>结果信息</th>
+          <th>归档时间</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for a in archived %}
+        <tr>
+          <td class="text-monospace-sm">#{{ a.id }}</td>
+          <td>{{ a.user_key }}</td>
+          <td>{{ a.venue_name or a.venue_id }}</td>
+          <td>{{ a.target_day }}</td>
+          <td>{{ a.time_no }}</td>
+          <td><span class="status-pill {{ a.status|lower }}">{{ a.status }}</span></td>
+          <td class="small text-secondary">{{ a.last_message or '-' }}</td>
+          <td class="small">{{ a.archived_at or a.updated_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if not archived %}
+  <div class="empty-panel">
+    <span class="empty-icon"><i class="bi bi-archive"></i></span>
+    <div class="empty-title">暂无归档任务</div>
+    <div class="empty-sub">用户删除任务后，数据会出现在这里供分析。</div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

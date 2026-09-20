@@ -1838,8 +1838,18 @@ class Database:
                     row["detail"] = None
         return rows
 
-    def delete_booking_job(self, job_id: int, delete_logs: bool = True) -> None:
+    def delete_booking_job(
+        self, job_id: int, delete_logs: bool = True, *, archive: bool = True
+    ) -> None:
+        """删除任务。
+
+        默认（archive=True）会把任务连同日志归档到 booking_job_archive /
+        booking_job_log_archive，再从主表删除——即"软删除"，删除的数据仍可被分析。
+        仅在调用方显式 archive=False 时才真正物理删除。
+        """
         try:
+            if archive:
+                self.archive_booking_job(job_id)
             with self.conn.cursor() as cur:
                 if delete_logs:
                     cur.execute(
@@ -1850,6 +1860,95 @@ class Database:
         except Exception:
             self.conn.rollback()
             raise
+
+    def archive_booking_job(
+        self, job_id: int, *, deleted_by: str | None = None
+    ) -> bool:
+        """把 booking_job + booking_job_log 归档到分析库（软删除核心）。"""
+        row = self._fetchone(
+            "SELECT * FROM booking_job WHERE job_id = %s LIMIT 1", (job_id,)
+        )
+        if not row:
+            return False
+        try:
+            with self.conn.cursor() as cur:
+                # 幂等：已归档过的任务跳过
+                cur.execute(
+                    "SELECT 1 FROM booking_job_archive WHERE job_id = %s LIMIT 1",
+                    (job_id,),
+                )
+                if cur.fetchone():
+                    return True
+                cur.execute(
+                    """
+                    INSERT INTO booking_job_archive (
+                        job_id, user_key, venue_id, target_day, open_day, time_no,
+                        field_id, display_name, payload_json, prepare_run_at, booking_run_at,
+                        status, last_message, note, last_prepare_at, last_booking_at,
+                        created_at, updated_at, deleted_by, archived_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                              CURRENT_TIMESTAMP)
+                    """,
+                    (
+                        row["job_id"], row["user_key"], row["venue_id"], row["target_day"],
+                        row["open_day"], row["time_no"], row["field_id"], row["display_name"],
+                        row["payload_json"], row["prepare_run_at"], row["booking_run_at"],
+                        row["status"], row["last_message"], row["note"],
+                        row["last_prepare_at"], row["last_booking_at"],
+                        row["created_at"], row["updated_at"], deleted_by,
+                    ),
+                )
+                # 归档日志
+                cur.execute(
+                    """
+                    INSERT INTO booking_job_log_archive (job_id, stage, level, message, detail_json, created_at, archived_at)
+                    SELECT job_id, stage, level, message, detail_json, created_at, CURRENT_TIMESTAMP
+                    FROM booking_job_log WHERE job_id = %s
+                    """,
+                    (job_id,),
+                )
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def list_archived_booking_jobs(
+        self,
+        *,
+        user_key: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        """查询归档任务（供分析/管理后台展示）。"""
+        sql = "SELECT * FROM booking_job_archive"
+        conds: List[str] = []
+        params: List[Any] = []
+        if user_key:
+            conds.append("user_key = %s")
+            params.append(user_key)
+        if status:
+            conds.append("status = %s")
+            params.append(status)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY archived_at DESC, job_id DESC LIMIT %s"
+        params.append(int(limit))
+        rows = self._fetchall(sql, tuple(params))
+        out = []
+        for r in rows or []:
+            normalized = self._normalize_booking_job_row(r)
+            out.append(normalized)
+        return out
+
+    def get_archived_booking_job_logs(self, job_id: int) -> List[Dict[str, Any]]:
+        return self._fetchall(
+            """
+            SELECT * FROM booking_job_log_archive WHERE job_id = %s
+            ORDER BY log_id ASC
+            """,
+            (job_id,),
+        )
 
     @staticmethod
     def _is_admin_created_booking_row(row: Dict[str, Any]) -> bool:
@@ -1911,6 +2010,15 @@ class Database:
                 "skipped_admin_ids": skipped_admin_ids,
             }
 
+        # 先归档再物理删除（软删除语义：归档数据保留供分析）
+        archived_count = 0
+        for job_id in delete_ids:
+            try:
+                if self.archive_booking_job(job_id, deleted_by=user_key):
+                    archived_count += 1
+            except Exception as exc:
+                logger.exception(f"归档过期任务失败 job_id={job_id}: {exc}")
+
         placeholders = ",".join(["%s"] * len(delete_ids))
         try:
             with self.conn.cursor() as cur:
@@ -1929,6 +2037,7 @@ class Database:
 
         return {
             "deleted": len(delete_ids),
+            "archived": archived_count,
             "deleted_ids": delete_ids,
             "skipped_admin": len(skipped_admin_ids),
             "skipped_admin_ids": skipped_admin_ids,
@@ -2284,6 +2393,50 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 PRIMARY KEY (log_id),
                 KEY idx_log_job (job_id),
                 KEY idx_log_stage (stage)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            # 任务归档表：用户删除任务时不是物理删除，而是归档到这里，保留完整数据供分析。
+            # 结构与原表一致，额外加 archived_at 记录归档时间。
+            """
+            CREATE TABLE IF NOT EXISTS booking_job_archive (
+                job_id            BIGINT UNSIGNED NOT NULL,
+                user_key          VARCHAR(128) NOT NULL,
+                venue_id          BIGINT UNSIGNED NOT NULL,
+                target_day        DATE NOT NULL,
+                open_day          DATE NOT NULL,
+                time_no           VARCHAR(64) NOT NULL,
+                field_id          VARCHAR(64) NULL,
+                display_name      VARCHAR(128) NULL,
+                payload_json      LONGTEXT NOT NULL,
+                prepare_run_at    DATETIME NOT NULL,
+                booking_run_at    DATETIME NOT NULL,
+                status            VARCHAR(32) NOT NULL,
+                last_message      VARCHAR(255) NULL,
+                note              VARCHAR(255) NULL,
+                last_prepare_at   DATETIME NULL,
+                last_booking_at   DATETIME NULL,
+                created_at        TIMESTAMP NULL,
+                updated_at        TIMESTAMP NULL,
+                deleted_by        VARCHAR(128) NULL,
+                archived_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (job_id),
+                KEY idx_arch_user (user_key),
+                KEY idx_arch_status (status),
+                KEY idx_arch_archived (archived_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS booking_job_log_archive (
+                log_id        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                job_id        BIGINT UNSIGNED NOT NULL,
+                stage         VARCHAR(32) NOT NULL,
+                level         VARCHAR(16) NOT NULL DEFAULT 'INFO',
+                message       VARCHAR(255) NOT NULL,
+                detail_json   LONGTEXT NULL,
+                created_at    TIMESTAMP NULL,
+                archived_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (log_id),
+                KEY idx_archlog_job (job_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             """
@@ -4245,6 +4398,12 @@ class LegacyBookingBridge:
             excluded_stock_ids: set[int] = set()
             candidate_fields: List[Field] = []
             unknown_retry_count: Dict[int, int] = {}
+            # 同一候选"连续拿到空结果/未知结果"的重试上限：防止无脑反复提交触发风控。
+            # 开窗瞬间（-3s~+3s）允许更高频，但超过阈值后要么换候选、要么停下来等，
+            # 而不是一直打到窗口结束。
+            null_retry_count: Dict[int, int] = {}
+            MAX_NULL_RETRY = 3
+            MAX_UNKNOWN_RETRY = 3
             relogin_done = False
             result_counters: Dict[str, int] = {
                 "occupied": 0,
@@ -5164,12 +5323,51 @@ class LegacyBookingBridge:
     
                     if result is None:
                         result_counters["null_result"] += 1
+                        null_retry_count[stock_id] = null_retry_count.get(stock_id, 0) + 1
                         import time as _time
-    
+
+                        # 防无脑提交：同一候选连续空结果超过上限后，不再无限打同一个场。
+                        # - 未锁定场地：换下一个候选
+                        # - 已锁定场地：已经过了黄金窗口（开窗后）就停止，避免反复请求触发风控
+                        if (
+                            null_retry_count[stock_id] >= MAX_NULL_RETRY
+                            and _server_now() >= open_dt
+                        ):
+                            if not specified_field and len(candidate_fields) > 1:
+                                logger.warning(
+                                    f"⚠️同一候选连续空结果 {null_retry_count[stock_id]} 次，切换下一个候选："
+                                    f"job_id={booking_job_id}, user={user_key}, "
+                                    f"field_id={target_field.field_id}, stock_id={stock_id}"
+                                )
+                                candidate_fields.pop(0)
+                                _update_runtime_snapshot(
+                                    stage="switching_candidate_null_result",
+                                    attempt=attempt,
+                                    last_result_message="<none>",
+                                    null_retry_count=dict(null_retry_count),
+                                )
+                                continue
+                            # 锁定场地且空结果过多：进入"等待窗口结束"状态，不再提交
+                            logger.warning(
+                                f"⚠️锁定场地连续空结果 {null_retry_count[stock_id]} 次，停止提交等待窗口结束："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"field_id={target_field.field_id}, stock_id={stock_id}"
+                            )
+                            _update_runtime_snapshot(
+                                stage="stop_submitting_locked_field",
+                                attempt=attempt,
+                                last_result_message="<none>",
+                                null_retry_count=dict(null_retry_count),
+                            )
+                            # 走到窗口结束分支自然收尾（此时不会再来提交）
+                            candidate_fields.clear()
+                            continue
+
                         _update_runtime_snapshot(
                             stage="retry_current_candidate",
                             attempt=attempt,
                             last_result_message="<none>",
+                            null_retry_count=dict(null_retry_count),
                         )
                         _time.sleep(
                             _next_submit_retry_wait(_server_now())
@@ -5178,12 +5376,21 @@ class LegacyBookingBridge:
     
                     result_counters["unknown"] += 1
                     unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
+                    # 未知结果也设上限：非锁定场地超过 1 次即换候选（原逻辑）；
+                    # 锁定场地超过上限后停止提交等待窗口结束，避免无脑重试触发风控。
                     if (
-                        not specified_field
-                        and _server_now() >= open_dt
+                        _server_now() >= open_dt
                         and unknown_retry_count[stock_id] > 1
                     ):
-                        candidate_fields.pop(0)
+                        if not specified_field:
+                            candidate_fields.pop(0)
+                        elif unknown_retry_count[stock_id] >= MAX_UNKNOWN_RETRY:
+                            logger.warning(
+                                f"⚠️锁定场地未知结果 {unknown_retry_count[stock_id]} 次，停止提交等待窗口结束："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"field_id={target_field.field_id}, stock_id={stock_id}"
+                            )
+                            candidate_fields.clear()
     
                     import time as _time
     

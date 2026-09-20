@@ -57,6 +57,70 @@
         结果判断建议：先看抢场状态，再看执行日志。若显示“窗口结束，未获得有效结果”，通常表示抢场循环结束时没有拿到可识别成功结果，
         可能原因包括场次缓存为空、目标场地被占用、登录态失效、验证码或接口返回异常等。
       </div>
+
+      {% if candidate_rows %}
+      <div class="panel-card shadow-sm mt-3">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <h2 class="h6 fw-bold mb-0">
+            <i class="bi bi-people me-1"></i>候选场次竞争状态
+          </h2>
+          <span class="badge text-bg-light border">{{ candidate_rows|length }} 个候选</span>
+        </div>
+        <div class="small text-secondary mb-2">
+          实时余量来自场次缓存（创建任务时写入），非实时联网刷新。绿色 = 有余量，灰色 = 已无余量/不可订。
+        </div>
+        <div class="table-responsive">
+          <table class="table table-sm align-middle mb-0">
+            <thead>
+              <tr>
+                <th>场地</th>
+                <th>余量</th>
+                <th>已用/总量</th>
+                <th>场次状态</th>
+                <th>可订状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for c in candidate_rows %}
+              {% set is_open = (c.field_status == 1) and ((c.remain or 0) > 0) and (c.stock_status == 1) %}
+              <tr class="{{ '' if is_open else 'opacity-50' }}">
+                <td class="text-monospace-sm">{{ c.display_name or c.code_name or c.field_id }}</td>
+                <td>
+                  {% if (c.remain or 0) > 0 %}
+                    <span class="status-pill success">{{ c.remain }}</span>
+                  {% else %}
+                    <span class="status-pill failed">0</span>
+                  {% endif %}
+                </td>
+                <td>{{ c.used_count or 0 }}/{{ c.total_count or 0 }}</td>
+                <td>
+                  {% if c.field_status == 1 %}
+                    <span class="status-pill success">开放</span>
+                  {% else %}
+                    <span class="status-pill failed">关闭</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if is_open %}
+                    <span class="status-pill success">可订</span>
+                  {% else %}
+                    <span class="status-pill failed">不可订</span>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if (payload.get('parallel_submitters') or 1)|int > 1 %}
+        <div class="alert alert-warning mt-2 mb-0 py-2 small">
+          <i class="bi bi-exclamation-triangle me-1"></i>
+          该任务开启了极强竞争模式（{{ payload.get('parallel_submitters') }} 路并发）。多路并发会增加对学校接口的瞬时请求量，
+          仅对真正关键的任务开启；同一候选场地被多个用户同时争抢时，由学校系统决定归属，系统会在抢到或明确失败后立即停止提交。
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
         <div class="d-flex gap-2 mt-3">
           {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
           <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
@@ -65,8 +129,8 @@
           {% endif %}
 
           <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
-                onsubmit="return confirm('确定要删除这个任务吗？删除后日志也会一起清除，无法恢复。');">
-            <button class="btn btn-danger">删除任务</button>
+                onsubmit="return confirm('确定要删除这个任务吗？任务会被归档（数据保留供后续分析），不再参与抢场。');">
+            <button class="btn btn-danger"><i class="bi bi-archive me-1"></i>删除任务（归档）</button>
           </form>
         </div>
     </div>
