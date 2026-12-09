@@ -217,6 +217,21 @@
                         <p style="margin: 0; line-height: normal;" class="payment-tips text-warning"></p>
                     </dt>
                 </dl>
+                <dl>
+                    <dd>支付状态</dd>
+                    <dt>
+                        {% if detail.pay_status_code == 'pending' %}
+                            <span style="color: #dc3545; font-weight: 600;">{{ detail.pay_status_label }}</span>
+                        {% elif detail.pay_status_code == 'expired' %}
+                            <span style="color: #6c757d; font-weight: 600;">{{ detail.pay_status_label }}</span>
+                        {% else %}
+                            <span style="color: #198754; font-weight: 600;">{{ detail.pay_status_label }}</span>
+                        {% endif %}
+                        {% if detail.pay_expire_at %}
+                            <br><span style="color: #6c757d; font-size: 12px;">支付截止：{{ detail.pay_expire_at.strftime('%Y-%m-%d %H:%M') }}</span>
+                        {% endif %}
+                    </dt>
+                </dl>
             </div>
         </section>
     </div>

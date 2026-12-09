@@ -234,9 +234,27 @@ class DeepSeekChatService:
                 )
 
             for tool_call in tool_calls:
-                function_name = tool_call["function"]["name"]
-                raw_arguments = tool_call["function"].get("arguments", "")
-                arguments = self._loads_tool_arguments(raw_arguments)
+                function_name = tool_call.get("function", {}).get("name", "")
+                raw_arguments = tool_call.get("function", {}).get("arguments", "")
+                try:
+                    arguments = self._loads_tool_arguments(raw_arguments)
+                except ValueError as exc:
+                    # 参数非法 JSON：不中断，返回错误给 AI 自行修正
+                    arguments = {}
+                    tool_result = json.dumps(
+                        {"ok": False, "message": str(exc), "tool_name": function_name},
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    self.session_store.append_message(
+                        session_id,
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call.get("id", ""),
+                            "content": tool_result,
+                        },
+                    )
+                    continue
                 tool_result = self.tool_registry.execute(
                     function_name,
                     arguments,
@@ -246,7 +264,7 @@ class DeepSeekChatService:
                     session_id,
                     {
                         "role": "tool",
-                        "tool_call_id": tool_call["id"],
+                        "tool_call_id": tool_call.get("id", ""),
                         "content": tool_result,
                     },
                 )
@@ -345,7 +363,36 @@ class DeepSeekChatService:
             for tool_call in tool_calls:
                 function_name = tool_call["function"].get("name", "")
                 raw_arguments = tool_call["function"].get("arguments", "")
-                arguments = self._loads_tool_arguments(raw_arguments)
+                # 参数非法 JSON 时不能中断整个流：降级为"空参数+错误提示"，
+                # 让 AI 看到工具返回的错误，下一轮自行修正参数。
+                try:
+                    arguments = self._loads_tool_arguments(raw_arguments)
+                except ValueError as exc:
+                    arguments = {}
+                    yield {
+                        "type": "tool_start",
+                        "session_id": session_id,
+                        "tool_name": function_name,
+                    }
+                    self.session_store.append_message(
+                        session_id,
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_call.get("id", ""),
+                            "content": json.dumps(
+                                {"ok": False, "message": str(exc), "tool_name": function_name},
+                                ensure_ascii=False,
+                                default=str,
+                            ),
+                        },
+                    )
+                    yield {
+                        "type": "tool_result",
+                        "session_id": session_id,
+                        "tool_name": function_name,
+                    }
+                    continue
+
                 yield {
                     "type": "tool_start",
                     "session_id": session_id,

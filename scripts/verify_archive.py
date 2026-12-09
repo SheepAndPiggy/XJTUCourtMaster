@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """验证 #18 软删除归档：创建测试任务 → 删除（归档）→ 验证归档表有数据。
 
-用 3125332052 账号，目标日期选未来的安全日期（9-23），创建后立即删除，
-不会触发调度器（booking_run_at 在未来）。
+用 XJTU_TEST_USERNAME 指定的测试账号创建后立即删除。
+此历史脚本含固定测试日期，执行前必须调整日期并使用隔离测试数据库。
 """
 import os, sys, json
 from pathlib import Path
@@ -17,6 +17,7 @@ def load_dotenv_file(path):
         if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")): v=v[1:-1]
         os.environ.setdefault(k, v)
 load_dotenv_file("/opt/XJTUCourtMaster/.env")
+test_username = os.environ["XJTU_TEST_USERNAME"]
 
 import pymysql
 conn = pymysql.connect(host=os.environ["DB_HOST"], port=int(os.environ["DB_PORT"]),
@@ -28,7 +29,7 @@ def q(sql, *a):
 
 from services import Database
 
-U = "3125332052"
+U = test_username
 db = Database({
     "DB_HOST": os.environ["DB_HOST"], "DB_PORT": os.environ["DB_PORT"],
     "DB_USER": os.environ["DB_USER"], "DB_PASSWORD": os.environ["DB_PASSWORD"],

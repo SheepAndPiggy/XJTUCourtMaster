@@ -4,10 +4,41 @@ from pathlib import Path
 from typing import Any, Optional
 
 DEFAULT_BASE_DIR = Path(__file__).resolve().parents[2]
+_ENV_FILE_VALUES: Optional[dict[str, str]] = None
+
+
+def _load_env_file(base_path: Path) -> dict[str, str]:
+    global _ENV_FILE_VALUES
+    if _ENV_FILE_VALUES is not None:
+        return _ENV_FILE_VALUES
+
+    values: dict[str, str] = {}
+    env_file = base_path / ".env"
+    try:
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    _ENV_FILE_VALUES = values
+    return values
 
 
 def env_str(name: str, default: Optional[str] = None) -> Optional[str]:
-    value = os.getenv(name)
+    value = _ENV_FILE_VALUES.get(name) if _ENV_FILE_VALUES is not None else None
+    if value is None:
+        value = os.getenv(name)
     if value is None:
         return default
     value = value.strip()
@@ -71,6 +102,7 @@ def _load_or_create_secret(secret_file: Path) -> str:
 
 def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
     base_path = Path(base_dir or DEFAULT_BASE_DIR).resolve()
+    _load_env_file(base_path)
     data_dir = base_path / "data"
 
     xjtu_login_host = env_str("XJTU_LOGIN_HOST", "https://login.xjtu.edu.cn")
@@ -95,6 +127,12 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "SCHEDULER_HOT_WORKERS": env_int("SCHEDULER_HOT_WORKERS", 12),
         "BOOKING_BOOT_LEAD_SECONDS": env_float("BOOKING_BOOT_LEAD_SECONDS", 45.0),
         "BOOKING_LOOP_LEAD_SECONDS": env_float("BOOKING_LOOP_LEAD_SECONDS", 55.0),
+        "BOOKING_AUTH_PREWARM_LEAD_SECONDS": env_float(
+            "BOOKING_AUTH_PREWARM_LEAD_SECONDS", 600.0
+        ),
+        "BOOKING_AUTH_CONFIRM_LEAD_SECONDS": env_float(
+            "BOOKING_AUTH_CONFIRM_LEAD_SECONDS", 120.0
+        ),
         "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS": env_float(
             "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS", 45.0
         ),
@@ -102,6 +140,9 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
             "BOOKING_APP_JUMP_REUSE_SECONDS", 20.0
         ),
         "BOOKING_EARLY_SUBMIT_SECONDS": env_float("BOOKING_EARLY_SUBMIT_SECONDS", 5.0),
+        "BOOKING_LOCAL_OPEN_BIAS_SECONDS": env_float(
+            "BOOKING_LOCAL_OPEN_BIAS_SECONDS", 3.85
+        ),
         "BOOKING_MAX_PARALLEL_SUBMITTERS": env_int("BOOKING_MAX_PARALLEL_SUBMITTERS", 3),
         "BOOKING_TIME_SYNC_SAMPLES": env_int("BOOKING_TIME_SYNC_SAMPLES", 3),
         "BOOKING_APP_READY_LOCK_TIMEOUT": env_int("BOOKING_APP_READY_LOCK_TIMEOUT", 25),
@@ -144,6 +185,13 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "BOOKING_WARM_LEAD_SECONDS": env_float("BOOKING_WARM_LEAD_SECONDS", 8.0),
         "BOOKING_NORMAL_LEAD_SECONDS": env_float("BOOKING_NORMAL_LEAD_SECONDS", 7.0),
         "CAPTCHA_PREFILL_EXTRA_SECONDS": env_float("CAPTCHA_PREFILL_EXTRA_SECONDS", 35.0),
+        "CAPTCHA_PREFILL_MAX_LEAD_SECONDS": env_float(
+            "CAPTCHA_PREFILL_MAX_LEAD_SECONDS", 12.0
+        ),
+        "BOOKING_LOGIN_CONNECT_TIMEOUT": env_float(
+            "BOOKING_LOGIN_CONNECT_TIMEOUT", 2.5
+        ),
+        "BOOKING_LOGIN_READ_TIMEOUT": env_float("BOOKING_LOGIN_READ_TIMEOUT", 5.0),
         "COURT_CLIENT_USER_AGENT": env_str(
             "COURT_CLIENT_USER_AGENT",
             "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",

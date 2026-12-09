@@ -10,8 +10,28 @@
         <div><span>场馆 ID</span><strong>{{ row.venue_id }}</strong></div>
         <div><span>目标日期</span><strong>{{ row.target_day }}</strong></div>
         <div><span>开放日</span><strong>{{ row.open_day }}</strong></div>
-        <div><span>时段</span><strong>{{ row.time_no }}</strong></div>
         {% set payload = row.payload or {} %}
+        {% set time_groups = row.candidate_time_groups or [] %}
+        {% set field_ids = payload.get('field_ids') or [] %}
+        {% if time_groups|length > 1 %}
+        <div><span>时段</span><strong>{{ time_groups | map(attribute='time_no') | join(' / ') }}</strong></div>
+        {% else %}
+        <div><span>时段</span><strong>{{ row.time_no }}</strong></div>
+        {% endif %}
+        <div>
+          <span>任务类型</span>
+          <strong>
+            {% if time_groups|length > 1 %}
+              跨时段紫色任务
+            {% elif row.task_kind == 'candidate' and field_ids|length > 1 %}
+              紫色候选任务
+            {% elif row.task_kind == 'candidate' %}
+              候选队列任务
+            {% else %}
+              金色单场任务
+            {% endif %}
+          </strong>
+        </div>
         {% set locked_code = payload.get('code_name') %}
         {% set locked_num = payload.get('num') %}
         {% set field_priority = payload.get('field_priority') %}
@@ -25,6 +45,10 @@
               锁定 code_name={{ locked_code }}
             {% elif locked_num is not none %}
               锁定 num={{ locked_num }}
+            {% elif time_groups %}
+              跨时段候选（{{ time_groups|length }} 个时段 / {{ candidate_rows|length }} 个候选）
+            {% elif field_ids|length > 1 %}
+              紫色候选（{{ field_ids|length }} 个候选）
             {% else %}
               候选队列
               {% if field_priority %}
@@ -33,9 +57,9 @@
             {% endif %}
           </strong>
         </div>
-        <div><span>总状态</span><strong>{{ row.status }}</strong></div>
+        <div><span>总状态</span><strong>{{ "待订单确认" if row.status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.status == "ORDER_UNCONFIRMED" else row.status }}</strong></div>
         <div><span>缓存校验状态</span><strong>{{ row.prepare_status }}</strong></div>
-        <div><span>抢场状态</span><strong>{{ row.booking_status }}</strong></div>
+        <div><span>抢场状态</span><strong>{{ "待订单确认" if row.booking_status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.booking_status == "ORDER_UNCONFIRMED" else row.booking_status }}</strong></div>
         <div>
           <span>竞争模式</span>
           <strong>
@@ -49,8 +73,26 @@
         <div><span>缓存校验时间</span><strong>{{ row.prepare_run_at or '-' }}</strong></div>
         <div><span>抢场时间</span><strong>{{ row.booking_run_at or '-' }}</strong></div>
       </div>
-      {% if row.last_message %}
-      <div class="alert alert-light border mt-3 mb-0">{{ row.last_message }}</div>
+      {% if booking_outcome or row.last_message %}
+      <div class="alert alert-light border mt-3 mb-0">{{ booking_outcome.message if booking_outcome else row.last_message }}</div>
+      {% endif %}
+
+      {% set creation_snapshot = payload.get('_creation_snapshot') %}
+      {% if creation_snapshot %}
+      <div class="mt-3">
+        <h2 class="h6 fw-bold">创建时的候选参数</h2>
+        <p class="small text-secondary">记录时间 {{ creation_snapshot.captured_at }}。执行时固定使用以下候选的场地与场次 ID，不因缓存余量变化更换参数。</p>
+        <div class="table-responsive">
+          <table class="table table-sm">
+            <thead><tr><th>场地</th><th>时段</th><th>场地 ID</th><th>场次 ID</th></tr></thead>
+            <tbody>
+            {% for field in creation_snapshot.candidates %}
+              <tr><td>{{ field.display_name }}</td><td>{{ field.time_no }}</td><td>{{ field.field_id }}</td><td>{{ field.stock_id }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
       {% endif %}
 
       <div class="alert alert-info mt-3 mb-0 small">
@@ -67,13 +109,15 @@
           <span class="badge text-bg-light border">{{ candidate_rows|length }} 个候选</span>
         </div>
         <div class="small text-secondary mb-2">
-          实时余量来自场次缓存（创建任务时写入），非实时联网刷新。绿色 = 有余量，灰色 = 已无余量/不可订。
+          下表来自当前数据库场次缓存，可能晚于任务创建时更新。绿色表示缓存中有余量，灰色表示缓存中无余量或不可订。
         </div>
         <div class="table-responsive">
           <table class="table table-sm align-middle mb-0">
             <thead>
               <tr>
                 <th>场地</th>
+                {% if time_groups|length > 1 %}<th>时段</th>{% endif %}
+                {% if row.task_kind == 'candidate' %}<th>优先级</th>{% endif %}
                 <th>余量</th>
                 <th>已用/总量</th>
                 <th>场次状态</th>
@@ -85,6 +129,18 @@
               {% set is_open = (c.field_status == 1) and ((c.remain or 0) > 0) and (c.stock_status == 1) %}
               <tr class="{{ '' if is_open else 'opacity-50' }}">
                 <td class="text-monospace-sm">{{ c.display_name or c.code_name or c.field_id }}</td>
+                {% if time_groups|length > 1 %}<td>{{ c.time_no }}</td>{% endif %}
+                {% if row.task_kind == 'candidate' %}
+                <td>
+                  {% if c.group_priority and c.field_priority %}
+                    <span class="badge text-bg-light border">第 {{ c.group_priority }} 段 · 第 {{ c.field_priority }} 位</span>
+                  {% elif c.field_priority %}
+                    <span class="badge text-bg-light border">{{ c.field_priority }}</span>
+                  {% else %}
+                    -
+                  {% endif %}
+                </td>
+                {% endif %}
                 <td>
                   {% if (c.remain or 0) > 0 %}
                     <span class="status-pill success">{{ c.remain }}</span>
@@ -122,7 +178,7 @@
       </div>
       {% endif %}
         <div class="d-flex gap-2 mt-3">
-          {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
+          {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
           <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
             <button class="btn btn-outline-danger">取消任务</button>
           </form>

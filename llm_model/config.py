@@ -17,10 +17,12 @@ class DeepSeekConfig:
     api_key: str
     base_url: str = "https://api.deepseek.com"
     balance_url: str = "https://api.deepseek.com/user/balance"
-    model: str = "deepseek-v4-flash"
+    model: str = "ds4.1f-1017"
     thinking_enabled: bool = False
     reasoning_effort: str = "high"
     supported_models: Tuple[str, ...] = (
+        "ds4.1f-1017",
+        "glm-5.3-flash",
         "deepseek-v4-flash",
         "deepseek-v4-pro",
     )
@@ -28,6 +30,8 @@ class DeepSeekConfig:
     #   "authorization"  -> 用 Authorization: Bearer <key>（DeepSeek 官方等标准 OpenAI 兼容服务）
     #   "x-litellm-api-key" -> 用 x-litellm-api-key: <key>（LiteLLM 网关；其 nginx 会拒绝 Bearer）
     auth_header: str = "authorization"
+    # LLM 请求超时（秒）：网关无响应时不能永久阻塞业务请求（会占死 gunicorn worker）。
+    timeout: float = 60.0
 
     @classmethod
     def from_env(cls) -> "DeepSeekConfig":
@@ -48,7 +52,7 @@ class DeepSeekConfig:
         balance_url = os.getenv(
             "DEEPSEEK_BALANCE_URL", default_balance_url
         ).strip()
-        model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash").strip()
+        model = os.getenv("DEEPSEEK_MODEL", "ds4.1f-1017").strip()
         thinking_enabled = os.getenv("DEEPSEEK_THINKING", "false").strip().lower() in {
             "1",
             "true",
@@ -59,6 +63,10 @@ class DeepSeekConfig:
         auth_header = os.getenv(
             "DEEPSEEK_AUTH_HEADER", "authorization"
         ).strip().lower()
+        try:
+            timeout = float(os.getenv("DEEPSEEK_TIMEOUT", "60").strip() or 60)
+        except ValueError:
+            timeout = 60.0
 
         return cls(
             api_key=api_key,
@@ -68,4 +76,5 @@ class DeepSeekConfig:
             thinking_enabled=thinking_enabled,
             reasoning_effort=reasoning_effort,
             auth_header=auth_header,
+            timeout=timeout,
         )

@@ -1,0 +1,80 @@
+{% extends "layout.html" %}
+{% block title %}工单详情{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center gap-3 flex-wrap mb-4">
+  <a class="btn btn-outline-secondary" href="{{ url_for('admin_feedback') }}">
+    <i class="bi bi-arrow-left me-1"></i>返回工单列表
+  </a>
+  <div class="d-flex gap-2">
+    {% if item.status == 'closed' %}
+    <form method="post" action="{{ url_for('admin_feedback_reopen', feedback_id=item.feedback_id) }}">
+      <button class="btn btn-outline-success"><i class="bi bi-arrow-counterclockwise me-1"></i>重新打开</button>
+    </form>
+    {% else %}
+    <form method="post" action="{{ url_for('admin_feedback_close', feedback_id=item.feedback_id) }}"
+          onsubmit="return confirm('确定关闭这条工单？');">
+      <button class="btn btn-outline-danger"><i class="bi bi-x-circle me-1"></i>关闭工单</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+<div class="row g-4">
+  <div class="col-lg-7">
+    <div class="panel-card shadow-sm mb-4">
+      <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap mb-3">
+        <div>
+          <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+            <span class="badge text-bg-light border">{{ feedback_categories.get(item.category, item.category) }}</span>
+            {% if item.status == 'pending' %}
+              <span class="status-pill pending">待处理</span>
+            {% elif item.status == 'replied' %}
+              <span class="status-pill success">已回复</span>
+            {% else %}
+              <span class="status-pill cancelled">已关闭</span>
+            {% endif %}
+          </div>
+          <h1 class="h4 fw-bold mb-1">{{ item.title or '（无标题）' }}</h1>
+          <div class="small text-secondary">用户 {{ item.user_key }} 提交于 {{ item.created_at }}</div>
+        </div>
+      </div>
+      <div class="feedback-message-body">{{ item.body }}</div>
+    </div>
+
+    {% if item.admin_reply %}
+    <div class="panel-card shadow-sm">
+      <h2 class="h5 fw-bold mb-3"><i class="bi bi-chat-dots me-1"></i>当前回复</h2>
+      <div class="d-flex gap-3">
+        <div class="feedback-admin-avatar"><i class="bi bi-shield-check"></i></div>
+        <div class="flex-grow-1">
+          <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+            <span class="fw-semibold">{{ item.reply_admin or '管理员' }}</span>
+            <span class="small text-secondary">{{ item.replied_at }}</span>
+          </div>
+          <div class="feedback-reply-body">{{ item.admin_reply }}</div>
+        </div>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="col-lg-5">
+    <div class="panel-card shadow-sm">
+      <h2 class="h5 fw-bold mb-3"><i class="bi bi-reply me-1"></i>回复用户</h2>
+      <form method="post" action="{{ url_for('admin_feedback_reply', feedback_id=item.feedback_id) }}">
+        <div class="mb-3">
+          <label class="form-label" for="replyBody">回复内容 <span class="text-danger">*</span></label>
+          <textarea class="form-control" id="replyBody" name="reply" rows="6" required
+                    placeholder="回复会展示给用户，并在其页面顶部提醒。可包含处理结果、说明或后续建议。"></textarea>
+        </div>
+        <div class="form-text mb-3">
+          回复后工单状态变为"已回复"，用户下次登录/刷新时会在顶部看到提醒。
+        </div>
+        <button class="btn btn-primary w-100">
+          <i class="bi bi-send me-1"></i>发送回复
+        </button>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock %}

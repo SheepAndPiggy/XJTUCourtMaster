@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import requests
 from requests import RequestException
+from requests.exceptions import ConnectTimeout, ReadTimeout
 from requests.adapters import HTTPAdapter
 from requests.cookies import RequestsCookieJar
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -54,6 +55,8 @@ COURT_PAY_TOKEN_SUFFIX = env_str(
     "COURT_PAY_TOKEN_SUFFIX",
     "synjoneshttp://202.117.17.144:8071",
 )
+BOOKING_LOGIN_CONNECT_TIMEOUT = env_float("BOOKING_LOGIN_CONNECT_TIMEOUT", 2.5)
+BOOKING_LOGIN_READ_TIMEOUT = env_float("BOOKING_LOGIN_READ_TIMEOUT", 5.0)
 
 
 @dataclass
@@ -67,6 +70,10 @@ class CaptchaBundle:
     track_position: Optional[Dict[str, float]] = None
     # S3: 出池消费时刻；release 归还时若已消费则丢弃而非复用。
     consumed_at: Optional[datetime] = None
+
+
+class BookingAuthUnavailable(RuntimeError):
+    """无法可靠判断认证状态，保留已有会话供下次校验。"""
 
 
 class MFARequiredError(Exception):
@@ -145,6 +152,26 @@ class UserSession(requests.Session):
 
         return super().request(method, self._url(url), **kwargs)
 
+    def configure_fast_auth(self) -> None:
+        """Use short, no-retry requests for the booking-window login path."""
+        if not hasattr(self, "_fast_auth_original"):
+            self._fast_auth_original = (self.default_timeout, getattr(self, "_retries", None))
+        self.default_timeout = (
+            max(0.2, float(BOOKING_LOGIN_CONNECT_TIMEOUT)),
+            max(0.5, float(BOOKING_LOGIN_READ_TIMEOUT)),
+        )
+        self._retries = 0
+        retry = Retry(
+            total=0,
+            connect=0,
+            read=0,
+            redirect=0,
+            status=0,
+            raise_on_status=False,
+        )
+        for adapter in self.adapters.values():
+            adapter.max_retries = retry
+
     @staticmethod
     def _cookie_to_dict(c: Cookie) -> Dict[str, Any]:
         return {
@@ -186,14 +213,22 @@ class UserSession(requests.Session):
         返回一个可 JSON 序列化的 dict，用于持久化与恢复 session。
         """
         cookies = [self._cookie_to_dict(c) for c in self.cookies]
+        default_timeout = self.default_timeout
+        retries = getattr(self, "_retries", None)
+        if hasattr(self, "_fast_auth_original"):
+            default_timeout, retries = self._fast_auth_original
 
         state = {
-            "default_timeout": self.default_timeout,
+            "default_timeout": (
+                list(default_timeout)
+                if isinstance(default_timeout, tuple)
+                else default_timeout
+            ),
             "verify": self.verify,
             "proxies": dict(self.proxies) if self.proxies else {},
             "headers": dict(self.headers),
             "cookies": cookies,
-            "retries": getattr(self, "_retries", None),
+            "retries": retries,
             "backoff": getattr(self, "_backoff", None),
         }
         return state
@@ -203,8 +238,13 @@ class UserSession(requests.Session):
         """
         根据 export_state() 得到的 dict 恢复一个新的 UserSession 实例。
         """
+        raw_timeout = state.get("default_timeout", 10.0)
+        if isinstance(raw_timeout, (list, tuple)) and len(raw_timeout) == 2:
+            default_timeout = (float(raw_timeout[0]), float(raw_timeout[1]))
+        else:
+            default_timeout = float(raw_timeout)
         sess = cls(
-            default_timeout=float(state.get("default_timeout", 10.0)),
+            default_timeout=default_timeout,
             user_agent=str(state.get("headers", {}).get("User-Agent", ""))
             or "Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)",
             retries=(
@@ -297,7 +337,7 @@ class UserSession(requests.Session):
                 "appId": COURT_CLIENT_APP_ID,
                 "mfaState": mfa_state,
             },
-            timeout=DEFAULT_TIMEOUT,
+            timeout=self.default_timeout,
         )
 
         if response.status_code == 200:
@@ -416,21 +456,67 @@ class UserSession(requests.Session):
             "deviceId": user_credict_dict["device_id"],
             "username": user_credict_dict["username"],
         }
-        if id_token := user_credict_dict.get("id_token"):
-            headers = {
-                "x-id-token": id_token,
-            }
-            try:
-                response = self.post(
-                    Urls.IF_LOGIN_URL.value, headers=headers, params=params
-                )
-                alive = response.json().get("data", {}).get("isAlive")
-                if alive:
-                    return True
-            except:
-                return False
-        else:
+        id_token = user_credict_dict.get("id_token")
+        if not id_token:
             return False
+        try:
+            response = self.post(Urls.IF_LOGIN_URL.value, headers={"x-id-token": id_token}, params=params)
+            if response.status_code == 401:
+                return False
+            response.raise_for_status()
+            alive = response.json().get("data", {}).get("isAlive")
+        except (RequestException, ValueError, AttributeError) as exc:
+            raise BookingAuthUnavailable(f"统一认证状态校验失败（{type(exc).__name__}），请检查认证服务连通性") from None
+        if alive in (True, False, "true", "false"):
+            return alive in (True, "true")
+        raise BookingAuthUnavailable("统一认证未返回有效的登录状态")
+
+    def probe_booking_app_session_strict(self) -> bool:
+        """Check an endpoint that redirects to login when the app session is missing."""
+        adapter = self.get_adapter(Urls.RESULT_URL.value)
+        old_retries = getattr(adapter, "max_retries", None)
+        if old_retries is not None:
+            adapter.max_retries = Retry(
+                total=0,
+                connect=0,
+                read=0,
+                redirect=0,
+                status=0,
+                raise_on_status=False,
+            )
+        try:
+            response = self.get(
+                Urls.RESULT_URL.value,
+                params={
+                    "page": 1,
+                    "rows": 1,
+                    "status": "",
+                    "iscomment": "",
+                    "stockSDate": "",
+                    "stockEDate": "",
+                },
+                headers={
+                    "Accept": "application/json, text/plain, */*",
+                    "X-Requested-With": COURT_X_REQUESTED_WITH,
+                    "Referer": f"{Urls.TIME_URL.value.rsplit('/', 1)[0]}/order/orderlist.html",
+                },
+                allow_redirects=False,
+                timeout=(1.0, 3.0),
+            )
+        except RequestException as exc:
+            logger.warning(f"⚠️预约应用严格登录态探测失败：{type(exc).__name__}: {exc}")
+            return False
+        finally:
+            if old_retries is not None:
+                adapter.max_retries = old_retries
+
+        if response.status_code in (301, 302, 303, 307, 308):
+            return False
+        try:
+            payload = response.json()
+        except Exception:
+            return False
+        return response.status_code == 200 and isinstance(payload, list)
 
     def _has_booking_app_cookie(self) -> bool:
         """
@@ -461,13 +547,15 @@ class UserSession(requests.Session):
             "merccode": 100001,
             "remark": "defaultProList",
         }
-        headers = {"Accept": "*/*"}
-
         try:
             response = self.get(
                 Urls.PLACE_URL.value,
                 params=params,
-                headers=headers,
+                headers={
+                    "Accept": "*/*",
+                    "X-Requested-With": COURT_X_REQUESTED_WITH,
+                    "Referer": Urls.TIME_URL.value,
+                },
                 allow_redirects=True,
                 timeout=(1.0, 3.0),
             )
@@ -527,6 +615,83 @@ class UserSession(requests.Session):
             f"⚠️预约应用登录态探测失败：无法确认有效登录态，final_url={final_url}, content_type={content_type}"
         )
         return False
+
+    def get_time_offset_precise(self, *, samples: int = 30):
+        """高精度测量学校时钟偏移（NTP 区间交集法）。
+
+        原理：HTTP Date 头只有秒级精度（向下截断），单次请求只能给出一个
+        宽 1s 的区间 [s - t_mid, s - t_mid + 1)。NTP 的 Marzullo 简化版思路：
+        发多个请求，每个样本的区间都必然包含真实偏移，取所有区间的**交集**，
+        交集宽度远小于 1s（实测 30 样本可锁到 ±30ms）。
+
+        返回 (offset_seconds, precision_seconds)；失败返回 (None, None)。
+        offset = school_now - local_now，正值表示学校时钟比本机快。
+        """
+        intervals = []
+        for _ in range(max(4, int(samples or 4))):
+            try:
+                before_ts = time.time()
+                adapter = self.get_adapter(Urls.TIME_URL.value)
+                old_retries = getattr(adapter, "max_retries", None)
+                if old_retries is not None:
+                    adapter.max_retries = Retry(
+                        total=0, connect=0, read=0, redirect=0, status=0,
+                        raise_on_status=False,
+                    )
+                try:
+                    response = self.get(
+                        Urls.TIME_URL.value,
+                        timeout=(0.5, 1.2),
+                        headers={
+                            "Accept": "*/*",
+                            "Cache-Control": "no-cache",
+                            "Pragma": "no-cache",
+                        },
+                    )
+                finally:
+                    if old_retries is not None:
+                        adapter.max_retries = old_retries
+                after_ts = time.time()
+                date_header = response.headers.get("Date")
+                if not date_header:
+                    continue
+                server_dt = parsedate_to_datetime(date_header)
+                if server_dt.tzinfo is None:
+                    server_dt = server_dt.replace(tzinfo=timezone.utc)
+                server_ts = server_dt.timestamp()
+                # Date 头向下截断到整秒：真实服务器时刻 ∈ [server_ts, server_ts+1)
+                # 真实偏移 = 真实服务器时刻 − 本机时刻，本机时刻取往返中点附近，
+                # 保守用 [server_ts - after, server_ts + 1 - before] 覆盖整个区间
+                intervals.append((server_ts - after_ts, server_ts + 1.0 - before_ts))
+            except Exception:
+                continue
+            # 采样间隔 60ms：既快又不至于让连接池压力成为风控特征
+            time.sleep(0.06)
+
+        if len(intervals) < 4:
+            return None, None
+
+        lo = max(i[0] for i in intervals)
+        hi = min(i[1] for i in intervals)
+        if lo < hi:
+            offset = (lo + hi) / 2.0
+            precision = (hi - lo) / 2.0
+            logger.info(
+                f"⏱️学校时钟高精度校准成功：offset={offset:+.3f}s "
+                f"±{precision * 1000:.0f}ms（区间交集法, 样本={len(intervals)}）"
+            )
+            return offset, precision
+
+        # 区间不相交（时钟在测量期间被调整，或个别样本 RTT 异常）：
+        # 退化为中位数中点，精度约 ±0.5s
+        import statistics as _stats
+        mids = sorted((a + b) / 2.0 for a, b in intervals)
+        offset = _stats.median(mids)
+        logger.warning(
+            f"⚠️学校时钟校准区间不相交（时钟可能被调整），退化中点估计："
+            f"offset={offset:+.3f}s ±500ms（样本={len(intervals)}）"
+        )
+        return offset, 0.5
 
     def get_time_sep(self, *, samples: int = 3):
         """获取当前系统和学校服务器的时间差，结果为后者减去前者，单位为秒。"""
@@ -734,8 +899,8 @@ class UserSession(requests.Session):
             next_url = urljoin(response.url, location)
             next_host = urlparse(next_url).netloc
             if expected_hosts and next_host not in expected_hosts:
-                raise RuntimeError(
-                    f"下一跳主机异常：期望 {sorted(expected_hosts)}，实际 {next_host}"
+                raise BookingAuthUnavailable(
+                    f"预约入口跳转到非预期主机（{urlparse(next_url).hostname}），请检查网络与官方入口"
                 )
             return response, next_url
 
@@ -837,6 +1002,8 @@ class UserSession(requests.Session):
                     )
 
                 _ensure_app_session(final_response)
+            except (BookingAuthUnavailable, RequestException):
+                raise
             except Exception as direct_exc:
                 logger.warning(f"⚠️纯 OAuth 直跳失败，改用兼容统一认证链路：{direct_exc}")
 
@@ -956,11 +1123,15 @@ class UserSession(requests.Session):
                         )
                         _ensure_app_session(home_resp)
 
+        except BookingAuthUnavailable:
+            raise
+        except RequestException as exc:
+            raise BookingAuthUnavailable(f"预约入口连接失败（{type(exc).__name__}）") from None
         except Exception as e:
-            logger.error(f"❌跳转到体育场馆预约应用失败：{e}")
+            logger.error(f"❌跳转到体育场馆预约应用失败：{type(e).__name__}")
             return False
 
-        ok = self.probe_booking_app_login()
+        ok = self.probe_booking_app_session_strict()
         if not ok:
             logger.warning(
                 f"⚠️预约应用跳转后仍未建立有效登录态：user={user_key}"
@@ -1152,8 +1323,8 @@ class UserSessionManager:
         if before >= low_watermark:
             return self.get_captcha_pool_snapshot(user_key)
 
-        appended: list[CaptchaBundle] = []
-        while before + len(appended) < high_watermark:
+        # 每个 bundle 生成后立即入池，提交线程不等待整批网络请求完成。
+        for _ in range(high_watermark - before):
             bundle = self.prefetch_captcha_once(
                 user_key,
                 max_age_seconds=max_age_seconds,
@@ -1161,20 +1332,20 @@ class UserSessionManager:
             )
             if bundle is None:
                 break
-            appended.append(bundle)
-
-        if appended:
             with lock:
                 self._drop_expired_captcha_locked(user_key)
                 pool = self._captcha_pools.setdefault(user_key, deque())
-                for bundle in appended:
-                    if bundle.expire_at > datetime.now(timezone.utc):
-                        pool.append(bundle)
+                if len(pool) < high_watermark and bundle.expire_at > datetime.now(timezone.utc):
+                    pool.append(bundle)
 
         return self.get_captcha_pool_snapshot(user_key)
 
     def acquire_captcha_bundle(
-        self, user_key: str, *, max_age_seconds: float = 6.0
+        self,
+        user_key: str,
+        *,
+        max_age_seconds: float = 6.0,
+        prefer_newest: bool = False,
     ) -> Optional[CaptchaBundle]:
         lock = self._get_captcha_lock(user_key)
         with lock:
@@ -1182,7 +1353,7 @@ class UserSessionManager:
             pool = self._captcha_pools.setdefault(user_key, deque())
             stats = self._ensure_captcha_stats(user_key)
             while pool:
-                bundle = pool.popleft()
+                bundle = pool.pop() if prefer_newest else pool.popleft()
                 if bundle.expire_at <= datetime.now(timezone.utc):
                     stats["expired"] = int(stats.get("expired") or 0) + 1
                     continue
@@ -1276,12 +1447,21 @@ class UserSessionManager:
                     logger.error(f"❌用户{user_key}登录验证失败！")
                     self.invalidate(user_key, delete_persist=False)
                     return None
-            except Exception:
-                # 验证异常：按无效处理更安全
-                self.invalidate(user_key, delete_persist=False)
-                return None
+            except BookingAuthUnavailable:
+                raise
+            except Exception as exc:
+                raise BookingAuthUnavailable(f"认证状态暂时无法校验（{type(exc).__name__}）") from None
 
         return ms.session
+
+    def probe_booking_app_session(self, user_key: str) -> bool:
+        session = self.get(user_key, validate=False)
+        if session is None:
+            return False
+        try:
+            return bool(session.probe_booking_app_session_strict())
+        except Exception:
+            return False
 
     def load(
         self,
@@ -1322,6 +1502,7 @@ class UserSessionManager:
         force_relogin: bool = False,
         ttl_seconds: Optional[int] = None,
         validate: bool = True,
+        fast_auth: bool = False,
     ) -> "UserSession":
         lock = self._get_user_lock(user_key)
         with lock:
@@ -1342,19 +1523,29 @@ class UserSessionManager:
 
             if not force_relogin:
                 # 先用内存
-                sess = self.get(user_key, validate=validate)
+                sess = self.get(user_key, validate=False)
+                if sess and fast_auth:
+                    sess.configure_fast_auth()
+                if sess and validate:
+                    sess = self.get(user_key, validate=True)
                 if sess:
                     logger.info(f"🎉用户{user_key}登录成功！(内存中读取)")
                     return sess
 
                 # 再尝试从持久化恢复
-                sess = self.load(user_key, ttl_seconds=ttl_seconds, validate=validate)
+                sess = self.load(user_key, ttl_seconds=ttl_seconds, validate=False)
+                if sess and fast_auth:
+                    sess.configure_fast_auth()
+                if sess and validate:
+                    sess = self.get(user_key, validate=True)
                 if sess:
                     logger.info(f"🎉用户{user_key}登录成功！(数据库恢复)")
                     return sess
 
             # 需要重登：创建新会话并登录
             new_sess = UserSession()
+            if fast_auth:
+                new_sess.configure_fast_auth()
             new_sess = new_sess.login(user_key, self._credict_store)
             self.set(user_key, new_sess, ttl_seconds=ttl_seconds, persist=True)
             return new_sess
@@ -1391,7 +1582,13 @@ class UserSessionManager:
 
         try:
             response = session.get(
-                Urls.PLACE_URL.value, params=params, headers={"Accept": "*/*"}
+                Urls.PLACE_URL.value,
+                params=params,
+                headers={
+                    "Accept": "*/*",
+                    "X-Requested-With": COURT_X_REQUESTED_WITH,
+                    "Referer": Urls.TIME_URL.value,
+                },
             )
         except RequestException as e:
             logger.error("❌获取场馆信息失败！")
@@ -1634,9 +1831,14 @@ class UserSessionManager:
         yzm = json.dumps(yzm) + pay_token
 
         data = {"param": json.dumps(param), "yzm": yzm, "json": "true"}
+        # 风控审计(2026-10-19): 原 headers 只有 Accept/Content-Type,缺 App WebView
+        # 必带的 X-Requested-With 与 Referer —— 与同会话其他请求不一致,是可聚类
+        # 的脚本特征。补齐为与真实 App 一致的最小集合。
         headers = {
             "Accept": "*/*",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": COURT_X_REQUESTED_WITH,
+            "Referer": f"{Urls.TIME_URL.value.rsplit('/', 1)[0]}/index.html",
         }
         connect_timeout = PAY_CONNECT_TIMEOUT
         read_timeout = PAY_READ_TIMEOUT
@@ -1644,6 +1846,7 @@ class UserSessionManager:
             connect_timeout = max(0.05, float(pay_timeout[0]))
             read_timeout = max(0.05, float(pay_timeout[1]))
 
+        old_retries = None
         try:
             t0 = time.perf_counter()
             adapter = session.get_adapter(Urls.PAY_URL)
@@ -1657,16 +1860,28 @@ class UserSessionManager:
                     status=0,
                     raise_on_status=False,
                 )
-            try:
-                response = session.post(
-                    Urls.PAY_URL,
-                    data=data,
-                    headers=headers,
-                    timeout=(connect_timeout, read_timeout),
-                )
-            finally:
-                if old_retries is not None:
-                    adapter.max_retries = old_retries
+
+            # S8: 拥塞期连接重试(2026-10-21 复盘)。开窗洪峰把学校 TCP 队列打满,
+            # 24 次 ConnectTimeout 全部集中在 8:39:54-8:40:07。ConnectTimeout 意味着
+            # 请求未到达服务器(没有提交语义),立即换连接重试是安全的;ReadTimeout
+            # 则请求可能已被受理,严禁重试。最多重试 2 次,间隔 80ms。
+            _connect_retry_left = 2
+            while True:
+                try:
+                    response = session.post(
+                        Urls.PAY_URL,
+                        data=data,
+                        headers=headers,
+                        timeout=(connect_timeout, read_timeout),
+                    )
+                    break
+                except ConnectTimeout:
+                    if _connect_retry_left <= 0:
+                        raise
+                    _connect_retry_left -= 1
+                    time.sleep(0.08)
+                except ReadTimeout:
+                    raise
             timing["submit"] = time.perf_counter() - t0
         except RequestException as exc:
             submit_elapsed = time.perf_counter() - t0
@@ -1677,10 +1892,24 @@ class UserSessionManager:
                 f"timeout=({connect_timeout:.3f}s,{read_timeout:.3f}s), "
                 f"error[{type(exc).__name__}: {exc}]"
             )
-            return None
+            # 返回带 network_error 标记的结果，供抢场主循环区分
+            # "网络超时/不可达"（不应计入黄金窗口放弃计数）与
+            # "服务器真实返回空响应"（计入）。BookingResult 容忍额外字段。
+            return BookingResult.from_dict(
+                {
+                    "result": "0",
+                    "message": f"__network_error__:{type(exc).__name__}",
+                }
+            )
+
+        finally:
+            if old_retries is not None:
+                adapter.max_retries = old_retries
 
         try:
             result = response.json()
+            if not isinstance(result, dict) or not any(k in result for k in ("result", "message", "object")):
+                return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
             result = BookingResult.from_dict(result)
             result_id = result.result
             message = result.message
@@ -1735,7 +1964,7 @@ class UserSessionManager:
                 f"content_type={content_type}, body_length={body_length}, "
                 f"error[{type(exc).__name__}: {exc}], body[{body}]"
             )
-            return None
+            return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
 
     def jump_to_booking_app(
         self, user_key, *, force: bool = False, verify: bool = True
@@ -1756,7 +1985,7 @@ class UserSessionManager:
 
         if verify and not force:
             try:
-                if session.probe_booking_app_login():
+                if session.probe_booking_app_session_strict():
                     return True
             except Exception:
                 pass
@@ -1767,7 +1996,7 @@ class UserSessionManager:
 
         if verify:
             try:
-                ok = bool(session.probe_booking_app_login())
+                ok = bool(session.probe_booking_app_session_strict())
             except Exception as e:
                 logger.warning(f"⚠️预约应用登录态校验异常：{e}")
                 return False

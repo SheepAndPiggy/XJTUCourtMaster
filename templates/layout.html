@@ -93,14 +93,16 @@
         {% if not is_admin %}
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'home' %}active{% endif %}" href="{{ url_for('home') }}">场馆广场</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'favorites' %}active{% endif %}" href="{{ url_for('favorites') }}">我的收藏</a></li>
-        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'tasks' or request.endpoint == 'task_detail' or request.endpoint == 'book_form' %}active{% endif %}" href="{{ url_for('tasks') }}">我的任务</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'tasks' or request.endpoint == 'task_detail' %}active{% endif %}" href="{{ url_for('tasks') }}">我的任务</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'my_courts' or request.endpoint == 'my_court_detail' %}active{% endif %}" href="{{ url_for('my_courts') }}">我的场次</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'pending_mfa_list' %}active{% endif %}" href="{{ url_for('pending_mfa_list') }}">短信验证{% if pending_mfa_count %}<span class="badge text-bg-warning ms-1">{{ pending_mfa_count }}</span>{% endif %}</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint in ['user_feedback_list', 'user_feedback_detail'] %}active{% endif %}" href="{{ url_for('user_feedback_list') }}">联系管理员{% if pending_feedback_count %}<span class="badge text-bg-success ms-1">{{ pending_feedback_count }}</span>{% endif %}</a></li>
         <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% else %}
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_dashboard' %}active{% endif %}" href="{{ url_for('admin_dashboard') }}">管理员面板</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_allowlist' %}active{% endif %}" href="{{ url_for('admin_allowlist') }}">允许登录名单</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_user_messages' %}active{% endif %}" href="{{ url_for('admin_user_messages') }}">用户留言</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint in ['admin_feedback', 'admin_feedback_detail'] %}active{% endif %}" href="{{ url_for('admin_feedback') }}">用户反馈{% if admin_pending_feedback_count %}<span class="badge text-bg-danger ms-1">{{ admin_pending_feedback_count }}</span>{% endif %}</a></li>
           <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_booked_slots' %}active{% endif %}" href="{{ url_for('admin_booked_slots') }}">成员场次汇总</a></li>
           <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_archived_tasks' %}active{% endif %}" href="{{ url_for('admin_archived_tasks') }}">归档任务分析</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
@@ -108,9 +110,15 @@
       </ul>
       <div class="nav-actions d-flex align-items-center gap-2 gap-xl-3 flex-nowrap ms-lg-3">
         <span class="user-pill"><i class="bi bi-person-circle me-1"></i>{{ current_user_key }}</span>
+          {% if session.get("user_key") and not session.get("is_admin") %}
+          <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('daily_challenge') }}">
+            <i class="bi bi-trophy me-1"></i>今日挑战
+          </a>
+          {% else %}
           <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('guide') }}">
             <i class="bi bi-journal-richtext me-1"></i>操作手册
           </a>
+          {% endif %}
           {% if session.get("user_key") and not session.get("is_admin") %}
               <button
                 class="btn btn-sm btn-outline-warning nav-refresh-btn"
@@ -172,6 +180,19 @@
             </div>
           </div>
         {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+  {% if not is_admin and pending_feedback_count %}
+    <section class="admin-user-message-panel mb-3" aria-label="工单回复提醒">
+      <div class="admin-user-message-panel-header">
+        <div>
+          <span class="badge text-bg-success"><i class="bi bi-chat-dots me-1"></i>工单有回复</span>
+          <span class="small text-secondary ms-2">{{ pending_feedback_count }} 条反馈已收到管理员回复</span>
+        </div>
+        <a class="btn btn-sm btn-outline-dark" href="{{ url_for('user_feedback_list') }}">
+          <i class="bi bi-arrow-right me-1"></i>查看回复
+        </a>
       </div>
     </section>
   {% endif %}

@@ -1,35 +1,54 @@
-# virtual env
+# Local configuration and credentials
 .env
+.env.*
+!.env.example
+.deepseek_sessions/
+*.pem
+*.key
+
+# Python / local tools
 .venv/
-
-# python cache
+venv/
 __pycache__/
-
-# vscode
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 .vscode/
-
-# logs
-logs/
-
-# dotenv
-.env
-
-# test
-test/
-
-# captcha data
-data/captcha.db
-
-# 持久化随机 SECRET_KEY（每实例独立，禁止入库）
-data/.secret_key
-
-# sync sh file
-sync_code.sh
-
-# codex file
+.idea/
+.DS_Store
 .agents/
 .codex/
+.claude/
 
-# my report file
+# Runtime data, generated files and backups
+data/*
+!data/.gitkeep
+logs/
+backups/
+*.db
+*.sqlite*
+*.sql
+*.sql.gz
+sync_code.sh
+
+# Local reports; source-controlled documentation uses Markdown and screenshots
+docs/account_*
+docs/booking_db_analysis_report.md
 docs/llm*
+docs/*.pdf
 docs/images/
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.toc
+*.xdv
+
+# Historical account-specific diagnostic scripts
+scripts/cap_login_*.py
+scripts/probe_online.py
+scripts/verify_probe_online.py

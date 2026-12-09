@@ -99,16 +99,37 @@
 
   <div class="col-lg-8">
     <div class="panel-card shadow-sm">
-      <div class="d-flex justify-content-between align-items-center gap-3 flex-wrap mb-3">
+      <div class="d-flex justify-content-between align-items-center gap-3 flex-wrap mb-2">
         <div>
-          <h2 class="h5 fw-bold mb-1">留言记录</h2>
+          <h2 class="h5 fw-bold mb-1">留言记录
+            {% if unread_count %}
+              <span class="badge text-bg-primary ms-1">{{ unread_count }} 条待确认</span>
+            {% endif %}
+          </h2>
           <div class="text-secondary small">
-            {% if selected_user %}当前筛选：{{ selected_user }}{% else %}显示最近 120 条{% endif %}
+            {% if selected_user %}当前筛选：{{ selected_user }}{% else %}显示全部留言{% endif %}
           </div>
         </div>
         {% if selected_user %}
           <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('admin_user_messages') }}">查看全部</a>
         {% endif %}
+      </div>
+
+      <div class="d-flex align-items-center gap-2 flex-wrap mb-3">
+        <span class="small text-secondary me-1">状态：</span>
+        <a class="btn btn-sm {{ 'btn-dark' if not state_filter else 'btn-outline-dark' }}"
+           href="{{ url_for('admin_user_messages', user_key=selected_user, category=category_filter) }}">全部</a>
+        <a class="btn btn-sm {{ 'btn-primary' if state_filter == 'active' else 'btn-outline-primary' }}"
+           href="{{ url_for('admin_user_messages', user_key=selected_user, state='active', category=category_filter) }}">待确认</a>
+        <a class="btn btn-sm {{ 'btn-secondary' if state_filter == 'inactive' else 'btn-outline-secondary' }}"
+           href="{{ url_for('admin_user_messages', user_key=selected_user, state='inactive', category=category_filter) }}">已关闭</a>
+        <span class="small text-secondary ms-3 me-1">类型：</span>
+        <a class="btn btn-sm {{ 'btn-dark' if not category_filter else 'btn-outline-dark' }}"
+           href="{{ url_for('admin_user_messages', user_key=selected_user, state=state_filter) }}">全部</a>
+        {% for cat in ['info', 'warning', 'success', 'danger'] %}
+        <a class="btn btn-sm {{ 'btn-dark' if category_filter == cat else 'btn-outline-dark' }}"
+           href="{{ url_for('admin_user_messages', user_key=selected_user, state=state_filter, category=cat) }}">{{ cat }}</a>
+        {% endfor %}
       </div>
 
       <div class="table-responsive">

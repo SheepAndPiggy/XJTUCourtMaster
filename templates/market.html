@@ -1,0 +1,857 @@
+{% extends "layout.html" %}
+{% block title %}场次交易市场{% endblock %}
+{% block content %}
+<style>
+/* ================= 场次交易市场 · 游戏商城风格 ================= */
+.market-page{
+  --gold: #f5c451;
+  --gold-soft: rgba(245,196,81,.16);
+  --violet: #8b5cf6;
+  --violet-deep: #1a1033;
+  --card-bg: linear-gradient(160deg, rgba(30,22,58,.94), rgba(17,12,34,.96));
+  --card-border: 1px solid rgba(167,139,250,.22);
+  color: #e8e4f5;
+  min-height: 100vh;
+  padding-bottom: 3rem;
+}
+
+/* 页面入场的星空底 + 流光 */
+.market-page{
+  position: relative;
+  background:
+    radial-gradient(1200px 500px at 15% -10%, rgba(139,92,246,.16), transparent 60%),
+    radial-gradient(900px 420px at 85% 0%, rgba(245,196,81,.10), transparent 55%),
+    linear-gradient(180deg, #0d0a1c 0%, #120d26 100%);
+}
+.market-page::before{
+  content:"";
+  position:fixed; inset:0;
+  background-image:
+    radial-gradient(1.5px 1.5px at 12% 22%, rgba(255,255,255,.5) 50%, transparent 51%),
+    radial-gradient(1px 1px at 68% 12%, rgba(255,255,255,.38) 50%, transparent 51%),
+    radial-gradient(1.5px 1.5px at 42% 64%, rgba(255,255,255,.28) 50%, transparent 51%),
+    radial-gradient(1px 1px at 88% 44%, rgba(255,255,255,.34) 50%, transparent 51%),
+    radial-gradient(1px 1px at 24% 82%, rgba(255,255,255,.3) 50%, transparent 51%),
+    radial-gradient(1.5px 1.5px at 76% 78%, rgba(255,255,255,.26) 50%, transparent 51%);
+  pointer-events:none;
+  animation: marketTwinkle 6s ease-in-out infinite alternate;
+  z-index:0;
+}
+@keyframes marketTwinkle{ from{opacity:.5} to{opacity:1} }
+
+.market-page > .container{ position:relative; z-index:1; }
+
+.market-hero{
+  padding: 2.2rem 0 1.4rem;
+  text-align:center;
+}
+.market-hero h1{
+  font-weight: 900;
+  letter-spacing:.06em;
+  background: linear-gradient(100deg, #f5c451 10%, #fff6d8 40%, #d9b3ff 75%, #f5c451 100%);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: marketShine 5s linear infinite;
+  margin-bottom:.4rem;
+}
+@keyframes marketShine{ to{ background-position: 200% center; } }
+.market-hero .sub{ color:#a99fc9; font-size:.95rem; }
+
+/* 我的场次条(挂单入口) */
+.market-inventory{
+  background: var(--card-bg);
+  border: var(--card-border);
+  border-radius: 20px;
+  padding: 1.1rem 1.2rem;
+  margin-bottom: 1.4rem;
+  box-shadow: 0 10px 34px rgba(0,0,0,.4);
+  backdrop-filter: blur(8px);
+}
+.market-inventory h2{
+  font-size:1rem; font-weight:800; color:var(--gold);
+  letter-spacing:.05em;
+  display:flex; align-items:center; gap:.5rem;
+  margin-bottom:.7rem;
+}
+.my-slot-chip{
+  display:inline-flex; align-items:center; gap:.55rem;
+  padding:.5rem .85rem; border-radius:14px;
+  background: rgba(139,92,246,.12);
+  border:1px solid rgba(167,139,250,.25);
+  margin:.2rem .35rem .2rem 0;
+  font-size:.88rem;
+  transition: all .2s ease;
+  cursor:pointer;
+}
+.my-slot-chip:hover{ background: rgba(139,92,246,.22); transform: translateY(-2px); }
+.my-slot-chip.listed{ opacity:.45; cursor:not-allowed; border-style:dashed; }
+.my-slot-chip .chip-day{ color:var(--gold); font-weight:700; }
+
+/* 商品卡网格 */
+.market-grid{
+  display:grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap:1.1rem;
+}
+.market-card{
+  position:relative;
+  background: var(--card-bg);
+  border: var(--card-border);
+  border-radius:20px;
+  overflow:hidden;
+  transition: transform .3s cubic-bezier(.2,.8,.3,1.2), box-shadow .3s ease, border-color .3s ease;
+  box-shadow: 0 8px 26px rgba(0,0,0,.38);
+  opacity:0;
+  transform: translateY(22px) scale(.97);
+  animation: cardIn .5s cubic-bezier(.2,.8,.3,1.15) forwards;
+}
+@keyframes cardIn{ to{ opacity:1; transform: translateY(0) scale(1); } }
+.market-card:nth-child(3n+1){ animation-delay:.05s }
+.market-card:nth-child(3n+2){ animation-delay:.14s }
+.market-card:nth-child(3n){ animation-delay:.23s }
+
+.market-card::before{
+  /* 卡片顶部流光扫过 */
+  content:"";
+  position:absolute; top:0; left:-80%;
+  width:60%; height:100%;
+  background: linear-gradient(100deg, transparent, rgba(245,196,81,.09), transparent);
+  transform: skewX(-18deg);
+  transition: left .7s ease;
+  pointer-events:none;
+  z-index:1;
+}
+.market-card:hover::before{ left:130%; }
+
+.market-card:hover{
+  transform: translateY(-7px) scale(1.015);
+  border-color: rgba(245,196,81,.55);
+  box-shadow: 0 18px 44px rgba(0,0,0,.55), 0 0 26px rgba(245,196,81,.14);
+}
+
+.card-rarity{
+  position:absolute; top:0; right:0;
+  padding:.28rem .7rem;
+  font-size:.72rem; font-weight:800; letter-spacing:.08em;
+  border-radius: 0 0 0 14px;
+  z-index:2;
+}
+.rarity-hot{
+  background: linear-gradient(135deg,#f43f5e,#fb923c);
+  color:#fff;
+  box-shadow: 0 2px 12px rgba(244,63,94,.5);
+  animation: rarityPulse 2.4s ease-in-out infinite;
+}
+@keyframes rarityPulse{ 0%,100%{filter:brightness(1)} 50%{filter:brightness(1.22)} }
+.rarity-normal{
+  background: linear-gradient(135deg,#3b82f6,#6366f1);
+  color:#fff;
+}
+
+.card-body{ padding: 1rem 1.1rem 1.1rem; position:relative; z-index:2; }
+.card-venue{
+  font-size:1.06rem; font-weight:800; color:#fff;
+  margin-bottom:.3rem;
+  display:flex; align-items:center; gap:.45rem;
+}
+.card-venue i{ color: var(--gold); }
+.card-meta{
+  display:flex; flex-wrap:wrap; gap:.4rem; margin:.55rem 0 .8rem;
+}
+.meta-tag{
+  font-size:.76rem;
+  padding:.22rem .6rem;
+  border-radius:999px;
+  background: rgba(139,92,246,.14);
+  border:1px solid rgba(167,139,250,.24);
+  color:#c4b5fd;
+}
+.meta-tag.day-tag{
+  background: var(--gold-soft);
+  border-color: rgba(245,196,81,.34);
+  color: var(--gold);
+  font-weight:700;
+}
+.card-owner{
+  font-size:.82rem; color:#9d93bd;
+  display:flex; justify-content:space-between; align-items:center;
+  margin-bottom:.85rem;
+}
+.card-owner .note{ color:#c9c0e8; }
+.card-actions{ display:flex; gap:.55rem; }
+.btn-market{
+  flex:1;
+  padding:.55rem 0;
+  border-radius:12px;
+  font-weight:800; font-size:.9rem;
+  border:none; cursor:pointer;
+  color:#1a1033;
+  background: linear-gradient(135deg, #f5c451, #f59e0b);
+  box-shadow: 0 4px 16px rgba(245,196,81,.3);
+  transition: transform .18s ease, box-shadow .18s ease, filter .18s ease;
+}
+.btn-market:hover{ transform: translateY(-2px); box-shadow: 0 8px 22px rgba(245,196,81,.45); filter:brightness(1.06); }
+.btn-market:active{ transform: translateY(0) scale(.98); }
+.btn-market.ghost{
+  background: transparent;
+  color:#c4b5fd;
+  border:1px solid rgba(167,139,250,.35);
+  box-shadow:none;
+}
+.btn-market.ghost:hover{ background: rgba(139,92,246,.14); color:#fff; }
+.btn-market:disabled{ opacity:.4; cursor:not-allowed; transform:none; }
+.req-count{
+  font-size:.75rem; color:#f0abfc;
+  display:inline-flex; align-items:center; gap:.25rem;
+}
+
+/* 我的交易区 tabs */
+.market-tabs{ display:flex; gap:.5rem; margin-bottom:1rem; flex-wrap:wrap; }
+.market-tab{
+  padding:.5rem 1.1rem; border-radius:999px;
+  font-size:.9rem; font-weight:700;
+  color:#a99fc9; cursor:pointer;
+  background: rgba(139,92,246,.1);
+  border:1px solid rgba(167,139,250,.2);
+  transition: all .2s ease;
+}
+.market-tab.active{
+  color:#1a1033;
+  background: linear-gradient(135deg,#f5c451,#f59e0b);
+  border-color: transparent;
+  box-shadow: 0 4px 16px rgba(245,196,81,.35);
+}
+.trade-pane{ display:none; }
+.trade-pane.active{ display:block; animation: cardIn .35s ease forwards; opacity:0; }
+.trade-row{
+  display:flex; justify-content:space-between; align-items:center; gap:1rem;
+  padding:.9rem 1.1rem;
+  background: var(--card-bg);
+  border: var(--card-border);
+  border-radius:16px;
+  margin-bottom:.6rem;
+  flex-wrap:wrap;
+  transition: border-color .2s ease, transform .2s ease;
+}
+.trade-row:hover{ border-color: rgba(245,196,81,.4); transform: translateX(4px); }
+.trade-row .t-info{ flex:1; min-width: 220px; }
+.trade-row .t-title{ font-weight:700; color:#fff; }
+.trade-row .t-sub{ font-size:.82rem; color:#9d93bd; margin-top:.15rem; }
+.trade-row .t-actions{ display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+.status-pill{
+  font-size:.75rem; font-weight:800; letter-spacing:.04em;
+  padding:.26rem .7rem; border-radius:999px;
+}
+.sp-accepted{ background:rgba(52,211,153,.16); color:#34d399; border:1px solid rgba(52,211,153,.35); }
+.sp-pending{ background:rgba(251,191,36,.14); color:#fbbf24; border:1px solid rgba(251,191,36,.32); }
+.sp-rejected{ background:rgba(244,63,94,.14); color:#fb7185; border:1px solid rgba(244,63,94,.32); }
+.sp-listed{ background:rgba(139,92,246,.16); color:#c4b5fd; border:1px solid rgba(167,139,250,.3); }
+.sp-agreed{ background:rgba(52,211,153,.16); color:#34d399; border:1px solid rgba(52,211,153,.35); }
+
+/* 凭证弹窗(游戏开箱风格) */
+.market-modal-mask{
+  position:fixed; inset:0; z-index:2000;
+  background: rgba(5,3,15,.78);
+  backdrop-filter: blur(6px);
+  display:none; align-items:center; justify-content:center;
+  padding:1rem;
+}
+.market-modal-mask.show{ display:flex; animation: fadeIn .25s ease; }
+@keyframes fadeIn{ from{opacity:0} to{opacity:1} }
+.market-modal{
+  width:min(680px, 96vw);
+  max-height: 90vh; overflow:auto;
+  background: linear-gradient(165deg, #241a48, #140e2c);
+  border:1px solid rgba(245,196,81,.4);
+  border-radius:24px;
+  padding:1.6rem;
+  box-shadow: 0 0 60px rgba(139,92,246,.35), 0 30px 80px rgba(0,0,0,.6);
+  animation: modalPop .4s cubic-bezier(.2,.9,.3,1.25);
+}
+@keyframes modalPop{ from{ transform: scale(.85) translateY(30px); opacity:0 } to{ transform:none; opacity:1 } }
+.market-modal h3{
+  color:var(--gold); font-weight:900; letter-spacing:.05em;
+  display:flex; align-items:center; gap:.5rem;
+  margin-bottom:1rem;
+}
+.cred-pair{ display:grid; grid-template-columns:1fr 1fr; gap:1rem; }
+.cred-item{
+  background: rgba(255,255,255,.04);
+  border:1px solid rgba(167,139,250,.24);
+  border-radius:16px; overflow:hidden;
+  text-align:center;
+}
+.cred-item img{ width:100%; display:block; }
+.cred-item .cap{ padding:.5rem; font-size:.82rem; color:#c4b5fd; }
+.cred-loading{
+  padding:2.4rem 0; text-align:center; color:#9d93bd;
+}
+.cred-loading .spinner{
+  width:38px;height:38px;margin:0 auto .8rem;
+  border:3px solid rgba(245,196,81,.2);
+  border-top-color: var(--gold);
+  border-radius:50%;
+  animation: spin .8s linear infinite;
+}
+@keyframes spin{ to{ transform: rotate(360deg) } }
+@media (max-width:768px){
+  .cred-pair{ grid-template-columns:1fr; }
+}
+
+/* ---- 沉浸式:整页深色(body + 导航 + 星空铺满) ---- */
+body.market-immersive{
+  background:
+    radial-gradient(1200px 500px at 15% -10%, rgba(139,92,246,.18), transparent 60%),
+    radial-gradient(900px 420px at 85% 0%, rgba(245,196,81,.10), transparent 55%),
+    linear-gradient(180deg, #0d0a1c 0%, #120d26 100%);
+  background-attachment: fixed;
+  color: #e8e4f5;
+}
+body.market-immersive .glass-nav{
+  background: linear-gradient(120deg, rgba(13,10,28,.92), rgba(26,16,51,.9));
+  border-bottom: 1px solid rgba(167,139,250,.18);
+  box-shadow: 0 10px 34px rgba(0,0,0,.5);
+}
+body.market-immersive .glass-nav .navbar-brand,
+body.market-immersive .glass-nav .nav-link{
+  color: #e8e4f5;
+}
+body.market-immersive .glass-nav .nav-link.active{ color: var(--gold); }
+/* 星空从 market-page 提升到 body 层 */
+body.market-immersive::before{
+  content:"";
+  position:fixed; inset:0;
+  background-image:
+    radial-gradient(1.5px 1.5px at 12% 22%, rgba(255,255,255,.5) 50%, transparent 51%),
+    radial-gradient(1px 1px at 68% 12%, rgba(255,255,255,.38) 50%, transparent 51%),
+    radial-gradient(1.5px 1.5px at 42% 64%, rgba(255,255,255,.28) 50%, transparent 51%),
+    radial-gradient(1px 1px at 88% 44%, rgba(255,255,255,.34) 50%, transparent 51%),
+    radial-gradient(1px 1px at 24% 82%, rgba(255,255,255,.3) 50%, transparent 51%),
+    radial-gradient(1.5px 1.5px at 76% 78%, rgba(255,255,255,.26) 50%, transparent 51%);
+  pointer-events:none;
+  animation: marketTwinkle 6s ease-in-out infinite alternate;
+  z-index:0;
+}
+/* market-page 自身透明融入 body,不再自带边界 */
+body.market-immersive .market-page{
+  background: transparent;
+}
+body.market-immersive .market-page::before{ display:none; }
+/* 返回按钮等 outline 元素适配深色 */
+body.market-immersive .btn-outline-dark{
+  color: #e8e4f5;
+  border-color: rgba(196,181,253,.4);
+}
+body.market-immersive .btn-outline-dark:hover{
+  background: rgba(139,92,246,.18);
+  color: #fff;
+}
+body.market-immersive .form-control{
+  background: rgba(255,255,255,.06);
+  border-color: rgba(167,139,250,.3);
+  color: #e8e4f5;
+}
+body.market-immersive .form-control::-webkit-calendar-picker-indicator{ filter: invert(.8); }
+
+/* ---- hero 光球装饰 ---- */
+.market-hero{ position:relative; }
+.market-orb{
+  position:absolute; border-radius:50%;
+  filter: blur(46px); opacity:.5;
+  pointer-events:none;
+  animation: orbFloat 9s ease-in-out infinite;
+}
+.market-orb-1{ width:220px;height:220px; left:8%; top:-30px;
+  background: radial-gradient(circle at 30% 30%, #8b5cf6, transparent 70%); }
+.market-orb-2{ width:180px;height:180px; right:10%; top:-10px;
+  background: radial-gradient(circle at 60% 40%, #f59e0b, transparent 70%);
+  animation-delay: -3s; }
+.market-orb-3{ width:140px;height:140px; left:46%; top:30px;
+  background: radial-gradient(circle at 50% 50%, #ec4899, transparent 70%);
+  animation-delay: -6s; }
+@keyframes orbFloat{
+  0%,100%{ transform: translateY(0) scale(1); }
+  50%{ transform: translateY(-18px) scale(1.08); }
+}
+
+/* ---- 卡片细节打磨 ---- */
+.market-card{
+  backdrop-filter: blur(8px);
+  box-shadow: 0 8px 26px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.06);
+}
+.market-card::after{
+  /* 内侧金边呼吸 */
+  content:"";
+  position:absolute; inset:0;
+  border-radius:20px;
+  border:1px solid transparent;
+  background: linear-gradient(150deg, rgba(245,196,81,.24), transparent 40%, transparent 70%, rgba(139,92,246,.24)) border-box;
+  -webkit-mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity:0;
+  transition: opacity .3s ease;
+  pointer-events:none;
+  z-index:2;
+}
+.market-card:hover::after{ opacity:1; }
+
+/* ---- 空状态美化 ---- */
+.market-empty-art{
+  font-size:3rem;
+  margin-bottom:.8rem;
+  background: linear-gradient(135deg, #f5c451, #8b5cf6);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: emptyBob 3s ease-in-out infinite;
+  display:inline-block;
+}
+@keyframes emptyBob{ 0%,100%{transform:translateY(0)} 50%{transform:translateY(-8px)} }
+
+/* ---- 场次日历矩阵 ---- */
+.market-calendar-wrap{
+  background: var(--card-bg);
+  border: var(--card-border);
+  border-radius: 22px;
+  padding: 1rem;
+  /* 只在容器内横向滚动，绝不撑破页面 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  box-shadow: 0 10px 34px rgba(0,0,0,.4);
+  -webkit-overflow-scrolling: touch;
+}
+.market-calendar{
+  width: 100%;
+  /* 固定布局：列宽按表头平均分配，内容再长也不会把表格撑宽 */
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 6px;
+  /* 窄屏时保底宽度，由容器滚动兜住（不溢出到页面） */
+  min-width: 720px;
+}
+/* 列宽分配：首列日期窄一些，其余时段列均分 */
+.market-calendar thead th.mc-corner{ width: 88px; }
+.market-calendar thead th.mc-time-head{ width: auto; }
+.market-calendar td.mc-cell{
+  /* table-layout:fixed 下用 width 控制，内容自动换行 */
+  width: auto;
+  overflow: hidden;
+}
+.market-calendar th, .market-calendar td{
+  padding: 0;
+}
+.mc-corner{ width:96px; }
+.mc-corner-label{
+  font-size:.78rem; color:#7d74a3;
+  font-weight:700; letter-spacing:.06em;
+  padding:.4rem; text-align:center;
+  writing-mode: horizontal-tb;
+}
+.mc-time-head{
+  padding:.55rem .4rem !important;
+  text-align:center;
+  font-size:.86rem; font-weight:800;
+  color:var(--gold);
+  background: rgba(139,92,246,.10);
+  border:1px solid rgba(167,139,250,.18);
+  border-radius:12px;
+  white-space:nowrap;
+}
+.mc-day-head{
+  padding:.55rem .6rem !important;
+  text-align:center;
+  border-radius:12px;
+  background: rgba(139,92,246,.10);
+  border:1px solid rgba(167,139,250,.18);
+  min-width:92px;
+}
+.mc-day-num{ font-size:1.02rem; font-weight:800; color:#fff; }
+.mc-day-week{ font-size:.74rem; color:#9d93bd; margin-top:.15rem; }
+.mc-today{ background: rgba(245,196,81,.14); border-color: rgba(245,196,81,.4); }
+.mc-today .mc-day-num{ color: var(--gold); }
+.mc-today .mc-day-week{ color:#f5c451; }
+
+.mc-cell{
+  min-width:118px;
+  /* 2026-10-26 修复：原 height:96px 固定高度 + overflow:hidden 会裁掉
+     同一格子里的第 2 个及以后的场次卡（用户误以为场次丢失）。
+     改为最小高度 + 让内容撑开，格子随场次数增长。 */
+  min-height: 96px;
+  height: auto;
+  vertical-align: top;
+  border-radius:14px;
+  background: rgba(255,255,255,.025);
+  border:1px dashed rgba(139,92,246,.14);
+  transition: background .25s ease, border-color .25s ease;
+}
+.mc-cell.mc-has-slot{
+  background: rgba(139,92,246,.07);
+  border:1px solid rgba(139,92,246,.2);
+}
+.mc-cell.mc-today-cell{ border-color: rgba(245,196,81,.16); }
+.mc-empty{ min-height:60px; }
+
+.mc-slot-card{
+  padding:.55rem .6rem;
+  margin-bottom: .35rem;
+  border-radius:12px;
+  background: linear-gradient(155deg, rgba(99,102,241,.24), rgba(139,92,246,.16));
+  border:1px solid rgba(167,139,250,.32);
+  cursor:pointer;
+  display:flex; flex-direction:column; justify-content:center; gap:.2rem;
+  transition: transform .2s cubic-bezier(.2,.8,.3,1.3), box-shadow .2s ease, border-color .2s ease, filter .2s ease;
+  position:relative;
+  overflow:hidden;
+}
+.mc-slot-card::before{
+  content:"";
+  position:absolute; top:0; left:-90%;
+  width:55%; height:100%;
+  background: linear-gradient(100deg, transparent, rgba(255,255,255,.16), transparent);
+  transform: skewX(-20deg);
+  transition: left .6s ease;
+  pointer-events:none;
+}
+.mc-slot-card:hover::before{ left:140%; }
+.mc-slot-card:hover{
+  transform: translateY(-3px) scale(1.03);
+  border-color: rgba(245,196,81,.6);
+  box-shadow: 0 10px 26px rgba(0,0,0,.45), 0 0 18px rgba(245,196,81,.18);
+  z-index:3;
+}
+.mc-slot-card.mc-mine{
+  background: linear-gradient(155deg, rgba(245,196,81,.26), rgba(245,158,11,.16));
+  border-color: rgba(245,196,81,.4);
+}
+.mc-slot-card.mc-agreed{
+  background: linear-gradient(155deg, rgba(52,211,153,.24), rgba(5,150,105,.16));
+  border-color: rgba(52,211,153,.42);
+}
+.mc-slot-card:last-child{ margin-bottom: 0; }
+.mc-slot-venue{
+  font-size:.86rem; font-weight:800; color:#fff;
+  line-height:1.25;
+  display:flex; align-items:flex-start; gap:.3rem;
+  /* 长场馆名在固定列宽内换行，不撑列 */
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.mc-cred-ico{ color:#34d399; flex:0 0 auto; }
+.mc-slot-field{ font-size:.74rem; color:#c4b5fd; }
+.mc-slot-owner{
+  font-size:.72rem; color:#9d93bd;
+  display:flex; align-items:center; gap:.35rem;
+  flex-wrap:wrap;
+}
+.mc-mine-tag, .mc-ok-tag, .mc-pending-tag{
+  font-size:.68rem; font-weight:800;
+  padding:.1rem .45rem; border-radius:999px;
+}
+.mc-mine-tag{ background:rgba(245,196,81,.2); color:var(--gold); }
+.mc-ok-tag{ background:rgba(52,211,153,.18); color:#34d399; }
+.mc-pending-tag{ background:rgba(251,191,36,.16); color:#fbbf24; }
+.mc-owner-name{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
+.mc-hot{
+  font-size:.66rem; font-weight:800;
+  color:#fff;
+  background: linear-gradient(135deg,#f43f5e,#fb923c);
+  padding:.1rem .45rem; border-radius:999px;
+  animation: rarityPulse 2.4s ease-in-out infinite;
+}
+
+.market-calendar-legend{
+  display:flex; gap:1.3rem; flex-wrap:wrap;
+  margin-top:.9rem; padding:0 .4rem;
+  font-size:.8rem; color:#a99fc9;
+}
+.market-calendar-legend span{ display:inline-flex; align-items:center; gap:.4rem; }
+.legend-dot{ width:12px; height:12px; border-radius:4px; display:inline-block; }
+
+/* 日历移动端: 横向滚动提示 */
+@media (max-width:768px){
+  .market-calendar-wrap{ padding:.6rem; }
+  .mc-corner{ width:74px; }
+  .mc-cell{ min-width:100px; height:88px; }
+}
+
+/* toast */
+.market-toast{
+  position:fixed; top:22px; left:50%; transform:translateX(-50%) translateY(-80px);
+  z-index:3000;
+  padding:.75rem 1.4rem;
+  border-radius:14px;
+  font-weight:700;
+  background: linear-gradient(135deg,#7c3aed,#5b21b6);
+  color:#fff;
+  box-shadow: 0 10px 34px rgba(124,58,237,.5);
+  transition: transform .35s cubic-bezier(.2,.9,.3,1.3);
+  pointer-events:none;
+}
+.market-toast.show{ transform:translateX(-50%) translateY(0); }
+.market-toast.ok{ background: linear-gradient(135deg,#059669,#10b981); }
+.market-toast.err{ background: linear-gradient(135deg,#dc2626,#ef4444); }
+</style>
+<div class="market-page">
+  <div class="container">
+    <div class="market-hero">
+      <div class="market-orb market-orb-1"></div>
+      <div class="market-orb market-orb-2"></div>
+      <div class="market-orb market-orb-3"></div>
+      <h1>场次交易市场</h1>
+      <div class="sub">浏览所有成员的场次 · 向场主发起使用请求 · 成交后获得入场凭证</div>
+    </div>
+
+    {# ============ 场次日历矩阵 ============ #}
+    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+      <h2 class="h5 fw-bold mb-0" style="color:var(--gold)"><i class="bi bi-calendar3 me-2"></i>场次日历
+        <span class="small ms-2" style="color:#a99fc9">所有人的今日及之后场次 · 点格子里的场次卡发起请求</span>
+      </h2>
+      <form class="d-flex gap-2 align-items-center" method="get">
+        <input class="form-control form-control-sm" type="date" name="day" value="{{ selected_day }}" max="{{ today }}" style="max-width:170px;">
+        <button class="btn btn-sm btn-market" style="padding:.35rem 1rem;">跳转</button>
+        {% if selected_day %}<a class="btn btn-sm btn-market ghost" href="{{ url_for('market_page') }}">四日视图</a>{% endif %}
+      </form>
+    </div>
+
+    {% if time_slots %}
+    <div class="market-calendar-wrap">
+      <table class="market-calendar">
+        <thead>
+          <tr>
+            <th class="mc-corner">
+              <div class="mc-corner-label">日期 \ 时段</div>
+            </th>
+            {% for t in time_slots %}
+            <th class="mc-time-head">{{ t.label }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in calendar_rows %}
+          <tr class="{% if row.is_today %}mc-today-row{% endif %}">
+            <th class="mc-day-head {% if row.is_today %}mc-today{% endif %}">
+              <div class="mc-day-num">{{ row.label }}</div>
+              <div class="mc-day-week">{{ row.weekday }}{% if row.is_today %} · 今天{% endif %}</div>
+            </th>
+            {% for t in time_slots %}
+            {% set cell_slots = cells.get((row.day, t.key)) %}
+            <td class="mc-cell {% if cell_slots %}mc-has-slot{% endif %} {% if row.is_today %}mc-today-cell{% endif %}">
+              {% if cell_slots %}
+                {% for s in cell_slots %}
+                <div class="mc-slot-card {% if s.owner_key == current_user_key %}mc-mine{% endif %} {% if s.i_accepted %}mc-agreed{% endif %}"
+                     {% if s.owner_key != current_user_key %}data-request-sync="{{ s.sync_id }}"{% endif %}
+                     {% if s.i_accepted %}data-view-cred="{{ s.sync_id }}" role="button"{% endif %}
+                     title="{{ s.owner_note or s.owner_key }}{% if s.field_name %} · {{ s.field_name }}{% endif %}{% if s.note %} · {{ s.note }}{% endif %}">
+                  <div class="mc-slot-venue">
+                    {% if s.i_accepted %}<i class="bi bi-ticket-perforated-fill mc-cred-ico"></i>{% endif %}
+                    {{ s.service_name or '场馆' }}
+                  </div>
+                  <div class="mc-slot-field">{% if s.field_name %}{{ s.field_name }}{% endif %}</div>
+                  <div class="mc-slot-owner">
+                    {% if s.owner_key == current_user_key %}
+                      <span class="mc-mine-tag">我的</span>
+                    {% elif s.i_accepted %}
+                      <span class="mc-ok-tag">已获同意 · 点看凭证</span>
+                    {% elif s.i_requested %}
+                      <span class="mc-pending-tag">请求中</span>
+                    {% else %}
+                      <span class="mc-owner-name">{{ s.owner_note or s.owner_key }}</span>
+                    {% endif %}
+                    {% if s.pending_requests %}<span class="mc-hot">{{ s.pending_requests }}人申请</span>{% endif %}
+                  </div>
+                </div>
+                {% endfor %}
+              {% else %}
+                <div class="mc-empty"></div>
+              {% endif %}
+            </td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="market-calendar-legend">
+      <span><span class="legend-dot" style="background:linear-gradient(135deg,#f5c451,#f59e0b)"></span>我的场次</span>
+      <span><span class="legend-dot" style="background:linear-gradient(135deg,#8b5cf6,#6366f1)"></span>可请求</span>
+      <span><span class="legend-dot" style="background:linear-gradient(135deg,#34d399,#059669)"></span>已获同意</span>
+      <span><span class="legend-dot" style="background:#f43f5e"></span>N 人申请中</span>
+    </div>
+    {% else %}
+    <div class="market-inventory text-center" style="padding:2.6rem">
+      <span class="market-empty-art"><i class="bi bi-calendar-x"></i></span>
+      <div style="color:#a99fc9">这四天里还没有任何场次进入市场——抢到场次后这里会自动出现</div>
+    </div>
+    {% endif %}
+
+    {# ============ 我的交易 ============ #}
+    <div class="market-inventory mt-4">
+      <h2><i class="bi bi-person-lines-fill"></i>我的交易</h2>
+      <div class="market-tabs">
+        <div class="market-tab active" data-pane="received">收到的请求（{{ my_received|length }}）</div>
+        <div class="market-tab" data-pane="sent">我发起的（{{ my_sent|length }}）</div>
+      </div>
+
+      <div class="trade-pane active" data-pane="received">
+        {% for r in my_received %}
+        <div class="trade-row">
+          <div class="t-info">
+            <div class="t-title">{{ r.requester_note or r.requester_key }} 想要你的场次</div>
+            <div class="t-sub">{{ r.target_day }} · {{ r.time_no }} · {{ r.service_name }}{% if r.message %} ｜ 留言：{{ r.message }}{% endif %}</div>
+          </div>
+          <div class="t-actions">
+            <button class="btn-market" style="padding:.4rem 1rem;font-size:.82rem" data-respond-request="{{ r.request_id }}" data-accept="1">同意</button>
+            <button class="btn-market ghost" style="padding:.4rem 1rem;font-size:.82rem" data-respond-request="{{ r.request_id }}" data-accept="0">拒绝</button>
+          </div>
+        </div>
+        {% else %}
+        <div class="text-secondary small">暂时没有收到交易请求。</div>
+        {% endfor %}
+      </div>
+
+      <div class="trade-pane" data-pane="sent">
+        {% for r in my_sent %}
+        <div class="trade-row">
+          <div class="t-info">
+            <div class="t-title">{{ r.service_name }} · {{ r.time_no }}</div>
+            <div class="t-sub">场主：{{ r.owner_note or r.owner_key }} ｜ {{ r.target_day }}
+              <span class="status-pill sp-{{ r.status|lower }} ms-1">{{ {'PENDING':'等待对方','ACCEPTED':'已同意','REJECTED':'被拒绝','WITHDRAWN':'已撤回'}[r.status] }}</span>
+            </div>
+          </div>
+          <div class="t-actions">
+            {% if r.status == 'ACCEPTED' %}
+            <button class="btn-market" style="padding:.4rem 1rem;font-size:.82rem" data-view-cred="{{ r.sync_id }}"><i class="bi bi-ticket-perforated me-1"></i>查看凭证</button>
+            {% elif r.status == 'PENDING' %}
+            <button class="btn-market ghost" style="padding:.4rem 1rem;font-size:.82rem" data-withdraw-request="{{ r.request_id }}">撤回</button>
+            {% endif %}
+          </div>
+        </div>
+        {% else %}
+        <div class="text-secondary small">还没有发起过交易请求。</div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  {# 凭证弹窗 #}
+  <div class="market-modal-mask" id="credMask">
+    <div class="market-modal">
+      <h3><i class="bi bi-ticket-perforated-fill"></i>场次凭证</h3>
+      <div id="credContent"><div class="cred-loading"><div class="spinner"></div>正在召唤凭证…</div></div>
+      <div class="text-end mt-3">
+        <button class="btn-market ghost" style="padding:.5rem 1.4rem" id="credCloseBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="market-toast" id="marketToast"></div>
+</div>
+
+<script>
+(function () {
+  // 沉浸式深色模式:整个页面(含导航/底部)统一进深色,消除与浅色 body 的割裂。
+  document.body.classList.add('market-immersive');
+  window.addEventListener('pagehide', function () {
+    document.body.classList.remove('market-immersive');
+  });
+
+  const CSRF = "{{ csrf_token if csrf_token is defined else '' }}";
+  const toast = document.getElementById('marketToast');
+  function showToast(msg, ok) {
+    toast.textContent = msg;
+    toast.className = 'market-toast show ' + (ok === true ? 'ok' : (ok === false ? 'err' : ''));
+    setTimeout(() => toast.classList.remove('show'), 2600);
+  }
+  function post(url, data) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF },
+      body: JSON.stringify(data || {})
+    }).then(r => r.json()).catch(() => ({ ok: false, message: '网络错误' }));
+  }
+
+  // ---- 发起使用请求(日历卡片委托) ----
+  document.querySelector('.market-calendar-wrap').addEventListener('click', function (e) {
+    const card = e.target.closest('.mc-slot-card');
+    if (!card) return;
+    const cred = e.target.closest('[data-view-cred]') || (card.hasAttribute('data-view-cred') ? card : null);
+    if (cred) { openCredential(cred.getAttribute('data-view-cred')); return; }
+    if (!card.hasAttribute('data-request-sync')) return;
+    const syncId = card.getAttribute('data-request-sync');
+    const message = prompt('给场主留言（可留空）：') ?? '';
+    if (message === null) return;
+    post(`/market/api/slot/${syncId}/request`, { message }).then(d => {
+      showToast(d.message, d.ok);
+      if (d.ok) setTimeout(() => location.reload(), 900);
+    });
+  });
+
+  // ---- 撤回我的请求 ----
+  document.querySelectorAll('[data-withdraw-request]').forEach(btn => {
+    btn.addEventListener('click', function () {
+      if (!confirm('确定撤回该请求？')) return;
+      post(`/market/api/request/${this.getAttribute('data-withdraw-request')}/withdraw`).then(d => {
+        showToast(d.message, d.ok);
+        if (d.ok) setTimeout(() => location.reload(), 900);
+      });
+    });
+  });
+
+  // ---- 处理收到的请求 ----
+  document.querySelectorAll('[data-respond-request]').forEach(btn => {
+    btn.addEventListener('click', function () {
+      const accept = this.getAttribute('data-accept') === '1';
+      if (accept && !confirm('同意后对方将获得你的订单凭证（含二维码），确定？')) return;
+      post(`/market/api/request/${this.getAttribute('data-respond-request')}/respond`, { accept }).then(d => {
+        showToast(d.message, d.ok);
+        if (d.ok) setTimeout(() => location.reload(), 900);
+      });
+    });
+  });
+
+  // ---- 凭证弹窗 ----
+  const credMask = document.getElementById('credMask');
+  const credContent = document.getElementById('credContent');
+  function openCredential(syncId) {
+    credMask.classList.add('show');
+    credContent.innerHTML = '<div class="cred-loading"><div class="spinner"></div>正在召唤凭证…</div>';
+    fetch(`/market/api/slot/${syncId}/credential`)
+      .then(r => r.json())
+      .then(d => {
+        if (!d.ok) { credContent.innerHTML = `<div class="cred-loading">${d.message || '无权查看'}</div>`; return; }
+        credContent.innerHTML = `
+          <div class="cred-pair">
+            <div class="cred-item">
+              <img src="${d.page_screenshot}" alt="订单页">
+              <div class="cap">订单页截图</div>
+            </div>
+            <div class="cred-item">
+              <img src="${d.qr_screenshot}" alt="二维码">
+              <div class="cap">入场二维码</div>
+            </div>
+          </div>`;
+      });
+  }
+  document.querySelectorAll('[data-view-cred]').forEach(btn => {
+    btn.addEventListener('click', function () { openCredential(this.getAttribute('data-view-cred')); });
+  });
+  document.getElementById('credCloseBtn').addEventListener('click', () => credMask.classList.remove('show'));
+  credMask.addEventListener('click', e => { if (e.target === credMask) credMask.classList.remove('show'); });
+
+  // ---- tabs ----
+  document.querySelectorAll('.market-tab').forEach(tab => {
+    tab.addEventListener('click', function () {
+      document.querySelectorAll('.market-tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.trade-pane').forEach(p => p.classList.remove('active'));
+      this.classList.add('active');
+      document.querySelector(`.trade-pane[data-pane="${this.dataset.pane}"]`).classList.add('active');
+    });
+  });
+})();
+</script>
+{% endblock %}

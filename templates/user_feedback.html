@@ -1,0 +1,104 @@
+{% extends "layout.html" %}
+{% block title %}联系管理员{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">Contact Admin</div>
+    <h1 class="h3 fw-bold mb-2">联系管理员</h1>
+    <p class="text-secondary mb-0">遇到抢场问题、账号疑问或功能建议？提交反馈工单，管理员会尽快回复你。</p>
+  </div>
+  <a class="btn btn-outline-dark btn-lg" href="{{ url_for('home') }}">返回首页</a>
+</div>
+
+<div class="row g-4">
+  <div class="col-lg-5">
+    <div class="panel-card shadow-sm">
+      <h2 class="h5 fw-bold mb-3"><i class="bi bi-pencil-square me-1"></i>新建反馈</h2>
+      <form method="post" action="{{ url_for('user_feedback_create') }}">
+        <div class="mb-3">
+          <label class="form-label">类型</label>
+          <div class="row g-2">
+            {% for key, label in feedback_categories.items() %}
+            <div class="col-6">
+              <input class="btn-check" type="radio" name="category" id="fbCat{{ key }}"
+                     value="{{ key }}" {% if loop.first %}checked{% endif %}>
+              <label class="btn btn-outline-dark w-100 feedback-cat-btn" for="fbCat{{ key }}">
+                {{ label }}
+              </label>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label" for="fbTitle">标题 <span class="text-secondary small">（可选）</span></label>
+          <input class="form-control" id="fbTitle" name="title" maxlength="120"
+                 placeholder="一句话概括，例如：抢场时段怎么选">
+        </div>
+
+        <div class="mb-3">
+          <label class="form-label" for="fbBody">详细描述 <span class="text-danger">*</span></label>
+          <textarea class="form-control" id="fbBody" name="body" rows="6" required
+                    placeholder="请描述遇到的问题或建议，尽量包含任务编号、场馆、时段等关键信息，方便管理员快速定位。"></textarea>
+        </div>
+
+        <button class="btn btn-primary w-100">
+          <i class="bi bi-send me-1"></i>提交反馈
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="col-lg-7">
+    <div class="panel-card shadow-sm">
+      <div class="d-flex justify-content-between align-items-center gap-3 flex-wrap mb-3">
+        <div>
+          <h2 class="h5 fw-bold mb-1"><i class="bi bi-inbox me-1"></i>我的工单</h2>
+          <div class="text-secondary small">共 {{ items|length }} 条，管理员回复后会在页面顶部提醒。</div>
+        </div>
+      </div>
+
+      {% if items %}
+      <div class="list-group feedback-list">
+        {% for item in items %}
+        <a class="list-group-item list-group-item-action feedback-item"
+           href="{{ url_for('user_feedback_detail', feedback_id=item.feedback_id) }}">
+          <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap">
+            <div class="flex-grow-1">
+              <div class="d-flex align-items-center gap-2 flex-wrap mb-1">
+                <span class="badge text-bg-light border">{{ feedback_categories.get(item.category, item.category) }}</span>
+                {% if item.status == 'pending' %}
+                  <span class="status-pill pending">待处理</span>
+                {% elif item.status == 'replied' %}
+                  <span class="status-pill success">已回复</span>
+                {% else %}
+                  <span class="status-pill cancelled">已关闭</span>
+                {% endif %}
+                {% if item.status == 'replied' %}
+                  <span class="badge text-bg-success"><i class="bi bi-chat-dots me-1"></i>有管理员回复</span>
+                {% endif %}
+              </div>
+              <div class="fw-semibold">{{ item.title or feedback_categories.get(item.category, '反馈') }}</div>
+              <div class="small text-secondary feedback-body-preview">{{ item.body }}</div>
+            </div>
+            <div class="text-end small text-secondary flex-shrink-0">
+              <div>{{ item.created_at }}</div>
+              {% if item.replied_at %}
+                <div class="mt-1 text-success">回复于 {{ item.replied_at }}</div>
+              {% endif %}
+            </div>
+          </div>
+        </a>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty-panel py-5 text-center">
+        <span class="empty-icon"><i class="bi bi-chat-dots"></i></span>
+        <div class="empty-title">还没有反馈工单</div>
+        <div class="empty-sub">遇到问题或有建议，点击左侧表单提交第一条反馈吧。</div>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

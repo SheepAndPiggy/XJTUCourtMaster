@@ -96,6 +96,12 @@ def _create_booking_job_for_user(
     advanceday = venue.get("advanceday")
     if advanceday is None:
         raise AIToolError("该场馆 advanceday 为空，无法自动计算开放日")
+    try:
+        advanceday_int = int(advanceday)
+    except (TypeError, ValueError) as exc:
+        raise AIToolError(
+            f"场馆 {venue_id} 的 advanceday 不是合法整数（{advanceday!r}），无法计算开放日"
+        ) from exc
 
     user_key = _resolve_user_key(ctx, user_key)
     _ensure_user_exists(ctx, user_key)
@@ -112,12 +118,13 @@ def _create_booking_job_for_user(
     field_priority = (field_priority or "").strip()
     try:
         parallel_submitters = int(parallel_submitters or 1)
-    except Exception:
-        parallel_submitters = 1
-    parallel_submitters = 3 if parallel_submitters >= 3 else 1
+    except (TypeError, ValueError) as exc:
+        raise AIToolError("parallel_submitters 必须是整数") from exc
+    if parallel_submitters not in (1, 3):
+        raise AIToolError("parallel_submitters 只支持 1（默认）或 3（极强竞争模式）")
     note = (note or "").strip()
 
-    open_day = compute_booking_open_day(target_day, int(advanceday))
+    open_day = compute_booking_open_day(target_day, advanceday_int)
     prepare_at = compute_nearest_prepare_datetime(
         (ctx.app_config or {}).get("TZ_NAME", "Asia/Shanghai")
     )
@@ -208,11 +215,24 @@ def _create_booking_job_for_user(
             }
 
         if not candidate_summary.get("ok"):
-            raise AIToolError(
-                "没有在数据库中找到该目标日期、场馆和时段的候选场次。"
-                "抢场阶段不会联网拉取场次，请先点击“获取当前日期”刷新缓存，"
-                f"或调整场馆/日期/时段。本次场次准备结果：{slot_prepare_result.get('message')}"
-            )
+            # 明确区分两条失败路径，避免 AI 被误导：
+            # 1) 网络准备场次失败（slot_prepare_result 非致命，但候选校验仍可能通过）
+            # 2) 数据库候选场次确实缺失（候选校验失败，创建被阻断）
+            candidate_msg = str(candidate_summary.get("message") or "")
+            prepare_msg = str(slot_prepare_result.get("message") or "")
+            if slot_prepare_result.get("ok") is False:
+                hint = (
+                    f"网络准备场次失败（{prepare_msg}），且数据库候选场次校验失败（{candidate_msg}）。"
+                    "请先到场馆场次矩阵点击“获取当前日期”刷新并确认该时段有缓存场次后，再创建任务。"
+                )
+            else:
+                hint = (
+                    "数据库候选场次校验失败（"
+                    + candidate_msg
+                    + "）。该目标日期/场馆/时段在缓存中无可订场次，"
+                    "抢场阶段不会联网拉取，请先刷新场次缓存或调整参数。"
+                )
+            raise AIToolError(hint)
 
         booking_job_id = ctx.db.create_booking_job(
             user_key=user_key,
@@ -334,6 +354,12 @@ def tool_get_user_summary(
         """,
         (user_key,),
     )
+    if last_job:
+        # 与 list_booking_jobs 口径统一：暴露原始状态 status_raw，
+        # 避免 SUCCESS/FINISHED 被展示成 DONE 后 AI 无法区分。
+        last_job = dict(last_job)
+        last_job["status_raw"] = str(last_job.get("status") or "").upper()
+        last_job["status"] = str(last_job.get("status") or "").upper()
     last_booked = ctx.db._fetchone(
         """
         SELECT venue_name, target_day, time_no, created_at
@@ -402,13 +428,20 @@ def tool_refresh_slots_for_day(
 ) -> dict[str, Any]:
     user_key = _resolve_user_key(ctx, user_key)
     _ensure_user_exists(ctx, user_key)
-    day = _parse_date(day).isoformat()
+    parsed_day = _parse_date(day)
+    # 校验场馆存在性，避免任意 venue_id 触发对学校的意外真实网络请求
+    venue = ctx.db.get_venue(int(venue_id))
+    if not venue:
+        raise AIToolError(f"场馆 {venue_id} 不存在")
+    # 校验日期范围：预约系统只受理合理范围内的日期
+    if not (1900 <= parsed_day.year <= 2100):
+        raise AIToolError(f"日期 {day!r} 超出合理范围")
     result = request_slots_for_day(
         db=ctx.db,
         bridge=ctx.job_manager.bridge,
         user_key=user_key,
         venue_id=int(venue_id),
-        target_day=day,
+        target_day=parsed_day.isoformat(),
         force_relogin=bool(force_relogin),
         force_refresh=bool(force_refresh),
     )
@@ -449,7 +482,19 @@ def tool_list_booking_jobs(
     rows = ctx.db.list_booking_jobs(user_key)
     status = (status or "").strip().upper()
     if status:
-        rows = [row for row in rows if str(row.get("status") or "").upper() == status]
+        # 用原始状态(status_raw)过滤：_normalize_booking_job_row 会把
+        # SUCCESS/FINISHED 统一展示成 DONE，若按展示态过滤会导致
+        # AI 用 SUCCESS 查询永远匹配不到任何任务（诊断失真）。
+        # 这里做别名归一化：DONE 匹配 SUCCESS/FINISHED/DONE 三种。
+        if status == "DONE":
+            alias = {"SUCCESS", "FINISHED", "DONE"}
+        else:
+            alias = {status}
+        rows = [
+            row
+            for row in rows
+            if str(row.get("status_raw") or row.get("status") or "").upper() in alias
+        ]
     rows = rows[: _normalize_limit(limit, default=20)]
     return {"ok": True, "user_key": user_key, "count": len(rows), "jobs": rows}
 
@@ -474,9 +519,28 @@ def tool_get_booking_job_detail(
         except Exception:
             strategy_profile = {}
     runtime_snapshot = ctx.job_manager.bridge.get_runtime_snapshot(job_id=int(job_id))
+    # 只返回对 AI 有用的精简字段：剔除完整 payload 内部明细（候选场次快照等），
+    # 避免上下文膨胀；同时暴露 status_raw（原始状态）避免展示态 DONE 造成口径混乱。
+    job_summary: dict[str, Any] = {
+        "job_id": row.get("job_id"),
+        "user_key": row.get("user_key"),
+        "venue_id": row.get("venue_id"),
+        "venue_name": row.get("venue_name") or "",
+        "target_day": row.get("target_day"),
+        "time_no": row.get("time_no"),
+        "status": row.get("status"),
+        "status_raw": row.get("status_raw") or row.get("status"),
+        "prepare_status": row.get("prepare_status"),
+        "booking_status": row.get("booking_status"),
+        "last_message": row.get("last_message") or "",
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "last_prepare_at": row.get("last_prepare_at"),
+        "last_booking_at": row.get("last_booking_at"),
+    }
     return {
         "ok": True,
-        "job": row,
+        "job": job_summary,
         "strategy_profile": strategy_profile,
         "runtime_snapshot": runtime_snapshot,
     }
@@ -494,6 +558,43 @@ def tool_get_booking_job_logs(
     return {"ok": True, "job_id": int(job_id), "logs": logs, "job": row}
 
 
+_SENSITIVE_KEYS = {
+    "token",
+    "id_token",
+    "access_token",
+    "refresh_token",
+    "cookie",
+    "authorization",
+    "password",
+    "secret",
+    "api_key",
+    "x-auth-token",
+    "session_id",
+}
+
+
+def _redact_detail(detail: Any, *, max_len: int = 600) -> str:
+    """把日志 detail 转成给模型看的文本：脱敏敏感 key、控制长度。
+
+    日志 detail_json 常含请求头/cookie/token 等内部凭据，直接整段喂给
+    模型既膨胀上下文又可能暴露敏感信息。这里对敏感 key 打码、超长截断。
+    """
+    text: str = ""
+    if isinstance(detail, dict):
+        redacted: dict[str, Any] = {}
+        for key, value in detail.items():
+            if str(key).lower() in _SENSITIVE_KEYS:
+                redacted[str(key)] = "<redacted>"
+            else:
+                redacted[str(key)] = value
+        text = json.dumps(redacted, ensure_ascii=False, default=str)
+    else:
+        text = str(detail)
+    if len(text) > max_len:
+        text = text[:max_len] + "…(截断)"
+    return text
+
+
 def _collect_log_text(logs: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for item in logs:
@@ -504,7 +605,7 @@ def _collect_log_text(logs: list[dict[str, Any]]) -> str:
         if detail is None:
             detail = item.get("detail_json")
         if detail:
-            parts.append(str(detail))
+            parts.append(_redact_detail(detail))
     return "\n".join(parts)
 
 
@@ -521,7 +622,13 @@ def _diagnose_log_patterns(log_text: str, *, status: str, last_message: str) -> 
             "预约应用登录态失效",
             "日志出现未登录/USERNOTLOGINYET，通常说明提交时预约子系统登录态没有建立好。优先检查抢场前置准备和 OAuth 预约应用跳转是否完成。",
         )
-    if "验证码有误" in text or "captcha_prefetch_error" in text:
+    if (
+        "验证码池预取失败" in text
+        or "验证码校验失败" in text
+        or "验证码获取失败" in text
+        or "验证码识别失败" in text
+        or "captcha_prefetch_error" in text
+    ):
         add(
             "medium",
             "验证码链路异常",
@@ -545,7 +652,7 @@ def _diagnose_log_patterns(log_text: str, *, status: str, last_message: str) -> 
             "学校接口网络抖动",
             "日志出现解析失败或超时，说明学校接口在关键窗口不稳定。当前提交请求已禁用内部自动重试，外层抢场循环会继续尝试。",
         )
-    if "数据库缓存中没有匹配" in text or "候选场次" in text and "candidates=0" in text:
+    if ("数据库缓存中没有匹配" in text) or ("候选场次" in text and "candidates=0" in text):
         add(
             "high",
             "候选场次缓存缺失",
@@ -618,44 +725,56 @@ def tool_diagnose_booking_job(
 
 def tool_get_booking_runtime_config(*, ctx: AIRequestContext) -> dict[str, Any]:
     cfg = ctx.app_config or {}
-    keys = [
-        "BOOKING_BOOT_LEAD_SECONDS",
-        "BOOKING_LOOP_LEAD_SECONDS",
-        "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
-        "BOOKING_APP_JUMP_REUSE_SECONDS",
-        "BOOKING_EARLY_SUBMIT_SECONDS",
-        "BOOKING_MAX_PARALLEL_SUBMITTERS",
-        "BOOKING_TIME_SYNC_SAMPLES",
-        "BOOKING_APP_READY_LOCK_TIMEOUT",
-        "BOOKING_STALE_SECONDS",
-        "BOOKING_HOT_LEAD_SECONDS",
-        "BOOKING_WARM_LEAD_SECONDS",
-        "BOOKING_NORMAL_LEAD_SECONDS",
-        "CAPTCHA_PREFILL_EXTRA_SECONDS",
-        "CAPTCHA_LOW_HOT",
-        "CAPTCHA_HIGH_HOT",
-        "CAPTCHA_LOW_WARM",
-        "CAPTCHA_HIGH_WARM",
-        "CAPTCHA_LOW_NORMAL",
-        "CAPTCHA_HIGH_NORMAL",
-        "CAPTCHA_MAX_AGE_HOT",
-        "CAPTCHA_MAX_AGE_WARM",
-        "CAPTCHA_MAX_AGE_NORMAL",
-        "CAPTCHA_SUBMIT_RESERVE_PER_LANE",
-        "CAPTCHA_REALTIME_REFILL_ENABLED",
-        "CAPTCHA_REALTIME_REFILL_INTERVAL",
-        "CAPTCHA_REALTIME_REFILL_TRIGGER_RATIO",
-        "CAPTCHA_REALTIME_REFILL_BATCH_SIZE",
-        "CAPTCHA_FETCH_WORKERS",
-        "COURT_PAY_CONNECT_TIMEOUT",
-        "COURT_PAY_READ_TIMEOUT",
-        "SCHEDULER_WORKERS",
-        "SCHEDULER_HOT_WORKERS",
-        "SCHEDULER_RECONCILE_SECONDS",
-    ]
+    if ctx.is_admin:
+        keys = [
+            "BOOKING_BOOT_LEAD_SECONDS",
+            "BOOKING_LOOP_LEAD_SECONDS",
+            "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
+            "BOOKING_APP_JUMP_REUSE_SECONDS",
+            "BOOKING_EARLY_SUBMIT_SECONDS",
+            "BOOKING_MAX_PARALLEL_SUBMITTERS",
+            "BOOKING_TIME_SYNC_SAMPLES",
+            "BOOKING_APP_READY_LOCK_TIMEOUT",
+            "BOOKING_STALE_SECONDS",
+            "BOOKING_HOT_LEAD_SECONDS",
+            "BOOKING_WARM_LEAD_SECONDS",
+            "BOOKING_NORMAL_LEAD_SECONDS",
+            "CAPTCHA_PREFILL_EXTRA_SECONDS",
+            "CAPTCHA_LOW_HOT",
+            "CAPTCHA_HIGH_HOT",
+            "CAPTCHA_LOW_WARM",
+            "CAPTCHA_HIGH_WARM",
+            "CAPTCHA_LOW_NORMAL",
+            "CAPTCHA_HIGH_NORMAL",
+            "CAPTCHA_MAX_AGE_HOT",
+            "CAPTCHA_MAX_AGE_WARM",
+            "CAPTCHA_MAX_AGE_NORMAL",
+            "CAPTCHA_SUBMIT_RESERVE_PER_LANE",
+            "CAPTCHA_REALTIME_REFILL_ENABLED",
+            "CAPTCHA_REALTIME_REFILL_INTERVAL",
+            "CAPTCHA_REALTIME_REFILL_TRIGGER_RATIO",
+            "CAPTCHA_REALTIME_REFILL_BATCH_SIZE",
+            "CAPTCHA_FETCH_WORKERS",
+            "COURT_PAY_CONNECT_TIMEOUT",
+            "COURT_PAY_READ_TIMEOUT",
+            "SCHEDULER_WORKERS",
+            "SCHEDULER_HOT_WORKERS",
+            "SCHEDULER_RECONCILE_SECONDS",
+        ]
+        config = {key: cfg.get(key) for key in keys}
+    else:
+        # 普通用户只给基础说明性配置，不暴露验证码池/调度器内部调优参数，
+        # 避免诱导用户/模型进行不当调优。
+        keys = [
+            "BOOKING_BOOT_LEAD_SECONDS",
+            "BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS",
+            "BOOKING_EARLY_SUBMIT_SECONDS",
+            "BOOKING_MAX_PARALLEL_SUBMITTERS",
+        ]
+        config = {key: cfg.get(key) for key in keys}
     return {
         "ok": True,
-        "config": {key: cfg.get(key) for key in keys},
+        "config": config,
         "notes": [
             "boot_lead 控制正式任务提前启动预热。",
             "hot/warm/normal lead 控制验证码预取节奏；实际首次提交会被 early_submit 精准限制在开放前很短时间。",
@@ -697,7 +816,12 @@ def tool_analyze_booking_strategy(
 def tool_get_booking_runtime_snapshot(
     *, ctx: AIRequestContext, job_id: int = 0, user_key: str = ""
 ) -> dict[str, Any]:
-    resolved_user = _resolve_user_key(ctx, user_key) if user_key else ctx.current_user
+    # 普通用户只能看自己的快照：user_key 强制解析为自己（含空串兜底），
+    # 避免 get_runtime_snapshot 内部 user_key="" 时退化为全站快照列表。
+    if not ctx.is_admin:
+        resolved_user = ctx.current_user
+    else:
+        resolved_user = _resolve_user_key(ctx, user_key) if user_key else ctx.current_user
     snapshot = ctx.job_manager.bridge.get_runtime_snapshot(
         job_id=int(job_id) if job_id else None,
         user_key=resolved_user if not job_id else "",
@@ -733,7 +857,28 @@ def tool_list_booked_slots(
     user_key = _resolve_user_key(ctx, user_key)
     rows = ctx.db.list_user_booked_slots(user_key)
     rows = rows[: _normalize_limit(limit, default=20)]
-    return {"ok": True, "user_key": user_key, "count": len(rows), "booked_slots": rows}
+    # 裁剪 raw_result_json 等 LONGTEXT 大字段，避免把完整抢场响应 JSON 塞进上下文
+    slim: list[dict[str, Any]] = []
+    for row in rows:
+        slim.append(
+            {
+                "booked_id": row.get("booked_id"),
+                "user_key": row.get("user_key"),
+                "venue_id": row.get("venue_id"),
+                "venue_name": row.get("venue_name") or "",
+                "target_day": row.get("target_day"),
+                "time_no": row.get("time_no"),
+                "field_id": row.get("field_id"),
+                "display_name": row.get("display_name") or "",
+                "order_id": row.get("order_id"),
+                "result_message": row.get("result_message") or "",
+                "price": row.get("price"),
+                "start_at": row.get("start_at"),
+                "end_at": row.get("end_at"),
+                "order_created_at": row.get("order_created_at"),
+            }
+        )
+    return {"ok": True, "user_key": user_key, "count": len(slim), "booked_slots": slim}
 
 
 def tool_create_booking_task(
@@ -776,17 +921,39 @@ def tool_cancel_booking_task(*, ctx: AIRequestContext, job_id: int) -> dict[str,
         raise AIToolError(f"任务 {job_id} 不存在")
     if not ctx.is_admin and row.get("user_key") != ctx.current_user:
         raise AIToolError("无权取消该任务")
+    status = str(row.get("status") or "")
+    if status in FINAL_STATUSES:
+        # 终态任务（已成功/已失败/已取消）不应再被覆盖成 CANCELLED，
+        # 否则会把"真实预约已生成"的 SUCCESS 误标成取消，误导 AI 与用户。
+        return {
+            "ok": False,
+            "job_id": int(job_id),
+            "message": f"任务当前状态为 {status}（已结束），无需取消。",
+        }
+    cancel_message = "AI 助手取消任务（注：可能已提交真实预约请求）" if status == "BOOKING" else "AI 助手取消任务"
+    if not ctx.db.update_booking_job_status(int(job_id), "CANCELLED", cancel_message):
+        return {"ok": False, "job_id": int(job_id), "message": "任务已结束或正在核对订单，请查看任务详情。"}
     ctx.job_manager.cancel_booking_pair(int(job_id))
-    ctx.db.update_booking_job_status(int(job_id), "CANCELLED", "AI 助手取消任务")
+    if status == "BOOKING":
+        # 正在真实抢场的任务：已发出的学校请求无法中止，如实告知，
+        # 避免用户以为"已取消"实际预约却照常提交。
+        return {
+            "ok": True,
+            "job_id": int(job_id),
+            "message": (
+                "任务已标记取消。但任务正处于真实抢场执行中，若学校请求已发出，"
+                "预约结果以实际返回为准，请到“我的场次”确认。"
+            ),
+        }
     return {"ok": True, "job_id": int(job_id), "message": "任务已取消"}
 
 
 def tool_run_booking_task_now(*, ctx: AIRequestContext, job_id: int) -> dict[str, Any]:
+    if not ctx.is_admin:
+        raise AIToolError("立即模拟抢场会提交真实预约请求，仅管理员可通过 AI 助手执行。")
     row = ctx.db.get_booking_job(int(job_id))
     if not row:
         raise AIToolError(f"任务 {job_id} 不存在")
-    if not ctx.is_admin and row.get("user_key") != ctx.current_user:
-        raise AIToolError("无权立即执行该任务")
     ctx.job_manager.trigger_booking_now(int(job_id))
     return {
         "ok": True,
@@ -805,7 +972,14 @@ def tool_delete_booking_task(*, ctx: AIRequestContext, job_id: int) -> dict[str,
         raise AIToolError(f"任务 {job_id} 不存在")
     if not ctx.is_admin and row.get("user_key") != ctx.current_user:
         raise AIToolError("无权删除该任务")
-    if str(row.get("status") or "") not in FINAL_STATUSES:
+    status = str(row.get("status") or "")
+    if status == "BOOKING":
+        # 正在真实抢场：删除任务无法中止已发出的请求，且运行中线程
+        # 结束后仍可能把预约写进"我的场次"造成数据不一致。
+        raise AIToolError(
+            "任务正处于真实抢场执行中，无法删除。请先等待抢场结束（状态变为成功/失败/超时）再删除。"
+        )
+    if status not in FINAL_STATUSES:
         ctx.job_manager.cancel_booking_pair(int(job_id))
     # 软删除：归档到独立分析库（booking_job_archive），数据保留供分析
     ctx.db.delete_booking_job(
@@ -827,7 +1001,9 @@ def tool_list_archived_booking_jobs(
     if not ctx.is_admin:
         raise AIToolError("只有管理员可以查看归档任务")
     rows = ctx.db.list_archived_booking_jobs(
-        user_key=user_key or None, status=None, limit=min(int(limit), 200)
+        user_key=user_key or None,
+        status=None,
+        limit=_normalize_limit(limit, default=50, max_value=200),
     )
     serialized = []
     for r in rows:
@@ -973,11 +1149,19 @@ def tool_admin_find_failed_jobs(
     params: list[Any] = [days]
     user_key = (user_key or "").strip()
     if user_key:
+        # 管理员误传不存在的用户名时直接报错，避免 AI 静默给出
+        # “该用户没有失败任务”的错误结论。
+        _ensure_user_exists(ctx, user_key)
         sql += " AND user_key = %s"
         params.append(user_key)
     sql += " ORDER BY updated_at DESC, job_id DESC LIMIT %s"
     params.append(_normalize_limit(limit, default=20, max_value=100))
     rows = ctx.db._fetchall(sql, tuple(params))
+    # 补 status_raw 归一化：与其他工具（list_booking_jobs 用展示态 DONE）口径统一，
+    # 避免 AI 跨工具对比时对 SUCCESS/DONE 混淆。这里本身就是查 FAILED 系，直接补原始值。
+    for row in rows:
+        if isinstance(row, dict):
+            row["status_raw"] = str(row.get("status") or "").upper()
     return {"ok": True, "days": days, "count": len(rows), "rows": rows}
 
 
@@ -1074,23 +1258,32 @@ def tool_admin_batch_create_booking_tasks(
             day = (start + timedelta(days=offset)).isoformat()
             note = f"{note_prefix}｜{username}｜第{offset + 1}天"
             try:
+                result = _create_booking_job_for_user(
+                    ctx,
+                    user_key=username,
+                    venue_id=int(venue_id),
+                    target_day=day,
+                    time_no=time_no,
+                    field_id=field_id,
+                    display_name=display_name,
+                    code_name=code_name,
+                    num=num,
+                    field_priority=field_priority,
+                    force_relogin=bool(force_relogin),
+                    parallel_submitters=parallel_submitters,
+                    note=note,
+                    created_by_admin=ctx.current_user,
+                )
+                # 只保留精简字段，避免一次批量返回数万 token 撑爆上下文
                 created.append(
-                    _create_booking_job_for_user(
-                        ctx,
-                        user_key=username,
-                        venue_id=int(venue_id),
-                        target_day=day,
-                        time_no=time_no,
-                        field_id=field_id,
-                        display_name=display_name,
-                        code_name=code_name,
-                        num=num,
-                        field_priority=field_priority,
-                        force_relogin=bool(force_relogin),
-                        parallel_submitters=parallel_submitters,
-                        note=note,
-                        created_by_admin=ctx.current_user,
-                    )
+                    {
+                        "user_key": username,
+                        "day": day,
+                        "job_id": result.get("job_id"),
+                        "venue_id": result.get("venue_id"),
+                        "status": result.get("status"),
+                        "message": (result.get("message") or "")[:300],
+                    }
                 )
             except Exception as exc:
                 skipped.append({"user_key": username, "day": day, "reason": str(exc)})

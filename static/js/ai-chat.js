@@ -201,7 +201,16 @@ function persistQuickTaskEditor() {
       return;
     }
 
-    visible.forEach((msg) => appendBubble(msg.role, msg.content || ""));
+    visible.forEach((msg) => {
+      const raw = msg.content || "";
+      if (msg.role === "assistant" && !raw.trim()) {
+        // assistant 轮次可能只有 tool_calls（纯工具调用，无文本），
+        // 历史回放时显示占位，避免出现空白气泡。
+        appendBubble("assistant", "（AI 已调用工具处理，无文本回复）");
+      } else {
+        appendBubble(msg.role, raw);
+      }
+    });
   }
 
   async function parseJsonSafe(resp) {
@@ -363,8 +372,14 @@ function persistQuickTaskEditor() {
   }
 
   async function sendMessage(message) {
-    if (!message || loading) return;
-    if (!(await ensureSession())) return;
+    if (!message) return;
+    if (loading) return;
+    // 先置 loading，避免 ensureSession 异步期间用户连点导致并发发送
+    setSendingState(true);
+    if (!(await ensureSession())) {
+      setSendingState(false);
+      return;
+    }
 
     appendBubble("user", message);
     const streamingBubble = createStreamingBubbleController();

@@ -24,6 +24,7 @@
           <th>时段</th>
           <th>场地</th>
           <th>状态</th>
+          <th>支付状态</th>
           <th>金额</th>
           <th>同步时间</th>
           <th>操作</th>
@@ -31,6 +32,7 @@
       </thead>
       <tbody>
         {% for row in rows %}
+        {% set pay = row|payment_status %}
         <tr>
           <td><code class="text-monospace-sm">{{ row.order_id }}</code></td>
           <td>{{ row.service_name or '-' }}</td>
@@ -38,9 +40,17 @@
           <td>{{ row.time_no or '-' }}</td>
           <td>{{ row.field_name or '-' }}</td>
           <td>
-            <span class="badge text-bg-success-subtle text-success-emphasis border border-success-subtle">
+            <span class="badge text-bg-light border">
               {{ row.order_status_text or '完成' }}
             </span>
+          </td>
+          <td>
+            <span class="badge {{ pay[0]|payment_badge }}">
+              {{ pay[1] }}
+            </span>
+            {% if pay[2] is not none %}
+            <div class="small text-secondary mt-1">支付截止 {{ pay[3].strftime('%H:%M') }}</div>
+            {% endif %}
           </td>
           <td>{{ '%.2f'|format(row.detail_price if row.detail_price is not none else (row.price or 0)) }}</td>
           <td>{{ row.synced_at or row.created_at or '-' }}</td>

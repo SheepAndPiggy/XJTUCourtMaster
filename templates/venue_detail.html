@@ -65,12 +65,35 @@
 </div>
 
 {% if matrix.has_data %}
+<div class="slot-selection-bar shadow-sm" aria-live="polite">
+  <div>
+    <div class="fw-semibold" id="slotSelectionTitle">多选候选场地</div>
+    <div class="small text-secondary" id="slotSelectionHint">
+      第一次点击：金色 = 单独任务。第二次点击：紫金 = 加入候选。第三次点击取消。
+    </div>
+  </div>
+  <form id="slotMultiForm" method="post" action="{{ url_for('create_booking_job', venue_id=venue.venue_id) }}">
+    <input type="hidden" name="target_day" value="{{ selected_day }}">
+    <button type="button" id="createSingleTasks" class="btn btn-warning btn-sm" disabled>
+      创建金色任务
+    </button>
+    <button type="button" id="submitCandidateGroup" class="btn btn-primary btn-sm" disabled>
+      结束候选任务
+    </button>
+    <button type="button" id="clearSelection" class="btn btn-outline-secondary btn-sm" disabled>
+      清空选择
+    </button>
+  </form>
+  <div class="small text-secondary" id="slotSelectionStatus"></div>
+</div>
+
+<div id="slotToast" class="slot-toast" role="status" aria-live="polite"></div>
+
 <div class="matrix-wrap shadow-sm">
   <table class="slot-matrix">
     <thead>
       <tr>
         <th class="sticky-col">时间</th>
-        <th>本时段任意场地</th>
         {% for field_name in matrix.field_labels %}
         <th>{{ field_name }}</th>
         {% endfor %}
@@ -79,15 +102,11 @@
     <tbody>
       {% for t in matrix.time_labels %}
       <tr>
-        <th class="sticky-col">{{ t }}</th>
-        <td>
-          <a class="btn btn-sm btn-outline-primary"
-            href="{{ url_for('book_form', venue_id=venue.venue_id, day=selected_day, time_no=t) }}">
-            创建候选队列任务
-          </a>
-          <div class="small text-secondary mt-1">
-            不锁定具体场地
-          </div>
+        <th class="sticky-col time-action-cell">
+          <div class="time-label">{{ t }}</div>
+          <button type="button" class="btn btn-sm btn-outline-primary slot-queue-open" data-time="{{ t }}">
+            创建候选队列
+          </button>
           {% set cclaims = matrix.candidate_claimers_by_time.get(t, []) %}
           {% if cclaims %}
           <div class="candidate-claimers mt-1" title="这些用户正在抢本时段的候选队列">
@@ -101,19 +120,57 @@
             {% endif %}
           </div>
           {% endif %}
-        </td>
+        </th>
+        {% set row_index = loop.index0 %}
         {% for field_name in matrix.field_labels %}
           {% set cell = matrix.cell_map.get((t, field_name)) %}
-          <td>
+          <td
+            data-row-index="{{ row_index }}"
+            data-col-index="{{ loop.index0 }}"
+            data-cell-time="{{ t }}"
+            data-cell-field-id="{{ cell.field_id if cell else '' }}"
+            data-cell-state="{{ cell.state if cell else 'none' }}"
+          >
             {% if cell %}
               {% if cell.state == 'green' %}
-              <a class="slot-box green" href="{{ url_for('book_form', venue_id=venue.venue_id, day=selected_day, time_no=t, field_id=cell.field_id, display_name=cell.display_name) }}">
-                <div class="slot-label">锁定此场地</div>
+              <button type="button"
+                      class="slot-box pick slot-pick"
+                      data-state="none"
+                      data-time="{{ t }}"
+                      data-field-id="{{ cell.field_id }}"
+                      data-display-name="{{ cell.display_name }}"
+                      data-num="{{ cell.num }}"
+                      aria-pressed="false">
+                <span class="slot-order" data-state="none" aria-hidden="true"></span>
+                <div class="slot-label">选择此场地</div>
                 <div class="slot-remain">当前时段剩余 {{ cell.remain }}</div>
-              </a>
-
+              </button>
               {% elif cell.state == 'blue' %}
               <div class="slot-box blue">
+                <div class="slot-label">{{ cell.state_label }}</div>
+                <div class="slot-remain">
+                  {% if cell.reserved_user_list and cell.reserved_user_list|length > 1 %}
+                    共 {{ cell.reserved_user_list|length }} 个任务
+                  {% else %}
+                    任务进行中
+                  {% endif %}
+                </div>
+              </div>
+
+              {% elif cell.state == 'candidate' %}
+              <div class="slot-box candidate">
+                <div class="slot-label">{{ cell.state_label }}</div>
+                <div class="slot-remain">
+                  {% if cell.reserved_user_list and cell.reserved_user_list|length > 1 %}
+                    共 {{ cell.reserved_user_list|length }} 个候选任务
+                  {% else %}
+                    候选任务中
+                  {% endif %}
+                </div>
+              </div>
+
+              {% elif cell.state == 'single' %}
+              <div class="slot-box single">
                 <div class="slot-label">{{ cell.state_label }}</div>
                 <div class="slot-remain">
                   {% if cell.reserved_user_list and cell.reserved_user_list|length > 1 %}
@@ -145,7 +202,956 @@
       {% endfor %}
     </tbody>
   </table>
+  <div class="matrix-overlay" id="matrixOverlay" aria-hidden="true"></div>
 </div>
+
+<div id="slotTaskModal" class="slot-modal" aria-hidden="true">
+  <div class="slot-modal-backdrop" data-close-modal></div>
+  <div class="slot-modal-card" role="dialog" aria-modal="true" aria-labelledby="slotModalTitle">
+    <div class="slot-modal-head">
+      <div>
+        <div class="slot-modal-kicker" id="slotModalKicker">创建任务</div>
+        <h3 class="slot-modal-title" id="slotModalTitle">任务确认</h3>
+        <div class="slot-modal-subtitle" id="slotModalSubtitle"></div>
+      </div>
+      <button type="button" class="slot-modal-close" data-close-modal aria-label="关闭">×</button>
+    </div>
+    <div class="slot-modal-body">
+      <div class="slot-modal-hint" id="slotModalHint"></div>
+      <div class="slot-modal-items" id="slotModalItems"></div>
+    </div>
+    <div class="slot-modal-foot">
+      <label class="slot-modal-parallel" id="slotModalParallelWrap">
+        <input type="checkbox" id="slotModalParallel">
+        <span>三路并发</span>
+      </label>
+      <div class="slot-modal-actions">
+        <button type="button" class="btn btn-outline-secondary" data-close-modal>取消</button>
+        <button type="button" class="btn btn-primary" id="slotModalSubmit">创建任务</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const allActiveTaskCells = {{ matrix.active_task_cells|tojson }};
+  const currentUser = {{ session.get("user_key", "")|tojson }};
+  const dailyLimit = {{ venue.advancenum if venue.advancenum is not none else 0 }};
+  const candidateTaskCells = allActiveTaskCells.filter(
+    (task) => task.task_type === "candidate"
+  );
+  const form = document.getElementById("slotMultiForm");
+  if (!form) return;
+
+  const buttons = Array.from(document.querySelectorAll(".slot-pick"));
+  const title = document.getElementById("slotSelectionTitle");
+  const hint = document.getElementById("slotSelectionHint");
+  const singleButton = document.getElementById("createSingleTasks");
+  const candidateButton = document.getElementById("submitCandidateGroup");
+  const clearButton = document.getElementById("clearSelection");
+  const statusText = document.getElementById("slotSelectionStatus");
+  const toast = document.getElementById("slotToast");
+  let toastTimer = null;
+  const modal = document.getElementById("slotTaskModal");
+  const modalTitle = document.getElementById("slotModalTitle");
+  const modalKicker = document.getElementById("slotModalKicker");
+  const modalSubtitle = document.getElementById("slotModalSubtitle");
+  const modalHint = document.getElementById("slotModalHint");
+  const modalItems = document.getElementById("slotModalItems");
+  const modalParallelWrap = document.getElementById("slotModalParallelWrap");
+  const modalParallel = document.getElementById("slotModalParallel");
+  const modalSubmit = document.getElementById("slotModalSubmit");
+
+  const singlePicks = new Map();
+  const candidatePicks = [];
+  const modalParallelStates = new Map();
+  let candidateTime = null;
+  let submitting = false;
+  let modalMode = "candidate";
+  let modalSourceTime = "";
+  let modalButtons = [];
+  let dragSource = null;
+
+  function slotKey(button) {
+    return `${button.dataset.time || ""}|${button.dataset.fieldId || ""}`;
+  }
+
+  function targetDay() {
+    return form.querySelector('input[name="target_day"]').value;
+  }
+
+  function currentUserJobs() {
+    return Array.from(new Set(
+      allActiveTaskCells
+        .filter((task) => task.user_key === currentUser)
+        .map((task) => {
+          if (task.task_type === "candidate" && task.candidate_task_id) {
+            return `candidate:${task.candidate_task_id}`;
+          }
+          return `job:${task.job_id}`;
+        })
+    ));
+  }
+
+  function makeCandidateTaskId() {
+    return `cand_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function userHasActiveTaskInRow(time) {
+    return allActiveTaskCells.some(
+      (task) => task.user_key === currentUser && task.time_no === time
+    );
+  }
+
+  function candidatePriorityConflict(button, proposedPriority) {
+    const slotKeyText = slotKey(button);
+    const existingPriorities = allActiveTaskCells
+      .filter((task) => (
+        task.task_type === "candidate" &&
+        task.user_key !== currentUser &&
+        `${task.time_no}|${task.field_id}` === slotKeyText
+      ))
+      .map((task) => Number(task.priority || 0))
+      .filter((priority) => priority > 0);
+    if (!existingPriorities.length) return null;
+    const minExistingPriority = Math.min(...existingPriorities);
+    if (proposedPriority <= minExistingPriority) {
+      return minExistingPriority;
+    }
+    return null;
+  }
+
+  function firstPriorityGoldConflict(button) {
+    const slotKeyText = slotKey(button);
+    return allActiveTaskCells.some((task) => (
+      task.task_type === "candidate" &&
+      task.user_key !== currentUser &&
+      Number(task.priority) === 1 &&
+      `${task.time_no}|${task.field_id}` === slotKeyText
+    ));
+  }
+
+  function checkDailyLimit(newTaskCount = 1) {
+    const currentCount = currentUserJobs().length;
+    if (dailyLimit > 0 && currentCount + newTaskCount > dailyLimit) {
+      showToast(`超过场馆当日任务上限：最多 ${dailyLimit} 个，当前已有 ${currentCount} 个。`, "warning");
+      return false;
+    }
+    return true;
+  }
+
+  function displayName(button) {
+    return button.dataset.displayName || button.dataset.fieldId;
+  }
+
+  function showToast(message, tone = "info") {
+    if (!toast) return;
+    toast.textContent = message;
+    toast.dataset.tone = tone;
+    toast.classList.add("visible");
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toast.classList.remove("visible");
+    }, 3600);
+  }
+
+  const confettiColors = ["#f59e0b", "#a855f7", "#facc15", "#c084fc", "#38bdf8"];
+  const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function celebrate(button) {
+    if (prefersReducedMotion) return;
+    const rect = button.getBoundingClientRect();
+    const originX = rect.left + rect.width / 2;
+    const originY = rect.top + rect.height / 2;
+    for (let index = 0; index < 18; index += 1) {
+      const piece = document.createElement("span");
+      piece.className = "slot-confetti";
+      piece.style.left = `${originX}px`;
+      piece.style.top = `${originY}px`;
+      piece.style.background = confettiColors[index % confettiColors.length];
+      piece.style.setProperty("--dx", `${(Math.random() - 0.5) * 180}px`);
+      piece.style.setProperty("--dy", `${-50 - Math.random() * 130}px`);
+      piece.style.setProperty("--rotate", `${(Math.random() - 0.5) * 720}deg`);
+      piece.style.animationDelay = `${Math.random() * 60}ms`;
+      document.body.appendChild(piece);
+      window.setTimeout(() => piece.remove(), 900);
+    }
+  }
+
+  function refreshSelection() {
+    singleButton.disabled = submitting || singlePicks.size === 0;
+    candidateButton.disabled = submitting || candidatePicks.length === 0;
+    clearButton.disabled = submitting || (singlePicks.size === 0 && candidatePicks.length === 0);
+
+    buttons.forEach((button) => {
+      const mode = button.dataset.state || "none";
+      button.classList.toggle("is-single", mode === "single");
+      button.classList.toggle("is-candidate", mode === "candidate");
+      button.setAttribute("aria-pressed", mode === "none" ? "false" : "true");
+      const badge = button.querySelector(".slot-order");
+      const candidateIndex = candidatePicks.indexOf(button);
+      if (badge) {
+        badge.dataset.state = mode;
+        badge.textContent = candidateIndex >= 0 ? String(candidateIndex + 1) : "";
+      }
+    });
+
+    const singleCount = singlePicks.size;
+    const candidateCount = candidatePicks.length;
+    if (!singleCount && !candidateCount) {
+      title.textContent = "场次任务选择";
+      hint.textContent = "点击格子创建金色单场任务，或点击行首候选队列。";
+      return;
+    }
+    title.textContent = `金色 ${singleCount} 个 · 紫金候选 ${candidateCount} 个`;
+    hint.textContent = candidateCount
+      ? `候选顺序：${candidatePicks.map(displayName).join(" → ")}`
+      : "金色任务将在确认弹窗中逐个设置并发。";
+  }
+
+  async function postTask(payload) {
+    const response = await fetch(form.action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok !== true) {
+      throw new Error(data.message || `创建失败（HTTP ${response.status}）`);
+    }
+    return data;
+  }
+
+  function closeModal() {
+    modal.classList.remove("open");
+    modal.setAttribute("aria-hidden", "true");
+    document.body.classList.remove("slot-modal-open");
+    modalButtons = [];
+    modalParallelStates.clear();
+  }
+
+  function openModal(mode, items, time) {
+    modalMode = mode;
+    modalSourceTime = time || items[0]?.dataset.time || "";
+    modalButtons = items.slice();
+    modalParallelStates.clear();
+    modal.dataset.mode = mode;
+    modal.classList.add("open");
+    modal.setAttribute("aria-hidden", "false");
+    document.body.classList.add("slot-modal-open");
+
+    if (mode === "candidate") {
+      modalKicker.textContent = "候选队列";
+      modalTitle.textContent = "候选队列任务";
+      modalSubtitle.textContent = targetDay();
+      modalHint.textContent = "拖动或使用箭头调整顺序；系统会按此顺序提交候选。";
+      modalSubmit.textContent = "创建候选任务";
+      modalParallelWrap.classList.remove("hidden");
+      modalParallel.checked = false;
+    } else {
+      modalKicker.textContent = "单独任务";
+      modalTitle.textContent = "创建金色任务";
+      modalSubtitle.textContent = `${items.length} 个场次`;
+      modalHint.textContent = "每个金色场次都是一个独立任务，可分别选择三路并发。";
+      modalSubmit.textContent = "创建全部任务";
+      modalParallelWrap.classList.add("hidden");
+    }
+
+    renderModalItems();
+  }
+
+  function renderModalItems() {
+    modalItems.innerHTML = "";
+    modalButtons.forEach((button, index) => {
+      const item = document.createElement("div");
+      item.className = "slot-modal-item";
+      item.dataset.key = slotKey(button);
+      if (modalMode === "candidate") item.draggable = true;
+
+      const order = document.createElement("div");
+      order.className = "slot-modal-order";
+      order.textContent = modalMode === "candidate" ? String(index + 1) : "单";
+
+      const body = document.createElement("div");
+      body.className = "slot-modal-item-body";
+      const name = document.createElement("div");
+      name.className = "slot-modal-item-name";
+      name.textContent = displayName(button);
+      const meta = document.createElement("div");
+      meta.className = "slot-modal-item-meta";
+      meta.textContent = `${button.dataset.time} · 剩余 ${button.dataset.remain || "-"}`;
+      body.append(name, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "slot-modal-item-actions";
+      if (modalMode === "candidate") {
+        const up = document.createElement("button");
+        up.type = "button";
+        up.className = "slot-modal-mini";
+        up.textContent = "↑";
+        up.disabled = index === 0;
+        up.addEventListener("click", () => moveModalItem(index, index - 1));
+        const down = document.createElement("button");
+        down.type = "button";
+        down.className = "slot-modal-mini";
+        down.textContent = "↓";
+        down.disabled = index === modalButtons.length - 1;
+        down.addEventListener("click", () => moveModalItem(index, index + 1));
+        actions.append(up, down);
+      }
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "slot-modal-mini danger";
+      remove.textContent = "移除";
+      remove.addEventListener("click", () => {
+        modalButtons.splice(index, 1);
+        renderModalItems();
+      });
+      actions.append(remove);
+
+      item.append(order, body, actions);
+
+      if (modalMode === "single") {
+        const parallelLabel = document.createElement("label");
+        parallelLabel.className = "slot-modal-item-parallel";
+        const parallel = document.createElement("input");
+        parallel.type = "checkbox";
+        parallel.checked = modalParallelStates.get(slotKey(button)) === true;
+        parallel.addEventListener("change", () => {
+          modalParallelStates.set(slotKey(button), parallel.checked);
+        });
+        parallelLabel.append(parallel, document.createTextNode("三路并发"));
+        item.append(parallelLabel);
+      }
+
+      if (modalMode === "candidate") {
+        item.addEventListener("dragstart", () => { dragSource = item; item.classList.add("dragging"); });
+        item.addEventListener("dragend", () => { item.classList.remove("dragging"); dragSource = null; });
+        item.addEventListener("dragover", (event) => { event.preventDefault(); item.classList.add("drag-over"); });
+        item.addEventListener("dragleave", () => item.classList.remove("drag-over"));
+        item.addEventListener("drop", (event) => {
+          event.preventDefault();
+          item.classList.remove("drag-over");
+          if (!dragSource || dragSource === item) return;
+          const from = modalButtons.indexOf(dragSource);
+          const to = modalButtons.indexOf(button);
+          if (from < 0 || to < 0) return;
+          modalButtons.splice(to, 0, modalButtons.splice(from, 1)[0]);
+          renderModalItems();
+        });
+      }
+
+      modalItems.append(item);
+    });
+  }
+
+  function moveModalItem(from, to) {
+    if (from < 0 || to < 0 || from >= modalButtons.length || to >= modalButtons.length) return;
+    const [item] = modalButtons.splice(from, 1);
+    modalButtons.splice(to, 0, item);
+    renderModalItems();
+  }
+
+  function openCandidateModal(time, preferred = []) {
+    const rowButtons = buttons.filter((button) => button.dataset.time === time);
+    if (userHasActiveTaskInRow(time)) {
+      showToast("该时段你已有金色或紫色任务，不能再创建候选队列。", "warning");
+      return;
+    }
+    if (!rowButtons.length) {
+      showToast("该时段暂无可创建候选队列的场次。", "warning");
+      return;
+    }
+    const selected = preferred.filter((button) => button.dataset.time === time);
+    const rest = rowButtons.filter((button) => !selected.includes(button));
+    openModal("candidate", [...selected, ...rest], time);
+  }
+
+  function sameRowCandidate(button) {
+    return candidatePicks.find(
+      (candidate) => candidate.dataset.time === button.dataset.time
+    );
+  }
+
+  function sameRowSingle(button) {
+    return Array.from(singlePicks.values()).find(
+      (single) => single.dataset.time === button.dataset.time && single !== button
+    );
+  }
+
+  buttons.forEach((button) => {
+    button.addEventListener("click", () => {
+      const mode = button.dataset.state || "none";
+      if (mode === "none") {
+        if (userHasActiveTaskInRow(button.dataset.time)) {
+          showToast("该时段你已有金色或紫色任务。", "warning");
+          return;
+        }
+        const pendingTaskCount = candidatePicks.length ? 0 : singlePicks.size;
+        if (dailyLimit > 0 && !candidatePicks.length) {
+          const currentCount = currentUserJobs().length;
+          if (currentCount + pendingTaskCount + 1 > dailyLimit) {
+            showToast(
+              `超过场馆当日任务上限：最多 ${dailyLimit} 个，当前已有 ${currentCount} 个。`,
+              "warning"
+            );
+            return;
+          }
+        }
+        const candidate = sameRowCandidate(button);
+        if (candidate) {
+          const conflictPriority = candidatePriorityConflict(
+            button,
+            candidatePicks.length + 1
+          );
+          if (conflictPriority) {
+            showToast(
+              `该场次已被优先级 ${conflictPriority} 的候选任务占用，当前序号必须大于它。`,
+              "warning"
+            );
+            return;
+          }
+          button.dataset.state = "candidate";
+          candidatePicks.push(button);
+          celebrate(button);
+          refreshSelection();
+          return;
+        }
+        if (sameRowSingle(button)) {
+          showToast("同一时段最多只能创建一个金色或紫色任务。", "warning");
+          return;
+        }
+        if (candidatePicks.length) {
+          const conflictPriority = candidatePriorityConflict(
+            button,
+            candidatePicks.length + 1
+          );
+          if (conflictPriority) {
+            showToast(
+              `该场次已被优先级 ${conflictPriority} 的候选任务占用，当前序号必须大于它。`,
+              "warning"
+            );
+            return;
+          }
+          button.dataset.state = "candidate";
+          candidatePicks.push(button);
+          celebrate(button);
+          refreshSelection();
+          return;
+        }
+        if (firstPriorityGoldConflict(button)) {
+          showToast("该场次是其他用户紫色任务的第 1 优先级候选，不能创建金色任务。", "warning");
+          return;
+        }
+        button.dataset.state = "single";
+        singlePicks.set(slotKey(button), button);
+      } else if (mode === "single") {
+        const conflictPriority = candidatePriorityConflict(
+          button,
+          candidatePicks.length + 1
+        );
+        if (conflictPriority) {
+          showToast(
+            `该场次已被优先级 ${conflictPriority} 的候选任务占用，当前序号必须大于它。`,
+            "warning"
+          );
+          return;
+        }
+        button.dataset.state = "candidate";
+        singlePicks.delete(slotKey(button));
+        candidatePicks.push(button);
+        candidateTime = button.dataset.time;
+        celebrate(button);
+      } else {
+        button.dataset.state = "none";
+        const index = candidatePicks.indexOf(button);
+        if (index >= 0) candidatePicks.splice(index, 1);
+        candidateTime = candidatePicks[0]?.dataset.time || null;
+      }
+      refreshSelection();
+    });
+  });
+
+  document.querySelectorAll(".slot-queue-open").forEach((button) => {
+    button.addEventListener("click", () => openCandidateModal(button.dataset.time));
+  });
+
+  singleButton.addEventListener("click", () => {
+    if (!singlePicks.size) return;
+    if (!checkDailyLimit(singlePicks.size)) return;
+    openModal("single", Array.from(singlePicks.values()));
+  });
+
+  candidateButton.addEventListener("click", () => {
+    if (!candidatePicks.length) return;
+    const rowTimes = [...new Set(candidatePicks.map((button) => button.dataset.time))];
+    const existingRows = rowTimes.filter((time) => userHasActiveTaskInRow(time));
+    if (existingRows.length) {
+      showToast(`这些时段你已有任务，不能重复创建：${existingRows.join("、")}`, "warning");
+      return;
+    }
+    if (!checkDailyLimit(1)) return;
+    openModal("candidate", candidatePicks, candidatePicks[0].dataset.time);
+  });
+
+  clearButton.addEventListener("click", () => {
+    singlePicks.clear();
+    candidatePicks.splice(0, candidatePicks.length);
+    candidateTime = null;
+    buttons.forEach((button) => { button.dataset.state = "none"; });
+    refreshSelection();
+  });
+
+  modalSubmit.addEventListener("click", async () => {
+    if (submitting || !modalButtons.length) return;
+    submitting = true;
+    modalSubmit.disabled = true;
+    modalSubmit.textContent = "创建中...";
+    try {
+      if (modalMode === "candidate") {
+        const candidateTaskId = makeCandidateTaskId();
+        const rowGroups = new Map();
+        modalButtons.forEach((button) => {
+          const time = button.dataset.time;
+          if (!rowGroups.has(time)) rowGroups.set(time, []);
+          rowGroups.get(time).push(button);
+        });
+        const failures = [];
+        if (!checkDailyLimit(1)) {
+          submitting = false;
+          modalSubmit.disabled = false;
+          modalSubmit.textContent = "创建候选任务";
+          return;
+        }
+        const blockedRows = [...rowGroups.keys()].filter((time) => userHasActiveTaskInRow(time));
+        if (blockedRows.length) {
+          showToast(`这些时段你已有任务，不能重复创建：${blockedRows.join("、")}`, "warning");
+          submitting = false;
+          modalSubmit.disabled = false;
+          modalSubmit.textContent = "创建候选任务";
+          return;
+        }
+        const candidateTimeGroups = [...rowGroups.entries()].map(([time, rowButtons]) => ({
+          time_no: time,
+          field_ids: rowButtons.map((button) => button.dataset.fieldId),
+        }));
+        const result = await postTask({
+          target_day: targetDay(),
+          time_no: candidateTimeGroups[0]?.time_no,
+          field_ids: modalButtons.map((button) => button.dataset.fieldId),
+          task_kind: "candidate",
+          candidate_task_id: candidateTaskId,
+          candidate_time_groups: candidateTimeGroups,
+          field_priority_only: true,
+          parallel_submitters: modalParallel.checked ? 3 : 1,
+          note: "矩阵候选队列任务"
+        });
+        modalButtons.forEach((button) => {
+          button.dataset.state = "none";
+          const index = candidatePicks.indexOf(button);
+          if (index >= 0) candidatePicks.splice(index, 1);
+        });
+        appendActiveTask(result, modalButtons);
+        candidateTime = candidatePicks[0]?.dataset.time || null;
+        showToast(
+          candidateTimeGroups.length > 1
+            ? `紫色任务已创建（覆盖 ${candidateTimeGroups.length} 个时段）。`
+            : "紫色任务已创建。",
+          "success"
+        );
+      } else {
+        const failures = [];
+        if (!checkDailyLimit(modalButtons.length)) {
+          submitting = false;
+          modalSubmit.disabled = false;
+          modalSubmit.textContent = "创建全部任务";
+          return;
+        }
+        for (const button of modalButtons) {
+          try {
+            const result = await postTask({
+              target_day: targetDay(),
+              time_no: button.dataset.time,
+              field_ids: [button.dataset.fieldId],
+              field_priority_only: true,
+              task_kind: "single",
+              field_id: button.dataset.fieldId,
+              display_name: button.dataset.displayName,
+              parallel_submitters: modalParallelStates.get(slotKey(button)) ? 3 : 1,
+              note: "矩阵单场任务"
+            });
+            singlePicks.delete(slotKey(button));
+            button.dataset.state = "none";
+            showToast(`金色任务 #${result.job_id} 已创建。`, "success");
+            appendActiveTask(result, [button]);
+          } catch (error) {
+            failures.push(`${displayName(button)}：${error.message}`);
+          }
+        }
+        if (failures.length) throw new Error(failures.join("；"));
+        showToast("全部金色任务已创建。", "success");
+      }
+      closeModal();
+    } catch (error) {
+      modalHint.textContent = error.message;
+      showToast(error.message, "error");
+    } finally {
+      submitting = false;
+      modalSubmit.disabled = false;
+      modalSubmit.textContent = modalMode === "candidate" ? "创建候选任务" : "创建全部任务";
+      refreshSelection();
+    }
+  });
+
+  modal.addEventListener("click", (event) => {
+    if (event.target.closest("[data-close-modal]")) closeModal();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && modal.classList.contains("open")) closeModal();
+  });
+
+  refreshSelection();
+
+  const matrixOverlay = document.getElementById("matrixOverlay");
+  const matrixWrap = matrixOverlay ? matrixOverlay.parentElement : null;
+  const overlayPalette = ["#7c3aed", "#d97706", "#a855f7", "#f59e0b", "#c026d3", "#fbbf24"];
+  const overlayGroupHits = [];
+
+  function updateSlotCellWidths() {
+    const matrixTable = document.querySelector(".slot-matrix");
+    if (!matrixTable || !matrixWrap) return;
+    const firstRow = matrixTable.querySelector("tbody tr");
+    const fieldCount = firstRow
+      ? firstRow.querySelectorAll("td[data-cell-time]").length
+      : 0;
+    if (!fieldCount) return;
+    const targetWidth = (matrixWrap.clientWidth * 0.72 - 136) / fieldCount;
+    const cellWidth = Math.max(96, Math.min(280, targetWidth));
+    matrixTable.style.setProperty("--slot-cell-width", `${Math.round(cellWidth)}px`);
+  }
+
+  function cellRect(cell) {
+    const cellRect = cell.getBoundingClientRect();
+    const wrapRect = matrixWrap.getBoundingClientRect();
+    return {
+      left: cellRect.left - wrapRect.left + matrixWrap.scrollLeft,
+      top: cellRect.top - wrapRect.top + matrixWrap.scrollTop,
+      width: cellRect.width,
+      height: cellRect.height,
+    };
+  }
+
+  function cellBoundaryEdges(nodes, { inset = 0 } = {}) {
+    const cellKeys = new Set(nodes.map((node) => `${node.rowIndex}|${node.colIndex}`));
+    const edges = [];
+    const seenEdges = new Set();
+    const insetAmount = Math.max(0, Number(inset) || 0);
+    nodes.forEach((node) => {
+      const cellKey = `${node.rowIndex}|${node.colIndex}`;
+      const rect = cellRect(node.element);
+      [
+        {
+          edge: "top", dx: 0, dy: -1,
+          x1: rect.left + insetAmount, y1: rect.top + insetAmount,
+          x2: rect.left + rect.width - insetAmount, y2: rect.top + insetAmount,
+        },
+        {
+          edge: "right", dx: 1, dy: 0,
+          x1: rect.left + rect.width - insetAmount, y1: rect.top + insetAmount,
+          x2: rect.left + rect.width - insetAmount, y2: rect.top + rect.height - insetAmount,
+        },
+        {
+          edge: "bottom", dx: 0, dy: 1,
+          x1: rect.left + rect.width - insetAmount, y1: rect.top + rect.height - insetAmount,
+          x2: rect.left + insetAmount, y2: rect.top + rect.height - insetAmount,
+        },
+        {
+          edge: "left", dx: -1, dy: 0,
+          x1: rect.left + insetAmount, y1: rect.top + rect.height - insetAmount,
+          x2: rect.left + insetAmount, y2: rect.top + insetAmount,
+        },
+      ].forEach((edge) => {
+        if (cellKeys.has(`${node.rowIndex + edge.dy}|${node.colIndex + edge.dx}`)) return;
+        const edgeKey = [
+          Math.round(edge.x1 * 100),
+          Math.round(edge.y1 * 100),
+          Math.round(edge.x2 * 100),
+          Math.round(edge.y2 * 100),
+        ].join("|");
+        if (seenEdges.has(edgeKey)) return;
+        seenEdges.add(edgeKey);
+        edges.push(edge);
+      });
+    });
+    return edges;
+  }
+
+  function buildMatrixOverlays() {
+    if (!matrixOverlay || !matrixWrap) return;
+    matrixOverlay.innerHTML = "";
+    overlayGroupHits.length = 0;
+    if (!Array.isArray(candidateTaskCells) || !candidateTaskCells.length) return;
+
+    const cellsByKey = new Map();
+    matrixWrap.querySelectorAll("td[data-cell-time]").forEach((cell) => {
+      const key = `${cell.dataset.cellTime}|${cell.dataset.cellFieldId || ""}`;
+      cellsByKey.set(key, cell);
+    });
+
+    const candidateNodes = [];
+    candidateTaskCells.forEach((task) => {
+      const cell = cellsByKey.get(`${task.time_no}|${task.field_id}`);
+      if (!cell) return;
+      candidateNodes.push({
+        ...task,
+        key: `${task.time_no}|${task.field_id}|${task.job_id}|${task.user_key}`,
+        element: cell,
+        rowIndex: Number(cell.dataset.rowIndex),
+        colIndex: Number(cell.dataset.colIndex),
+      });
+    });
+    if (!candidateNodes.length) return;
+
+    const gridNodes = new Map();
+    candidateNodes.forEach((node) => {
+      const key = `${node.rowIndex}|${node.colIndex}`;
+      if (!gridNodes.has(key)) gridNodes.set(key, node);
+    });
+
+    const componentOfCell = new Map();
+    let componentId = 0;
+    gridNodes.forEach((node, key) => {
+      if (componentOfCell.has(key)) return;
+      componentId += 1;
+      const stack = [node];
+      componentOfCell.set(key, componentId);
+      while (stack.length) {
+        const current = stack.pop();
+        [
+          [current.rowIndex + 1, current.colIndex],
+          [current.rowIndex - 1, current.colIndex],
+          [current.rowIndex, current.colIndex + 1],
+          [current.rowIndex, current.colIndex - 1],
+        ].forEach(([rowIndex, colIndex]) => {
+          const nextKey = `${rowIndex}|${colIndex}`;
+          const next = gridNodes.get(nextKey);
+          if (next && !componentOfCell.has(nextKey)) {
+            componentOfCell.set(nextKey, componentId);
+            stack.push(next);
+          }
+        });
+      }
+    });
+
+    const groups = new Map();
+    candidateNodes.forEach((node) => {
+      const componentKey = `${node.rowIndex}|${node.colIndex}`;
+      const id = componentOfCell.get(componentKey);
+      if (!id) return;
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id).push(node);
+    });
+
+    groups.forEach((nodesInGroup, id) => {
+      const rects = nodesInGroup.map((node) => cellRect(node.element));
+      const left = Math.min(...rects.map((rect) => rect.left));
+      const top = Math.min(...rects.map((rect) => rect.top));
+      const right = Math.max(...rects.map((rect) => rect.left + rect.width));
+      const bottom = Math.max(...rects.map((rect) => rect.top + rect.height));
+
+      const group = document.createElement("div");
+      group.className = "matrix-overlay-group";
+      group.style.left = `${left - 6}px`;
+      group.style.top = `${top - 6}px`;
+      group.style.width = `${right - left + 12}px`;
+      group.style.height = `${bottom - top + 12}px`;
+      group.dataset.groupId = String(id);
+      matrixOverlay.append(group);
+
+      const cellBadgeCounts = new Map();
+
+      const outlineEdges = cellBoundaryEdges(nodesInGroup);
+      const outlineSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      outlineSvg.classList.add("matrix-overlay-outline");
+      outlineSvg.style.left = "0px";
+      outlineSvg.style.top = "0px";
+      outlineSvg.style.width = `${right - left + 12}px`;
+      outlineSvg.style.height = `${bottom - top + 12}px`;
+      outlineSvg.setAttribute("viewBox", `0 0 ${right - left + 12} ${bottom - top + 12}`);
+      outlineEdges.forEach((edge) => {
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        line.setAttribute("x1", String(edge.x1 - left + 6));
+        line.setAttribute("y1", String(edge.y1 - top + 6));
+        line.setAttribute("x2", String(edge.x2 - left + 6));
+        line.setAttribute("y2", String(edge.y2 - top + 6));
+        line.style.strokeDasharray = "7 6";
+        outlineSvg.append(line);
+      });
+      group.append(outlineSvg);
+
+      const users = [...new Set(nodesInGroup.map((node) => node.user_key).filter(Boolean))];
+      const userBoxes = [];
+      users.forEach((userKey, userIndex) => {
+        const color = overlayPalette[userIndex % overlayPalette.length];
+        const userNodes = nodesInGroup.filter((node) => node.user_key === userKey);
+        const taskGroups = new Map();
+        userNodes.forEach((node) => {
+          const taskKey = `${node.candidate_task_id || node.job_id}`;
+          if (!taskGroups.has(taskKey)) taskGroups.set(taskKey, []);
+          taskGroups.get(taskKey).push(node);
+        });
+        const components = [];
+        taskGroups.forEach((taskNodes) => components.push(taskNodes));
+
+        components.forEach((componentNodes) => {
+          const rects = componentNodes.map((node) => cellRect(node.element));
+          const userLeft = Math.min(...rects.map((rect) => rect.left));
+          const userTop = Math.min(...rects.map((rect) => rect.top));
+          const userRight = Math.max(...rects.map((rect) => rect.left + rect.width));
+          const userBottom = Math.max(...rects.map((rect) => rect.top + rect.height));
+
+          const userBox = document.createElement("div");
+          userBox.className = "matrix-overlay-user";
+          userBox.dataset.groupId = String(id);
+          userBox.style.left = "0px";
+          userBox.style.top = "0px";
+          userBox.style.width = `${right - left + 12}px`;
+          userBox.style.height = `${bottom - top + 12}px`;
+          userBox.style.border = "none";
+          userBox.style.background = "transparent";
+          const userSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          userSvg.classList.add("matrix-overlay-user-outline");
+          userSvg.style.left = "0px";
+          userSvg.style.top = "0px";
+          userSvg.style.width = `${right - left + 12}px`;
+          userSvg.style.height = `${bottom - top + 12}px`;
+          userSvg.setAttribute("viewBox", `0 0 ${right - left + 12} ${bottom - top + 12}`);
+          cellBoundaryEdges(componentNodes, { inset: 5 }).forEach((edge) => {
+            const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+            line.setAttribute("x1", String(edge.x1 - left + 6));
+            line.setAttribute("y1", String(edge.y1 - top + 6));
+            line.setAttribute("x2", String(edge.x2 - left + 6));
+            line.setAttribute("y2", String(edge.y2 - top + 6));
+            line.style.stroke = color;
+            line.style.strokeDasharray = "5 4";
+            userSvg.append(line);
+          });
+          userBox.append(userSvg);
+
+          const label = document.createElement("div");
+          label.className = "matrix-overlay-user-label";
+          label.style.left = `${userLeft - left + 8}px`;
+          label.style.top = `${userTop - top + 8}px`;
+          label.style.background = color;
+          label.textContent = userKey;
+          userBox.append(label);
+
+          componentNodes.forEach((node) => {
+            const rect = cellRect(node.element);
+            const cellKey = `${node.time_no}|${node.field_id}`;
+            const badgeIndex = cellBadgeCounts.get(cellKey) || 0;
+            cellBadgeCounts.set(cellKey, badgeIndex + 1);
+            const badgeRow = Math.floor(badgeIndex / 3);
+            const badgeColumn = badgeIndex % 3;
+            const badge = document.createElement("div");
+            badge.className = "matrix-overlay-priority";
+            badge.style.background = color;
+            badge.style.left = `${rect.left - left + rect.width - 18 - badgeColumn * 22}px`;
+            badge.style.top = `${rect.top - top + 4 + badgeRow * 22}px`;
+            badge.textContent = String(node.priority);
+            userBox.append(badge);
+          });
+
+          userBoxes.push(userBox);
+          group.append(userBox);
+        });
+      });
+
+      nodesInGroup.forEach((node) => {
+        node.element.addEventListener("mouseenter", () => {
+          userBoxes.forEach((box) => box.classList.add("visible"));
+        });
+        node.element.addEventListener("mouseleave", () => {
+          userBoxes.forEach((box) => box.classList.remove("visible"));
+        });
+      });
+      overlayGroupHits.push({ element: group, userBoxes });
+    });
+  }
+
+  function appendActiveTask(result, buttons) {
+    buttons.forEach((button, index) => {
+      const task = {
+        job_id: result.job_id,
+        user_key: result.user_key,
+        time_no: button.dataset.time || result.time_no,
+        field_id: button.dataset.fieldId,
+        field_name: displayName(button),
+        priority: index + 1,
+        task_type: result.task_type,
+        candidate_task_id: result.candidate_task_id || "",
+        status: "SCHEDULED",
+      };
+      allActiveTaskCells.push(task);
+      if (result.task_type !== "candidate") return;
+      candidateTaskCells.push(task);
+    });
+    buildMatrixOverlays();
+  }
+
+  updateSlotCellWidths();
+  requestAnimationFrame(buildMatrixOverlays);
+  window.addEventListener("resize", () => {
+    updateSlotCellWidths();
+    requestAnimationFrame(buildMatrixOverlays);
+  });
+  window.addEventListener("load", () => {
+    updateSlotCellWidths();
+    requestAnimationFrame(buildMatrixOverlays);
+  });
+  document.fonts?.ready.then(() => {
+    updateSlotCellWidths();
+    requestAnimationFrame(buildMatrixOverlays);
+  });
+  if (window.ResizeObserver && matrixWrap) {
+    const matrixLayoutObserver = new ResizeObserver(() => {
+      updateSlotCellWidths();
+      requestAnimationFrame(buildMatrixOverlays);
+    });
+    matrixLayoutObserver.observe(matrixWrap);
+  }
+  matrixWrap?.addEventListener("scroll", buildMatrixOverlays, { passive: true });
+
+  document.addEventListener("mousemove", (event) => {
+    if (!overlayGroupHits.length) return;
+    let hovered = null;
+    for (const hit of overlayGroupHits) {
+      const rect = hit.element.getBoundingClientRect();
+      if (
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom
+      ) {
+        hovered = hit;
+        break;
+      }
+    }
+    overlayGroupHits.forEach((hit) => {
+      hit.userBoxes.forEach((box) => {
+        box.classList.toggle("visible", hit === hovered);
+      });
+    });
+  });
+
+  document.addEventListener("mouseleave", () => {
+    overlayGroupHits.forEach((hit) => {
+      hit.userBoxes.forEach((box) => box.classList.remove("visible"));
+    });
+  });
+})();
+</script>
 {% else %}
 <div class="empty-panel">
   当前日期没有可展示的场次矩阵。切换日期只会读取数据库缓存；如果需要联网更新，请点击上方“获取当前日期”。

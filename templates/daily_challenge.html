@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Daily Challenge · {{ title }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/atom-one-dark.min.css">
+  <script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <link href="{{ url_for('static', filename='css/daily_challenge.css') }}" rel="stylesheet">
+</head>
+<body data-challenge-date="{{ date_str }}"
+      data-question-set-id="{{ question_set.id }}"
+      data-csrf-token="{{ csrf_token }}"
+      data-skipped-view="{{ 'true' if skipped_view else 'false' }}">
+  <!-- 用 JSON 脚本块传递数据：避免 data 属性 + tojson|forceescape 导致 LaTeX 反斜杠被双重转义 -->
+  <script type="application/json" id="dc-attempt-json">{{ attempt | tojson if attempt else "null" }}</script>
+  <script type="application/json" id="dc-questions-json">{{ (question_set.questions | tojson) if question_set.questions else "[]" }}</script>
+  <div class="dc-shell">
+    <div class="dc-bg" aria-hidden="true"></div>
+    <div class="dc-glow dc-glow-1" aria-hidden="true"></div>
+    <div class="dc-glow dc-glow-2" aria-hidden="true"></div>
+
+    {% if skipped_view %}
+    <div class="dc-skipped-banner">
+      <span class="dc-skipped-badge">已跳过</span>
+      <span>今日挑战已跳过（计 0 分）。你可以浏览题目与答案，但不能作答。</span>
+      <a class="dc-skipped-close" href="{{ url_for('home') }}">返回主页</a>
+    </div>
+    {% endif %}
+
+    <header class="dc-header">
+      <div class="dc-header-left">
+        <div class="dc-logo-mark">DC</div>
+        <div>
+          <div class="dc-kicker">Daily Challenge</div>
+          <div class="dc-title">{{ title }}</div>
+        </div>
+      </div>
+      <div class="dc-header-right">
+        <div class="dc-date">{{ date_str }}</div>
+        <div class="dc-progress" id="dcProgress">
+          <span class="dc-progress-dot done"></span>
+          <span class="dc-progress-dot"></span>
+          <span class="dc-progress-dot"></span>
+          <span class="dc-progress-dot"></span>
+        </div>
+        <div class="dc-counter" id="dcCounter">Question 1 / 4</div>
+      </div>
+    </header>
+
+    <main class="dc-main" id="dcMain">
+      <div class="dc-question-card" id="dcQuestionCard"></div>
+    </main>
+
+    <footer class="dc-footer">
+      <div class="dc-footer-hint" id="dcHint">选择题点击选项选择；文本题在下方输入。</div>
+      <div class="dc-footer-actions">
+        <button class="dc-btn dc-btn-ghost" id="dcPrevBtn" disabled>← 上一题</button>
+        <div class="dc-footer-spacer"></div>
+        {% if not skipped_view %}
+        <button class="dc-btn dc-btn-ghost dc-btn-skip" id="dcSkipBtn" title="跳过本次答题（计 0 分，会有小精灵捣蛋）">跳过本次答题</button>
+        {% endif %}
+        <button class="dc-btn dc-btn-primary" id="dcNextBtn">下一题 →</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 跳过确认弹窗 -->
+  <div class="dc-review-modal" id="dcSkipModal" hidden>
+    <div class="dc-review-backdrop" data-skip-close></div>
+    <div class="dc-review-panel">
+      <div class="dc-review-title">跳过本次挑战？</div>
+      <div class="dc-review-sub">跳过将计 0 分并进入排行榜底部，今天也不能再补答。</div>
+      <div class="dc-review-actions">
+        <button class="dc-btn dc-btn-ghost" data-skip-close>再想想</button>
+        <button class="dc-btn dc-btn-primary" id="dcSkipConfirmBtn" style="background:#b34a5a;border-color:#b34a5a;">确认跳过</button>
+      </div>
+      <div class="dc-submit-error" id="dcSkipError" hidden></div>
+    </div>
+  </div>
+
+  <div class="dc-review-modal" id="dcReviewModal" hidden>
+    <div class="dc-review-backdrop" data-close></div>
+    <div class="dc-review-panel">
+      <div class="dc-review-title">Review Your Answers</div>
+      <div class="dc-review-sub">确认无误后提交，提交后不可修改。</div>
+      <div class="dc-review-list" id="dcReviewList"></div>
+      <div class="dc-review-actions">
+        <button class="dc-btn dc-btn-ghost" data-close>返回修改</button>
+        <button class="dc-btn dc-btn-primary" id="dcSubmitBtn">提交全部答案</button>
+      </div>
+      <div class="dc-submit-error" id="dcSubmitError" hidden></div>
+    </div>
+  </div>
+
+  <!-- 提交评分等待覆盖层 -->
+  <div class="dc-submitting-overlay" id="dcSubmittingOverlay" hidden>
+    <div class="dc-submitting-inner">
+      <div class="dc-submitting-ring"><div class="dc-spinner"></div></div>
+      <div class="dc-submitting-title" id="dcSubmittingTitle">正在提交并评分…</div>
+      <div class="dc-submitting-steps">
+        <div class="dc-scoring-step" data-step="0">提交答案…</div>
+        <div class="dc-scoring-step" data-step="1">AI 正在评分…</div>
+        <div class="dc-scoring-step" data-step="2">正在生成反馈…</div>
+      </div>
+      <div class="dc-submitting-hint">评分可能需要十几秒到一分钟，请耐心等待。</div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/daily_challenge.js') }}"></script>
+</body>
+</html>

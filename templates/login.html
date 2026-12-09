@@ -20,16 +20,16 @@
 
       <div class="notice-ticker mb-4">
         <div class="notice-ticker-track">
-          <span><i class="bi bi-stars me-2"></i>近期更新：登录态无感续期（减少频繁重登）、抢场提交限流（拿到准确结果再决定）、任务软删除归档、候选竞争状态展示。</span>
-          <span><i class="bi bi-stars me-2"></i>近期更新：登录态无感续期（减少频繁重登）、抢场提交限流（拿到准确结果再决定）、任务软删除归档、候选竞争状态展示。</span>
+          <span><i class="bi bi-stars me-2"></i>系统升级：抢场引擎全面重构——学校时钟毫秒级校准（不再迟到 2.4 秒）、跨任务协同限速、无效请求清零，成功率与账号安全性双提升。</span>
+          <span><i class="bi bi-stars me-2"></i>系统升级：抢场引擎全面重构——学校时钟毫秒级校准（不再迟到 2.4 秒）、跨任务协同限速、无效请求清零，成功率与账号安全性双提升。</span>
         </div>
       </div>
 
       <div class="admin-notice-panel">
         <div class="admin-notice-header">
           <div>
-            <div class="notice-kicker">系统公告 · 场馆预约平台功能升级说明</div>
-            <h2 class="notice-title">由管理员发布，请各位用户登录前仔细阅读</h2>
+            <div class="notice-kicker">系统公告 · 抢场系统优化与防风控说明</div>
+            <h2 class="notice-title">抢场引擎重构完成：更快、更准、更安全</h2>
           </div>
           <div class="notice-seal">
             <i class="bi bi-patch-check-fill"></i>
@@ -38,46 +38,66 @@
 
         <div class="notice-body">
           <p>
-            为提升场馆预约稳定性、减少误操作，并进一步优化候选场地切换、登录状态校验与任务排查体验，平台近期已完成多项功能升级。
-            请各位用户登录前仔细阅读系统公告，并规范使用账号与预约功能。
+            基于近一个月（9/19 ~ 10/19）全部抢场日志的复盘，本次对抢场引擎完成 8 项升级。
+            过去一个月 56 个任务成功 20 单（约 36%），失败主要来自三类问题——现已全部修复。
           </p>
+
+          <div class="notice-stats-row">
+            <div class="notice-stat">
+              <div class="notice-stat-num">2.4s</div>
+              <div class="notice-stat-label">此前开窗迟到时长<br>现已校准至 ±76ms</div>
+            </div>
+            <div class="notice-stat">
+              <div class="notice-stat-num">191→0</div>
+              <div class="notice-stat-label">每日无效试探请求<br>（必败请求已清零）</div>
+            </div>
+            <div class="notice-stat">
+              <div class="notice-stat-num">-70%</div>
+              <div class="notice-stat-label">开窗后请求量<br>（20+ 次降至约 8 次）</div>
+            </div>
+          </div>
 
           <div class="notice-grid">
             <div class="notice-item">
-              <div class="notice-icon"><i class="bi bi-shield-lock-fill"></i></div>
+              <div class="notice-icon"><i class="bi bi-clock-history"></i></div>
               <div>
-                <h3>登录流程优化</h3>
-                <p>首次网页登录、验证码交互流程将逐步完善，减少命令行输入带来的不便。</p>
+                <h3>时钟校准，不再迟到</h3>
+                <p>学校服务器时钟比我们快约 2.4 秒——过去首批请求到达时黄金窗口已被抢完。现在发车前自动校准，首批请求精准落在开窗后 0.35 秒。</p>
               </div>
             </div>
 
             <div class="notice-item">
-              <div class="notice-icon"><i class="bi bi-list-task"></i></div>
+              <div class="notice-icon"><i class="bi bi-shield-check"></i></div>
               <div>
-                <h3>任务管理增强</h3>
-                <p>用户可查看任务详情、取消任务、删除任务，避免历史任务长期堆积。</p>
+                <h3>拒绝无效请求，保护账号</h3>
+                <p>反复提交"请到 8:40 再来"这类必败请求是风控眼中最扎眼的脚本特征。现在最多试探 2 次即等待开窗，每日无效请求从约 15 次降到 0。</p>
               </div>
             </div>
 
             <div class="notice-item">
-              <div class="notice-icon"><i class="bi bi-grid-3x3-gap-fill"></i></div>
+              <div class="notice-icon"><i class="bi bi-people"></i></div>
               <div>
-                <h3>场次与候选队列优化</h3>
-                <p>创建任务时，若不锁定具体场地，系统会在同一时段内自动尝试可用候选场地；矩阵页也会区分“锁定此场地”和“本时段任意场地”。</p>
+                <h3>多任务智能协同</h3>
+                <p>同一账号的多任务不再毫秒级齐发（那是明显的机器人特征）：共享每秒 2 次的提交节奏；某任务抢到后，时段重叠的其他任务自动停止；当日配额满时不再空耗请求。</p>
               </div>
             </div>
 
             <div class="notice-item">
-              <div class="notice-icon"><i class="bi bi-person-gear"></i></div>
+              <div class="notice-icon"><i class="bi bi-activity"></i></div>
               <div>
-                <h3>管理员能力扩展</h3>
-                <p>管理员可维护允许名单、删除用户，并切换到指定用户视角进行排查与指导。</p>
+                <h3>像人一样重试</h3>
+                <p>开窗后不再 30 毫秒连发 20 多次，而是快速两轮后按指数节奏退避——总请求量降 70%，节奏与"手速快的人"一致，拥塞期超时也不再误判为失败。</p>
               </div>
             </div>
           </div>
 
+          <div class="notice-quote">
+            <i class="bi bi-quote"></i>
+            <span>设计理念：少而精准——把每一发必败的请求省下来，把火力集中在能命中的那一发。请求更少，成功率反而更高，账号也更安全。</span>
+          </div>
+
           <p class="notice-footer-text mb-0">
-            平台仍在持续迭代中，感谢大家的理解与支持。<br>
+            详细的技术原理与数据已同步给管理员，使用中有任何疑问请反馈。<br>
             <span class="notice-sign">—— 平台管理员</span>
           </p>
         </div>

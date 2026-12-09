@@ -38,26 +38,45 @@
           <td class="text-monospace-sm">#{{ row.id }}</td>
           <td>{{ row.venue_name or row.venue_id }}</td>
           <td>{{ row.target_day }}</td>
-          <td>{{ row.time_no }}</td>
-          <td><span class="status-pill {{ row.status|lower }}">{{ row.status }}</span></td>
+          {% set payload = row.payload or {} %}
+          {% set time_groups = row.candidate_time_groups or [] %}
+          {% set field_ids = payload.get('field_ids') or [] %}
+          <td>
+            <div>{{ row.time_no }}</div>
+            {% if time_groups|length > 1 %}
+            <div class="small text-secondary">{{ time_groups | map(attribute='time_no') | join(' / ') }}</div>
+            {% endif %}
+            <div class="mt-1">
+              {% if time_groups|length > 1 %}
+              <span class="badge text-bg-primary">跨时段紫色</span>
+              {% elif row.task_kind == 'candidate' and field_ids|length > 1 %}
+              <span class="badge text-bg-primary">紫色候选</span>
+              {% elif row.task_kind == 'candidate' %}
+              <span class="badge text-bg-light border">候选队列</span>
+              {% else %}
+              <span class="badge text-bg-warning">金色任务</span>
+              {% endif %}
+            </div>
+          </td>
+          <td><span class="status-pill {{ row.status|lower }}">{{ "待订单确认" if row.status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.status == "ORDER_UNCONFIRMED" else row.status }}</span></td>
           <td><span class="status-pill {{ row.prepare_status|lower }}">{{ row.prepare_status }}</span></td>
-          <td><span class="status-pill {{ row.booking_status|lower }}">{{ row.booking_status }}</span></td>
+          <td><span class="status-pill {{ row.booking_status|lower }}">{{ "待订单确认" if row.booking_status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.booking_status == "ORDER_UNCONFIRMED" else row.booking_status }}</span></td>
           <td>
             <div class="table-actions">
               <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">
                 <i class="bi bi-eye me-1"></i>详情
               </a>
-                {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
+                {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
                 <form method="post"
                       action="{{ url_for('run_task_now', job_id=row.id) }}"
-                      onsubmit="return confirm('确定要启动立即模拟抢场吗？\n\n这会走完整正式链路：预热登录态、预取验证码、等待模拟开放时间后向学校提交真实预约请求。\n\n⚠️ 提交的是真实请求，频繁使用可能触发学校风控（参考 3125103189 被封号案例）。请仅在排查问题时使用，并优先用测试场馆(161)验证。');">
+                      onsubmit="return confirm('确定要启动立即模拟抢场吗？\n\n这会走完整正式链路：预热登录态、预取验证码、等待模拟开放时间后向学校提交真实预约请求。\n\n⚠️ 提交的是真实请求，频繁使用可能触发学校风控。请仅在排查问题时使用，并优先用测试场馆(161)验证。');">
                   <button class="btn btn-sm btn-outline-primary">
                     <i class="bi bi-lightning-charge me-1"></i>模拟抢场
                   </button>
                 </form>
                 {% endif %}
 
-              {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED'] %}
+              {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
               <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
                 <button class="btn btn-sm btn-outline-danger">
                   <i class="bi bi-x-circle me-1"></i>取消

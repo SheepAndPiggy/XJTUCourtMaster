@@ -1,0 +1,115 @@
+{% extends "layout.html" %}
+{% block title %}用户反馈工单{% endblock %}
+{% block content %}
+<div class="hero-panel mb-4">
+  <div>
+    <div class="small text-uppercase text-secondary mb-2">User Feedback</div>
+    <h1 class="h3 fw-bold mb-2">用户反馈工单</h1>
+    <p class="text-secondary mb-0">用户提交的反馈、建议与问题。处理后可回复用户，用户会在页面顶部看到提醒。</p>
+  </div>
+  <div class="d-flex gap-2 flex-wrap">
+    <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_user_messages') }}">
+      <i class="bi bi-envelope me-1"></i>管理员留言
+    </a>
+    <a class="btn btn-outline-dark btn-lg" href="{{ url_for('admin_dashboard') }}">返回面板</a>
+  </div>
+</div>
+
+<div class="panel-card shadow-sm mb-4">
+  <div class="d-flex justify-content-between align-items-center gap-3 flex-wrap">
+    <div class="d-flex gap-2 flex-wrap">
+      <a class="btn btn-sm {{ 'btn-dark' if not status_filter else 'btn-outline-dark' }}"
+         href="{{ url_for('admin_feedback') }}">全部</a>
+      <a class="btn btn-sm {{ 'btn-warning' if status_filter == 'pending' else 'btn-outline-warning' }}"
+         href="{{ url_for('admin_feedback', status='pending') }}">待处理</a>
+      <a class="btn btn-sm {{ 'btn-success' if status_filter == 'replied' else 'btn-outline-success' }}"
+         href="{{ url_for('admin_feedback', status='replied') }}">已回复</a>
+      <a class="btn btn-sm {{ 'btn-secondary' if status_filter == 'closed' else 'btn-outline-secondary' }}"
+         href="{{ url_for('admin_feedback', status='closed') }}">已关闭</a>
+    </div>
+    <form class="d-flex gap-2" method="get" action="{{ url_for('admin_feedback') }}">
+      <input class="form-control form-control-sm" name="user_key" value="{{ selected_user }}"
+             list="feedbackUsers" placeholder="按用户筛选">
+      <datalist id="feedbackUsers">
+        {% for row in users %}
+          <option value="{{ row.username }}">{{ row.allow_note or '' }}</option>
+        {% endfor %}
+      </datalist>
+      <button class="btn btn-sm btn-outline-dark">筛选</button>
+    </form>
+  </div>
+</div>
+
+<div class="panel-card shadow-sm">
+  <div class="table-responsive">
+    <table class="table align-middle mb-0">
+      <thead>
+        <tr>
+          <th style="min-width: 120px;">用户</th>
+          <th style="min-width: 280px;">反馈</th>
+          <th>状态</th>
+          <th style="min-width: 150px;">时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in items %}
+        <tr>
+          <td>
+            <div class="fw-semibold">{{ item.user_key }}</div>
+            <div class="small text-secondary">{{ feedback_categories.get(item.category, item.category) }}</div>
+          </td>
+          <td>
+            <div class="fw-semibold">{{ item.title or '（无标题）' }}</div>
+            <div class="small text-secondary feedback-body-preview">{{ item.body }}</div>
+            {% if item.admin_reply %}
+              <div class="small text-success mt-1">
+                <i class="bi bi-chat-dots me-1"></i>已回复：{{ item.admin_reply[:60] }}{% if item.admin_reply|length > 60 %}…{% endif %}
+              </div>
+            {% endif %}
+          </td>
+          <td>
+            {% if item.status == 'pending' %}
+              <span class="status-pill pending">待处理</span>
+            {% elif item.status == 'replied' %}
+              <span class="status-pill success">已回复</span>
+            {% else %}
+              <span class="status-pill cancelled">已关闭</span>
+            {% endif %}
+          </td>
+          <td>
+            <div>{{ item.created_at }}</div>
+            {% if item.replied_at %}
+              <div class="small text-success">回复：{{ item.replied_at }}</div>
+            {% endif %}
+          </td>
+          <td>
+            <div class="table-actions">
+              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('admin_feedback_detail', feedback_id=item.feedback_id) }}">
+                <i class="bi bi-eye me-1"></i>查看
+              </a>
+              {% if item.status != 'closed' %}
+              <form method="post" action="{{ url_for('admin_feedback_close', feedback_id=item.feedback_id) }}"
+                    onsubmit="return confirm('确定关闭这条工单？');">
+                <button class="btn btn-sm btn-outline-danger">
+                  <i class="bi bi-x-circle me-1"></i>关闭
+                </button>
+              </form>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+
+        {% if not items %}
+        <tr>
+          <td colspan="5" class="text-center text-secondary py-4">
+            {% if status_filter or selected_user %}没有符合条件的工单。{% else %}还没有用户提交反馈。{% endif %}
+          </td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

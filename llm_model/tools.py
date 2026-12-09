@@ -72,7 +72,22 @@ class ToolRegistry:
         return [tool.to_deepseek_tool() for tool in self._tools.values()]
 
     def execute(self, name: str, arguments: Dict[str, Any], *, ctx: Any = None) -> str:
-        tool = self.get(name)
+        # 未知工具名也必须返回失败 JSON 而不是抛 KeyError：
+        # 模型可能幻觉出未注册的工具名，一旦抛出会让整个对话流中断。
+        try:
+            tool = self.get(name)
+        except KeyError as exc:
+            result = {"ok": False, "message": f"未注册的工具: {name}", "tool_name": name}
+            self._audit(
+                ctx,
+                name=name,
+                arguments=arguments,
+                result=result,
+                ok=False,
+                error_message=str(exc),
+            )
+            return json.dumps(result, ensure_ascii=False, default=str)
+
         role = getattr(ctx, "role", None)
         if role and role not in tool.roles:
             result = {"ok": False, "message": f"当前身份无权调用工具 {name}"}
@@ -135,6 +150,10 @@ def create_openai_client(config: DeepSeekConfig):
     except ImportError as exc:
         raise ImportError("请先安装 openai 包：pip install openai") from exc
 
+    # 所有客户端都必须带超时：LLM 网关无响应时不能永久阻塞业务请求
+    # （gunicorn worker 会被占死，普通用户全部无法访问）。
+    _timeout = float(config.timeout or 60)
+
     if config.auth_header == "x-litellm-api-key":
         # LiteLLM 网关：nginx 层会拒绝 Authorization: Bearer（403）。
         # 必须用 x-litellm-api-key header 认证，且不能发送 Authorization。
@@ -144,10 +163,15 @@ def create_openai_client(config: DeepSeekConfig):
             api_key="",
             base_url=config.base_url,
             default_headers={"x-litellm-api-key": config.api_key},
+            timeout=_timeout,
         )
 
     # 标准 OpenAI 兼容（DeepSeek 官方等）：Authorization: Bearer <key>
-    return OpenAI(api_key=config.api_key, base_url=config.base_url)
+    return OpenAI(
+        api_key=config.api_key,
+        base_url=config.base_url,
+        timeout=_timeout,
+    )
 
 
 def cal_balance(config: Optional[DeepSeekConfig] = None) -> float:

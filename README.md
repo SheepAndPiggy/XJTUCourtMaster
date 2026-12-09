@@ -1,912 +1,463 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/github/explore/main/topics/python/python.png" alt="Python" width="72" />
-
 # XJTUCourtMaster
 
-<p><strong>面向校园体育场馆预约场景的 Web 化自动预约系统</strong></p>
+**面向西安交通大学体育场馆的预约管理 Web 应用**
 
-<p>
-  在底层自动登录、场馆抓取、场次获取与预约提交能力之上，进一步封装了<br/>
-  <strong>用户体系、任务调度、数据库持久化、后台管理、日志复盘</strong> 等完整能力。<br/>
-  既可作为个人或小范围团队的预约服务端使用，也适合作为二次开发的基础工程。
-</p>
+浏览场馆 · 编排预约任务 · 跟踪执行结果 · 管理订单 · AI 辅助操作
 
-<p>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" />
-  <img alt="Flask" src="https://img.shields.io/badge/Flask-Web-000000?style=for-the-badge&logo=flask&logoColor=white" />
-  <img alt="APScheduler" src="https://img.shields.io/badge/APScheduler-Task%20Scheduling-2E8B57?style=for-the-badge" />
-  <img alt="MySQL" src="https://img.shields.io/badge/MySQL-Persistence-4479A1?style=for-the-badge&logo=mysql&logoColor=white" />
-  <img alt="OpenCV" src="https://img.shields.io/badge/OpenCV-Captcha-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white" />
-  <img alt="Bootstrap" src="https://img.shields.io/badge/Bootstrap-UI-7952B3?style=for-the-badge&logo=bootstrap&logoColor=white" />
-</p>
+Python 3.10+ · Flask · MySQL · APScheduler · Bootstrap 5
 
-<p>
-  <a href="#项目定位">项目定位</a> ·
-  <a href="#整体架构">整体架构</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#管理员使用说明">管理员使用说明</a> ·
-  <a href="#普通用户使用说明">普通用户使用说明</a> ·
-  <a href="#技术说明">技术说明</a> ·
-  <a href="#后续可优化方向">后续可优化方向</a>
-</p>
+[功能概览](#功能概览) · [界面导览](#界面导览) · [快速开始](#快速开始) · [使用流程](#使用流程) · [配置说明](#配置说明) · [开发与验证](#开发与验证)
 
 </div>
 
----
+XJTUCourtMaster 把场馆浏览、学校登录、场次缓存、预约任务、订单同步和后台管理组织到同一个界面。用户可以按目标日期与时段挑选场地、建立候选队列，并在任务详情中查看实际提交过程；管理员可以维护允许名单、处理反馈、发送留言和检查历史任务。
 
-## 项目定位
+项目保留底层认证与预约执行代码，同时提供 Flask 服务、MySQL 持久化、后台调度和 AI 工具调用接口。它依赖学校侧服务与有效账号，**创建任务不代表预约成功；请以学校订单和支付状态为准**。
 
-本项目的目标并非仅仅提供一个“到点发请求”的脚本，而是围绕校园体育场馆预约这一实际场景，构建一套**可部署、可管理、可追踪、可复盘、可扩展**的预约系统。
+> 本文对应 2026-12-09 整理的源码快照。下方 23 张图片由当前项目模板、CSS 和 JavaScript 在本地 Chromium 中实际渲染并截图；账号、场馆记录、任务、订单和成绩使用合成演示数据。图片用于说明界面与操作入口，不代表真实预约结果。截图没有使用生产数据库、登录凭证或有效入场码。
 
-这一类场景通常具有以下特点：
+## 功能概览
 
-1. 登录链路并不简单，往往涉及学校统一身份认证、MFA 检测、短信验证码验证等步骤；
-2. 场馆与场次数据具有明显的时间窗口约束，并非任意时刻都可实时获取；
-3. 抢场过程需要尽可能贴近开放时间点，并在较短窗口内持续尝试；
-4. 实际使用中，用户需要的不只是“能运行”，还需要**状态可见、任务可管、日志可查、结果可复盘**。
+| 模块 | 已实现的能力 |
+| --- | --- |
+| 登录与账号 | 普通用户、管理员、允许登录名单、学校认证、短信 MFA、登录状态刷新、待验证记录 |
+| 场馆与场次 | 卡片浏览、关键词搜索、收藏、日期切换、缓存读取、主动获取场次、场次矩阵 |
+| 预约任务 | 金色单场任务、紫色候选任务、候选顺序、多时段候选、去重检查、取消与归档 |
+| 后台执行 | 开放日前调度、认证预热、验证码池、数据库候选快照、并发提交配置、任务恢复 |
+| 结果核对 | 任务日志、提交状态、回执丢失后的订单核对、成功订单归因、待确认结果保留 |
+| 我的场次 | 学校订单同步、支付状态、订单详情、凭据页面、截图与打印入口 |
+| 场次共享 | 交易市场页面、使用申请、接受或拒绝、撤回、凭据访问判断 |
+| 管理后台 | 用户总览、允许名单、身份视角切换、定向与全体留言、反馈工单、成员场次汇总、归档分析 |
+| AI 助手 | 角色化工具、场馆与任务查询、创建任务、运行诊断、流式回答、会话持久化、工具审计 |
+| 每日思维挑战 | 数学、编程、算法题目，答题保存、评分、解析、排行榜、跳过流程与内置兜底题包 |
 
-因此，本项目最终形成了如下四层能力：
+当前是一个单体 Python 项目，前端使用服务端模板和原生 JavaScript，**不需要 Node.js 构建前端**。Playwright 用于浏览器截图等功能，普通页面请求不需要启动浏览器。
 
-<table>
-  <tr>
-    <td><strong>网页交互层</strong></td>
-    <td>提供用户登录、场馆浏览、任务创建、任务详情、管理员后台等可视化入口。</td>
-  </tr>
-  <tr>
-    <td><strong>任务调度层</strong></td>
-    <td>将“预取场次”和“正式抢场”拆分为两个后台阶段，并支持任务恢复与重挂载。</td>
-  </tr>
-  <tr>
-    <td><strong>数据持久化层</strong></td>
-    <td>将账号、会话、场馆、场次、任务、日志、成功记录统一落库到 MySQL。</td>
-  </tr>
-  <tr>
-    <td><strong>预约执行层</strong></td>
-    <td>复用底层自动登录、验证码处理、场次抓取和预约提交逻辑，作为真实执行核心。</td>
-  </tr>
-</table>
+## 界面导览
 
----
+截图原文件位于 [`docs/screenshots/`](docs/screenshots/)。桌面视口为 **1440 × 1080**，手机示例为 **390 × 844**。场馆封面使用项目自带 SVG 占位图，避免将真实现场照片和账号资料混入演示。
 
-## 适用对象
+### 登录与浏览
 
-### 面向部署者
+**01 · 登录入口。** 公告、学校账号登录和系统使用提示集中展示；管理员使用部署者配置的独立账号。
 
-如果希望自行搭建一个带网页管理、用户体系、任务调度和成功记录的预约服务端，本项目可以直接作为基础工程使用。典型工作包括：
+![登录入口](docs/screenshots/01-login.png)
 
-- 配置 MySQL 与运行环境；
-- 修改管理员账号、数据库连接与部署参数；
-- 在可信环境中部署；
-- 按实际学校规则调整时间策略、并发策略和页面展示。
+**02 · 短信验证。** 学校认证触发 MFA 时，登录页显示验证码输入流程。演示手机号不对应真实用户。
 
-### 面向普通使用者
+![短信验证](docs/screenshots/02-login-mfa.png)
 
-如果仅希望借助系统完成日常预约，则主要关注以下事项即可：
+**03 · 场馆广场。** 查看场馆、位置、开放提前量和场地数量，从卡片进入场次详情。
 
-- 是否已被管理员加入允许登录名单；
-- 首次登录是否需要短信验证码；
-- 如何查看场馆、创建任务、查看日志和确认成功记录。
+![场馆广场](docs/screenshots/03-home.png)
 
-下文会分别给出两类使用说明。
+**04 · 搜索结果。** 示例输入“羽毛球”后，卡片列表缩小为匹配场馆。
 
----
+![场馆搜索](docs/screenshots/04-search.png)
 
-## 已实现的主要功能
+**05 · 我的收藏。** 收藏常用场馆后，可以从这里直接进入场次矩阵。
 
-<table>
-  <thead>
-    <tr>
-      <th align="left">功能域</th>
-      <th align="left">说明</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><strong>用户登录</strong></td>
-      <td>普通用户登录、管理员登录、首次建档、MFA 检测、短信验证码验证、强制重新登录</td>
-    </tr>
-    <tr>
-      <td><strong>场馆浏览</strong></td>
-      <td>场馆广场、搜索、收藏、我的收藏、场馆详情页、日期切换、场次矩阵展示</td>
-    </tr>
-    <tr>
-      <td><strong>任务管理</strong></td>
-      <td>创建预约任务、查看任务列表、查看任务详情、立即执行、取消任务、删除任务</td>
-    </tr>
-    <tr>
-      <td><strong>执行支撑</strong></td>
-      <td>场次预取、正式抢场、滑块验证码自动处理、会话恢复、服务器时间差估计</td>
-    </tr>
-    <tr>
-      <td><strong>结果追踪</strong></td>
-      <td>任务日志落库、成功订单记录、我的场次展示、管理员汇总视图</td>
-    </tr>
-    <tr>
-      <td><strong>后台管理</strong></td>
-      <td>允许登录名单维护、管理员视角切换、用户删除、全站统计信息查看</td>
-    </tr>
-  </tbody>
-</table>
+![我的收藏](docs/screenshots/05-favorites.png)
 
----
+### 选择场次与查看任务
 
-## 整体架构
+**06 · 场次矩阵。** 按时段和场地查看可预约、已占用等状态。切换日期读取本地缓存，“获取当前日期”才主动更新学校场次。
 
-### 架构概览
+![场次矩阵](docs/screenshots/06-venue-matrix.png)
+
+**07 · 任务确认。** 在矩阵中选择场地后打开确认弹窗，检查时段、场地和任务类型，再决定是否提交。
+
+![任务确认弹窗](docs/screenshots/07-task-selection.png)
+
+**08 · 我的任务。** 同时展示总状态、缓存校验状态与预约执行状态；“待订单确认”保留了回执尚未确认的语义。
+
+![我的任务](docs/screenshots/08-tasks.png)
+
+**09 · 任务详情。** 查看候选顺序、计划时间和执行日志。当前代码还会保存创建时的候选参数快照，便于事后核对。
+
+![任务详情与日志](docs/screenshots/09-task-detail.png)
+
+**10 · 我的场次。** 展示从学校同步的订单、日期、时段、场地、金额与支付状态。
+
+![我的场次](docs/screenshots/10-my-courts.png)
+
+### 反馈、AI 与每日挑战
+
+**11 · 联系管理员。** 按预约问题、账号问题或功能建议提交工单，并查看处理状态。
+
+![提交反馈](docs/screenshots/11-feedback.png)
+
+**12 · 反馈详情。** 用户问题与管理员答复保留在同一条工单中。
+
+![反馈回复](docs/screenshots/12-feedback-detail.png)
+
+**13 · 每日思维挑战。** 数学、编程与算法题在独立答题界面中逐题展示。
+
+![每日思维挑战](docs/screenshots/13-daily-challenge.png)
+
+**14 · 挑战结果。** 查看总分、作答时间和分题成绩，继续进入排行榜或阅读解析。图中分数是演示值。
+
+![每日挑战结果](docs/screenshots/14-daily-result.png)
+
+**15 · AI 助手。** 侧栏提供快捷任务与对话入口。截图展示界面入口；真实模型响应需要自行配置兼容 API。
+
+![AI 助手侧栏](docs/screenshots/23-ai-assistant.png)
+
+### 管理与移动端
+
+**16 · 管理员总览。** 汇总用户、允许名单、场馆、场次与进行中的任务。
+
+![管理员总览](docs/screenshots/15-admin-dashboard.png)
+
+**17 · 允许登录名单。** 新增成员、编辑备注并启用或停用登录资格。
+
+![允许登录名单](docs/screenshots/16-admin-allowlist.png)
+
+**18 · 用户留言。** 支持指定成员或全体成员，区分普通、重要和其他类别，并跟踪确认状态。
+
+![管理员留言](docs/screenshots/17-admin-messages.png)
+
+**19 · 反馈管理。** 按成员、类别和状态筛选工单，进入详情答复。
+
+![反馈工单管理](docs/screenshots/18-admin-feedback.png)
+
+**20 · 成员场次汇总。** 按日期汇总成功场次和目标任务，并提供成员筛选入口。
+
+![成员场次汇总](docs/screenshots/19-admin-summary.png)
+
+**21 · 归档任务分析。** 任务从活动列表移除后，仍可在归档页面按用户或结果查询。
+
+![归档任务分析](docs/screenshots/20-admin-archive.png)
+
+**22 · 内置操作手册。** 登录、选场、创建任务和结果查看的说明也可以在站内阅读。
+
+![站内操作手册](docs/screenshots/21-guide.png)
+
+**23 · 手机浏览。** 展示窄屏下的导航与单列场馆卡片；宽矩阵和表格可横向滚动。
+
+<img src="docs/screenshots/22-mobile-home.png" alt="手机端场馆广场" width="390">
+
+## 工作原理
 
 ```mermaid
-flowchart TD
-    A[浏览器] --> B[Flask 路由层 main.py]
-    B --> C[服务编排层 services.py]
-    C --> D[Database]
-    C --> E[BackgroundJobManager]
-    C --> F[LegacyBookingBridge]
-    F --> G[crawler.py]
-    F --> H[captcha.py]
-    F --> I[data.py / db.py]
-    D --> J[(MySQL)]
-    E --> J
-    I --> J
+flowchart LR
+    Browser[浏览器：模板 / 原生 JS] --> Web[Flask 路由 main.py]
+    Web --> Services[业务编排 services.py]
+    Web --> AI[AI 路由与角色工具 llm_model]
+    Services --> DB[(MySQL)]
+    Services --> Scheduler[APScheduler 后台任务]
+    Scheduler --> Bridge[LegacyBookingBridge]
+    Bridge --> Auth[学校登录 / MFA]
+    Bridge --> Booking[学校场馆与预约服务]
+    Bridge --> Pool[本地验证码池]
+    AI --> DB
+    AI --> Services
+    AI --> Model[配置的兼容模型 API]
 ```
 
-### 关键链路
-
-```mermaid
-sequenceDiagram
-    participant U as 用户
-    participant W as Web 页面
-    participant S as services.py
-    participant DB as MySQL
-    participant B as BackgroundJobManager
-    participant L as Legacy 执行层
-
-    U->>W: 登录 / 查看场馆 / 创建任务
-    W->>S: 请求业务逻辑
-    S->>DB: 读写用户、场馆、场次、任务
-    U->>W: 提交预约任务
-    W->>S: 创建 booking_job
-    S->>B: 注册 prepare / booking 调度
-    B->>L: 预取场次 / 正式抢场
-    L->>DB: 更新日志与成功记录
-    W->>DB: 展示任务详情与我的场次
-```
-
----
-
-## 项目结构
-
-```text
-.
-├── README.md                        # 当前说明文档
-├── main.py                          # Flask 入口：路由、权限、页面逻辑
-├── services.py                      # 服务编排层：数据库、调度、桥接、页面数据组装
-├── gunicorn.conf.py                 # gunicorn 启动配置
-├── requirements.txt                 # Python 依赖
-│
-├── app/
-│   ├── __init__.py                  # 日志初始化
-│   ├── config/
-│   │   ├── logging_config.py        # 日志配置
-│   │   └── sys_config.py            # 学校端接口 URL 常量
-│   ├── data/
-│   │   ├── data.py                  # Venue / Field / BookingResult 等数据结构
-│   │   └── db.py                    # 场馆、场次、凭证、会话等底层数据读写
-│   ├── scheduler.py                 # 旧版调度逻辑（保留兼容）
-│   └── service/
-│       ├── crawler.py               # 登录、会话恢复、场馆抓取、场次抓取、预约提交
-│       ├── captcha.py               # 滑块验证码识别与轨迹生成
-│       └── utils.py                 # 公钥处理、device_id 生成等工具方法
-│
-├── templates/                       # Jinja2 页面模板
-│   ├── login.html                   # 登录页 / MFA 验证页
-│   ├── home.html                    # 场馆广场
-│   ├── venue_detail.html            # 场馆详情 / 场次矩阵
-│   ├── booking_form.html            # 创建预约任务页
-│   ├── tasks.html                   # 我的任务
-│   ├── task_detail.html             # 任务详情与日志
-│   ├── my_courts.html               # 我的场次
-│   ├── favorites.html               # 我的收藏
-│   ├── guide.html                   # 操作手册页
-│   ├── admin_dashboard.html         # 管理员总览
-│   ├── admin_allowlist.html         # 允许登录名单
-│   └── admin_booked_slots.html      # 成员成功场次汇总
-│
-├── static/
-│   ├── css/style.css                # 自定义样式
-│   └── img/                         # 场馆占位图标
-│
-└── data/
-    └── public_key.txt               # 学校端登录公钥缓存
-```
-
----
-
-## 模块逻辑关系
-
-下面这一部分适合在二次开发、定位问题或阅读源码前先通读一遍。
-
-### 1. 入口层：`main.py`
-
-负责以下事项：
-
-- Flask 应用初始化；
-- 配置项注册；
-- 登录态控制与权限校验；
-- 页面路由与表单提交处理；
-- 管理员与普通用户视图切换。
-
-### 2. 服务编排层：`services.py`
-
-这是当前 Web 系统的中枢层，主要职责包括：
-
-- MySQL 连接和建表；
-- 场馆与场次页面数据组装；
-- 任务创建、更新、删除、日志记录；
-- 后台调度器封装；
-- 与 legacy 抢场逻辑的桥接。
-
-### 3. 执行层：`app/service/crawler.py`
-
-这是“能否真正完成预约”的核心模块，负责：
-
-- 学校端登录；
-- Cookie / Session 恢复；
-- 场馆与场次接口请求；
-- 预约提交；
-- 服务器时间差估计。
-
-### 4. 验证码处理：`app/service/captcha.py`
-
-负责滑块验证码识别和轨迹生成，是正式预约流程能否顺利发出的关键环节之一。
-
-### 5. 数据建模：`app/data/data.py`
-
-将接口返回统一抽象为：
-
-- `Venue`
-- `StockSlot`
-- `Field`
-- `BookingOrder`
-- `BookingResult`
-
-这使得页面层、数据库层和调度层之间可以共用同一套业务对象，而不需要反复处理原始 JSON。
-
-### 6. 持久化层：`services.py` + `app/data/db.py`
-
-一部分数据库逻辑在新的 Web 服务层中完成，一部分底层数据存取逻辑仍保留在旧模块中，共同完成：
-
-- 凭证与会话保存；
-- 场馆与场次缓存；
-- 任务与日志落库；
-- 成功订单记录。
-
----
-
-## 完整业务流程
-
-### 从“用户登录”到“成功预约”
-
-<details open>
-<summary><strong>步骤 1：登录与身份校验</strong></summary>
-
-- 管理员通过 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 直接登录后台；
-- 普通用户需先存在于 `allowed_site_user` 且处于允许状态；
-- 若凭证已存在于 `user_cred`，则直接校验并进入系统；
-- 若为首次网页登录，则会触发 device_id 初始化、学校端登录检测，以及可能出现的 MFA 验证流程；
-- 若需要短信验证码，系统会将中间状态写入 `pending_mfa_login`，前端切换为验证码输入流程。
-
-</details>
-
-<details open>
-<summary><strong>步骤 2：会话建立与持久化恢复</strong></summary>
-
-- 登录成功后，`UserSession` 会序列化保存请求头、Cookie 等会话信息；
-- 后续执行任务时，系统会优先尝试内存会话，其次尝试数据库恢复，最后才执行重新登录；
-- 该设计可以显著减少频繁重新认证的开销。
-
-</details>
-
-<details open>
-<summary><strong>步骤 3：查看场馆与场次</strong></summary>
-
-- 场馆广场优先读取 `venue` 表中的数据进行展示；
-- 场馆详情页根据 `venue_id + 日期` 从 `field_slot` 中渲染场次矩阵；
-- 若用户点击“获取该日场次”，系统会根据时段与缓存状态决定是否调用真实网络请求，并在成功后回写数据库。
-
-</details>
-
-<details open>
-<summary><strong>步骤 4：创建预约任务</strong></summary>
-
-用户在场次矩阵中选中目标格子后，系统会生成一条 `booking_job` 记录，记录内容包括：
-
-- 用户信息；
-- 场馆与目标日期；
-- 目标时段；
-- 可选场地锁定条件；
-- 备注；
-- 预取执行时间；
-- 正式抢场执行时间。
-
-其中，典型调度策略为：
-
-- `open_day = target_day - advanceday`
-- 正式抢场调度时间默认接近开放日的 `08:39:50`
-
-</details>
-
-<details open>
-<summary><strong>步骤 5：预取场次</strong></summary>
-
-系统会先执行一次 prepare 阶段，尽量在正式抢场前将目标日期场次写入数据库，从而减少正式窗口内的额外接口等待时间。
-
-</details>
-
-<details open>
-<summary><strong>步骤 6：正式抢场</strong></summary>
-
-`BackgroundJobManager.run_booking_job()` 触发后，会持续短循环执行：
-
-1. 恢复或重建登录会话；
-2. 估计服务器时间差；
-3. 在数据库中筛选目标场次；
-4. 命中可用目标后自动处理滑块验证码并提交预约；
-5. 对成功、已预定、未支付等终止态进行收敛处理；
-6. 若尚未到开窗点或暂未命中目标，则按策略继续重试；
-7. 超出窗口仍无有效结果，则结束任务。
-
-</details>
-
-<details open>
-<summary><strong>步骤 7：结果落库与复盘</strong></summary>
-
-- 任务过程日志写入 `booking_job_log`；
-- 成功记录写入 `user_booked_slot`；
-- 任务详情页可用于排查预取失败、登录失败、选场失败、提交失败等问题。
-
-</details>
-
----
-
-## 技术说明
-
-### 后端框架与基础依赖
-
-| 类别 | 技术 | 作用 |
-|---|---|---|
-| Web 框架 | Flask | 路由、模板渲染、登录态管理 |
-| 调度器 | APScheduler | 后台任务注册、恢复与执行 |
-| 数据库 | MySQL + PyMySQL | 业务数据持久化 |
-| 网络请求 | requests | 学校端接口访问 |
-| 验证码处理 | OpenCV + NumPy | 滑块识别与轨迹计算 |
-| 前端样式 | Bootstrap 5 + Bootstrap Icons + 自定义 CSS | 页面展示与交互 |
-
-### 登录与认证方式
-
-- 登录前会读取或动态获取学校端公钥，并通过 **RSA** 对账号密码加密；
-- 支持 MFA 检测与短信验证码验证；
-- 支持会话持久化恢复；
-- “强制刷新登录”并非简单刷新页面，而是重新走学校端认证链路。
-
-### 场馆与场次建模方式
-
-通过结构化对象封装底层接口数据，优点在于：
-
-- 业务逻辑表达更清晰；
-- 页面层与执行层可以共用同一数据语义；
-- 后续扩展筛选、缓存和日志输出更容易维护。
-
-### 滑块验证码处理方式
-
-整体处理流程如下：
-
-1. 将背景图与滑块图从 base64 转为 OpenCV 图像；
-2. 基于图像匹配估计缺口位置；
-3. 生成更接近真实操作的滑动轨迹；
-4. 将轨迹与时间参数一并提交给预约接口。
-
-### 时间策略
-
-本项目并非单纯依赖本机时间，而是采用了两层优化：
-
-- **预取阶段**：提前写入目标场次数据；
-- **时间差估计**：通过学校端响应头估计 `server_time - local_time`，使正式提交更贴近服务器视角的开放时刻。
-
-### 调度与并发保护
-
-每个任务被拆分为两个阶段：
-
-- `prepare`：预取场次；
-- `booking`：正式抢场。
-
-为避免多执行器环境下的重复执行，`run_booking_job()` 会先通过数据库状态原子更新抢占执行权。其意义在于：
-
-- 多个 worker 可同时监听调度；
-- 但同一个 `booking_job` 只会由一个执行器真正进入正式逻辑；
-- 这为后续多进程部署打下了较稳妥的基础。
-
----
-
-## 数据表说明
-
-| 表名 | 作用 |
-|---|---|
-| `user_cred` | 保存用户账号、密码、device_id、token 等凭证信息 |
-| `user_session` | 保存序列化后的会话状态 |
-| `pending_mfa_login` | 保存待完成验证码验证的登录流程 |
-| `allowed_site_user` | 允许登录名单 |
-| `favorite_venue` | 用户收藏场馆 |
-| `venue` | 场馆信息 |
-| `field_slot` | 场馆某日某时段库存信息 |
-| `booking_job` | 预约任务主表 |
-| `booking_job_log` | 任务执行日志 |
-| `user_booked_slot` | 成功预约记录 |
-
-如果后续需要增加通知、审计、统计报表、风控或支付状态追踪，通常也会在上述表结构基础上继续扩展。
-
----
-
-## 环境要求
-
-<table>
-  <tr>
-    <td><strong>Python</strong></td>
-    <td>建议 3.10 及以上</td>
-  </tr>
-  <tr>
-    <td><strong>MySQL</strong></td>
-    <td>建议 5.7+，更推荐 8.0+</td>
-  </tr>
-  <tr>
-    <td><strong>操作系统</strong></td>
-    <td>建议 Linux 服务器部署；Windows 更适合本地开发</td>
-  </tr>
-</table>
-
----
+### 一次任务的生命周期
+
+1. **确定目标**：选择实际使用日期、场馆和时段；系统依据场馆提前开放天数计算开放日。
+2. **确认缓存与候选**：创建时校验场次缓存和候选列表，保存候选顺序及参数快照。
+3. **注册调度**：安排缓存校验、认证预热和预约执行。当前实现围绕本地时间 08:40 的开放点计算任务时间，修改学校适配时需同步检查这一假设。
+4. **执行预约**：从数据库读取既定候选，使用预热会话与验证码池完成提交；预约循环中不重新抓取场次列表。
+5. **确认结果**：成功回执写入任务与成功记录；若提交后响应丢失，则停止继续提交并转入本人订单核对。
+6. **保留证据**：任务详情展示阶段日志、结果信息和候选快照。删除或清理过期任务走归档路径。
+
+### 如何理解任务状态
+
+| 状态 | 含义与建议 |
+| --- | --- |
+| `SCHEDULED` | 已保存并安排执行，尚未进入预约阶段。 |
+| `PREPARING` / `PREPARED` | 正在准备或已完成相应准备阶段。 |
+| `PREPARE_FAILED` | 准备阶段失败；代码支持恢复检查，不等同于学校已经拒绝预约。 |
+| `BOOKING` | 正在执行预约。 |
+| `AWAITING_ORDER` | 已提交但缺少完整回执，等待订单核对。先查看“我的场次”，避免马上创建重复任务。 |
+| `ORDER_UNCONFIRMED` | 本轮核对结束仍未确认归属，保留不确定结果；后续订单同步仍可能提供证据。 |
+| `SUCCESS` | 系统确认预约成功；仍应查看学校订单是否需要支付。 |
+| `FINISHED` / `FAILED` | 本轮结束或失败，结合日志判断是没有候选、没有发出请求还是响应异常。 |
+| `CANCELLED` | 已取消本地任务，不应理解为已经取消学校侧订单。 |
+
+总状态、准备状态与预约状态是不同字段，应结合阅读。**网络超时不等于学校没有创建订单，任务成功也不等于已完成支付。**
 
 ## 快速开始
 
-### 1. 克隆项目
+### 1. 准备环境
+
+- Python **3.10 或更高版本**；本次回归验证使用 Python 3.13。
+- 可连接的 MySQL，支持 InnoDB 和 `utf8mb4`；建议使用 MySQL 8 系列。
+- Linux 是主要部署环境。Gunicorn 和调度器进程锁依赖 Unix 行为，Windows 不作为本文的服务部署目标。
+- 服务端需要访问学校认证和场馆服务；启用 AI 时还需访问所配置的模型 API。
 
 ```bash
 git clone https://github.com/SheepAndPiggy/XJTUCourtMaster.git
 cd XJTUCourtMaster
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+mkdir -p data logs
 ```
 
-### 2. 安装依赖
+如果要使用订单网页截图功能，还需安装浏览器运行时：
 
 ```bash
-pip install -r requirements.txt
+.venv/bin/python -m playwright install chromium
 ```
 
-> 原始说明中若出现 `requirement.txt`，以仓库实际文件 `requirements.txt` 为准。
+Linux 主机若缺少浏览器动态库，可按 Playwright 提示安装系统依赖。只浏览页面、管理任务时不必为此额外启动 Chromium。
 
-### 3. 创建数据库
+### 2. 创建数据库与专用账号
+
+以有数据库管理权限的账号执行下面的 SQL，将示例密码替换为自己的值：
 
 ```sql
-CREATE DATABASE xjtu_court_credict CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE xjtu_court_credict
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'court_app'@'127.0.0.1'
+  IDENTIFIED BY 'replace-with-your-database-password';
+GRANT ALL PRIVILEGES ON xjtu_court_credict.*
+  TO 'court_app'@'127.0.0.1';
 ```
 
-### 4. 修改配置
+`credict` 是项目沿用的数据库拼写，**不是文档笔误**；也可以通过 `DB_NAME` 使用其他库名。数据库账号需要建表、建索引和增补列的权限，因为应用启动时会运行 `ensure_app_tables()`，随后初始化底层场馆与场次表。数据库必须先存在并可达。
 
-当前版本的关键配置主要位于 `main.py`，至少应修改如下内容：
+### 3. 编辑配置
 
-```python
-app.config["SECRET_KEY"] = "change-me-in-production"
-app.config["ADMIN_USERNAME"] = "admin"
-app.config["ADMIN_PASSWORD"] = "admin"
+打开 `.env`，至少设置：
 
-app.config["DB_HOST"] = "127.0.0.1"
-app.config["DB_PORT"] = 3306
-app.config["DB_USER"] = "root"
-app.config["DB_PASSWORD"] = "admin"
-app.config["DB_NAME"] = "xjtu_court_credict"
-
-app.config["SCHEDULER_WORKERS"] = 12
+```dotenv
+SECRET_KEY='替换为独立随机值'
+ADMIN_USERNAME='admin'
+ADMIN_PASSWORD='替换为强管理员密码'
+DB_HOST='127.0.0.1'
+DB_PORT=3306
+DB_NAME='xjtu_court_credict'
+DB_USER='court_app'
+DB_PASSWORD='替换为数据库密码'
+APP_HOST='127.0.0.1'
+PORT=5000
+FLASK_DEBUG=false
 ```
 
-优先修改项：
-
-- `SECRET_KEY`
-- 管理员账号密码
-- 数据库连接信息
-
-### 5. 本地启动
+生成随机值的例子：
 
 ```bash
-python main.py
+python3 -c 'import secrets; print(secrets.token_hex(32))'
 ```
 
-默认监听：
+不要使用代码中的默认管理员密码。未设置 `SECRET_KEY` 时，程序会在 `data/.secret_key` 生成并保存随机值；它影响现有浏览器会话，迁移时应妥善保留。
+
+### 4. 启动并检查
+
+本地调试：
+
+```bash
+bash start.sh flask
+```
+
+长期运行建议使用 Gunicorn：
+
+```bash
+bash start.sh gunicorn
+```
+
+浏览器访问 `http://127.0.0.1:5000/login`。另开终端检查：
+
+```bash
+curl --fail http://127.0.0.1:5000/health
+```
+
+`start.sh` 会激活虚拟环境、加载并导出 `.env`、创建运行目录，再启动所选服务。**启用 AI 时尤其推荐这个入口**：AI 配置通过 `os.environ` 读取，而应用自己的 `.env` 解析器不负责把所有变量导出到环境。
+
+### 5. 首次使用
+
+1. 用配置的管理员账号登录，在“允许登录名单”添加自己的学校账号。
+2. 退出管理员身份，用学校账号登录，按提示完成短信验证。
+3. 进入场馆详情，选择目标日期并按需获取场次缓存。
+4. 从矩阵选择场地，确认任务内容后创建任务。
+5. 在“我的任务”查看状态，在“我的场次”核对学校订单与支付情况。
+
+首次登录或主动获取场次会访问学校服务；加载本地页面成功本身不说明学校认证、订单或预约链路已经验证通过。
+
+## 使用流程
+
+### 普通用户
+
+**选择日期。** “目标日期”是实际使用场地的日期，“开放日”是学校开始接受该日期预约的日期。例如提前 3 天开放时，12 月 12 日的目标日期对应 12 月 9 日开放。
+
+**读取与刷新。** 日期切换优先展示数据库记录；需要新数据时使用“获取当前日期”。若学校当前不提供目标日期的数据，界面不能凭空生成可用场次。
+
+**金色与紫色。** 第一次点击可选格子，将其作为金色单场任务；第二次点击切换为紫色候选；再次点击取消。金色选择表示分别建立任务，紫色选择表示按候选队列尝试。创建前请阅读确认弹窗，特别是涉及多个时段时的候选顺序。
+
+**查看结果。** 优先检查任务状态和对应订单，而不是仅凭一条日志判定成功。处于“待订单确认”的任务可能已经在学校生成订单，可主动同步本人订单后再判断。
+
+**取消与归档。** 取消影响本地计划；学校订单的取消、支付和入场规则由学校系统决定。删除任务会保留归档记录，供管理员分析。
+
+**“模拟抢场”的含义。** 当前按钮调用正式执行链路，会向学校发送真实预约请求，它不是离线演示模式。本文截图使用的本地模板预览与该按钮无关。
+
+### 管理员
+
+- **成员管理**：允许名单控制普通用户能否进入系统；总览提供用户及任务统计和身份视角切换。
+- **沟通处理**：定向留言适合账号或任务说明，全体留言适合公告；反馈通过工单回复与关闭状态跟踪。
+- **结果检查**：场次汇总按目标日期查看成功场次和任务；归档分析保留历史结果，不应作为实时订单数据的唯一来源。
+- **删除用户**：涉及账号及关联数据，应在确认影响后操作。
+
+## 配置说明
+
+基础配置集中在 [`app/config/env.py`](app/config/env.py)，Web worker 配置在 [`gunicorn.conf.py`](gunicorn.conf.py)，AI 配置在 [`llm_model/config.py`](llm_model/config.py)。
+
+### 基础与运行参数
+
+| 变量 | 代码默认值 | 说明 |
+| --- | --- | --- |
+| `APP_HOST` / `PORT` | `0.0.0.0` / `5000` | 监听地址与端口；`.env.example` 为本地访问选用 `127.0.0.1`。 |
+| `FLASK_DEBUG` | `false` | 调试开关，长期运行应关闭。 |
+| `TZ_NAME` | `Asia/Shanghai` | 调度和页面日期的默认时区。 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / `admin` | 部署前必须替换密码。 |
+| `DB_HOST` / `DB_PORT` | `127.0.0.1` / `3306` | MySQL 地址。 |
+| `DB_USER` / `DB_PASSWORD` | `root` / `admin` | 建议改为仅能访问项目数据库的专用账号。 |
+| `DB_NAME` | `xjtu_court_credict` | 项目数据库名称。 |
+| `GUNICORN_WORKERS` | `25` | 也接受 `WEB_CONCURRENCY`；示例从 2 个 worker 起步，按资源调整。 |
+| `GUNICORN_TIMEOUT` | `120` | Web worker 超时，单位秒。 |
+| `SCHEDULER_WORKERS` / `SCHEDULER_HOT_WORKERS` | `24` / `12` | 后台普通与热点线程池，和 Web worker 数量不同。 |
+| `SMS_FORWARDER_SECRET` | 未配置 | 短信转发接口的共享密钥。 |
+| `SMS_MFA_WAIT_SECONDS` | `180` | MFA 等待窗口。 |
+
+代码保留 `AUTO_IMPORT_XLSX`、`VENUE_XLSX` 和 `FIELD_XLSX` 的兼容配置，但当前 `ExcelBootstrapper` 已不执行 Excel 导入。新部署应通过学校场馆数据获取流程填充数据库，不需要准备旧 Excel 文件。
+
+### 预约与上游适配
+
+| 变量 | 代码默认值 | 用途 |
+| --- | --- | --- |
+| `BOOKING_BOOT_LEAD_SECONDS` | `45` | 执行任务相对开放点的启动提前量。 |
+| `BOOKING_AUTH_PREWARM_LEAD_SECONDS` | `600` | 首次认证预热提前量。 |
+| `BOOKING_AUTH_CONFIRM_LEAD_SECONDS` | `120` | 开放前认证复核提前量。 |
+| `BOOKING_EARLY_SUBMIT_SECONDS` | `5` | 提交窗口的提前量配置。 |
+| `BOOKING_LOCAL_OPEN_BIAS_SECONDS` | `3.85` | 本地有效开放点偏移，需结合实际环境理解。 |
+| `BOOKING_MAX_PARALLEL_SUBMITTERS` | `3` | 配置允许的并发提交上限。 |
+| `CAPTCHA_FETCH_WORKERS` | `8` | 验证码获取线程数。 |
+| `CAPTCHA_REALTIME_REFILL_ENABLED` | `true` | 验证码池运行中补充。 |
+| `COURT_DEFAULT_TIMEOUT` | `10` | 底层默认请求超时。 |
+| `COURT_PAY_CONNECT_TIMEOUT` / `COURT_PAY_READ_TIMEOUT` | `0.5` / `0.5` | 提交请求基础超时；执行策略还会按阶段调整。 |
+| `COURT_VERIFY_SSL` | `true` | HTTPS 证书验证。 |
+
+`XJTU_LOGIN_HOST`、`XJTU_ORG_HOST`、`XJTU_APP_HOST`、`COURT_BOOKING_APP_ID`、`COURT_REDIRECT_URI` 等用于学校侧适配。路径、公钥、返回格式、开放时间和预约政策可能变化，换环境需逐项核对，不能仅替换域名就假设可用。
+
+`CAPTCHA_DB_PATH` 默认指向 `data/captchas.data`，学校公钥缓存为 `data/public_key.txt`，这些是运行时文件。缺少公钥缓存时，认证代码会尝试从学校公钥接口获取。
+
+### AI 助手
+
+模型连接使用 OpenAI 兼容客户端，历史配置变量沿用 `DEEPSEEK_*` 名称：
+
+```dotenv
+DEEPSEEK_API_KEY='your-api-key'
+DEEPSEEK_BASE_URL='https://api.deepseek.com'
+DEEPSEEK_MODEL='deepseek-chat'
+DEEPSEEK_AUTH_HEADER='authorization'
+DEEPSEEK_TIMEOUT=60
+DEEPSEEK_THINKING=false
+DEEPSEEK_REASONING_EFFORT='high'
+```
+
+模型标识必须由自己的服务商支持。代码中保留自定义模型清单，其存在不表示任意服务商都提供这些模型，也不应当作最新模型推荐。自托管 LiteLLM 网关如使用专用请求头，可设置 `DEEPSEEK_AUTH_HEADER=x-litellm-api-key`；余额接口可用 `DEEPSEEK_BALANCE_URL` 单独指定。
+
+AI 工具根据普通用户和管理员角色构建，支持查询场馆、读取任务日志、诊断结果、建立预约任务等。生产 Web 会话使用 MySQL 会话存储和工具审计；AI 错误或未设置密钥时，普通预约管理页面仍可工作。
+
+### 每日挑战
+
+默认调度逻辑每天 00:05 预生成题包。用户请求路径优先读数据库，缺少题包时使用内置兜底，避免打开页面时等待模型出题。挑战有 4 题：2 道数学、1 道编程、1 道算法，每题 25 分。模型不可用时，不应假设自动评分仍可正常运行。
+
+## 部署与维护
+
+### 单机运行
+
+推荐通过反向代理提供 HTTPS，Gunicorn 监听本机端口。部署前配置 `.env`、数据库和目录写权限，再用前述启动命令验证。
+
+仓库的 `install_system_service.sh` 与 `install_system_service_fixed.sh` 是既有部署脚本。**脚本含 `/opt/XJTUCourtMaster` 和 `User=dan` 等固定值，并会写入、启用及重启系统级服务**，不是通用安装器，应先改为自己的路径、账号和服务策略。修正版通过 shell 加载 `.env`，适合需要完整导出 AI 配置的部署。
+
+### 调度器边界
+
+多个 Gunicorn worker 通过本机 `fcntl` 文件锁选出调度进程，避免各 worker 同时注册任务。这是**同机进程协调机制**，不是跨主机分布式锁。
+
+多台服务器连接同一生产数据库，或多个独立容器拥有各自锁文件时，可能重复调度。仓库没有完整的分布式选主方案，多实例部署前需单独设计调度职责。
+
+### 更新与备份
+
+先安排维护窗口，备份数据库、`.env`、`data/.secret_key` 和必要运行数据，再更新源码、安装依赖和重启。启动阶段会增补表结构，回滚源码不等于回滚数据库。
+
+运行日志默认写到 `logs/`，包含应用、错误、访问及预约相关日志；Gunicorn 有独立访问和错误日志。项目提供字段脱敏，但不要据此将整份生产日志视为可公开资料。
+
+## 开发与验证
+
+### 目录结构
 
 ```text
-0.0.0.0:5000
+XJTUCourtMaster/
+├── main.py                      # Flask 应用、页面与 HTTP 路由
+├── services.py                  # 数据访问、业务规则、预约桥接、后台调度
+├── daily_challenge.py           # 每日挑战题包与评分逻辑
+├── app/
+│   ├── config/                  # 配置、学校接口地址、日志
+│   ├── data/                    # 底层数据结构和数据库存储
+│   ├── service/                 # 认证、预约请求、验证码及内容处理
+│   └── scheduler.py             # 底层调度相关实现
+├── llm_model/                   # AI 客户端、角色工具、会话与审计
+├── templates/                   # Jinja2 页面模板
+├── static/                      # CSS、JavaScript、SVG 占位图
+├── tests/                       # 候选、可靠性、审计与参数截断回归
+├── scripts/                     # 开发与运维诊断工具
+├── docs/
+│   ├── screenshots/             # 本文 23 张演示截图
+│   ├── ai_assistant_manual.md    # AI 助手说明
+│   └── booking_anti_risk_and_speed_plan.md
+├── data/                        # 本地运行数据，不纳入版本控制
+├── .env.example                 # 可复制的配置模板
+├── requirements.txt             # 运行依赖
+├── requirements-dev.txt         # 验证依赖
+├── gunicorn.conf.py             # Gunicorn 配置
+└── start.sh                     # 环境加载与启动入口
 ```
 
-### 6. gunicorn 部署
+### 本地测试
 
-项目已提供 `gunicorn.conf.py`，可直接使用：
+在项目根目录执行：
 
 ```bash
-gunicorn -c gunicorn.conf.py main:app
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest tests -q
 ```
 
-当前配置示例：
+本次执行结果为 **39 passed, 4 subtests passed**。测试使用替身与内存 SQLite 验证候选顺序、提交后超时、订单核对、结果归因、日志失败隔离、候选快照和长字段截断等行为；它不是学校真实预约成功率测试，也不覆盖所有生产接口。
 
-- `bind = 0.0.0.0:5000`
-- `workers = 4`
-- `timeout = 120`
+截图验证还检查页面标题、非空内容、JavaScript 错误、搜索筛选、场地选择弹窗、AI 侧栏和移动端布局。本次修正了每日挑战页面误加载 Node.js 版高亮库的问题，改用浏览器构建。
 
----
+`scripts/smoke_http.py`、`scripts/smoke_test.py` 等依赖实际部署环境或数据库。即使脚本以“只读”为目标，导入应用仍可能初始化表结构、触发本地运行逻辑，执行前应阅读脚本并选择测试环境。
 
-## 管理员使用说明
-
-### 首次启动建议顺序
-
-1. 启动项目；
-2. 使用管理员账号登录；
-3. 进入“允许登录名单”；
-4. 将普通用户加入允许名单；
-5. 由普通用户自行完成首次登录与建档。
-
-### 管理员可查看的信息
-
-管理员总览页一般可查看：
-
-- 用户数量；
-- 允许登录数量；
-- 场馆数与场次数；
-- 进行中任务数；
-- 每个用户的设备 ID、收藏数、任务数、成功记录数、最近更新时间等。
-
-### 管理员可执行的操作
-
-- 新增或停用允许登录用户；
-- 查看成员成功场次汇总；
-- 切换到指定用户视角协助排查；
-- 删除用户及其关联数据。
-
-### 删除用户时需要注意
-
-当前逻辑会级联删除以下内容：
-
-- 凭证；
-- 会话；
-- 收藏；
-- 任务与任务日志；
-- 成功场次记录；
-- 允许名单记录；
-- 待 MFA 验证记录。
-
-因此，删除用户前应确认相关数据是否仍需保留。
-
----
-
-## 普通用户使用说明
-
-### 登录前提
-
-普通用户需要同时满足以下条件：
-
-1. 已被管理员加入允许登录名单；
-2. 持有可正常使用的学校账号密码。
-
-### 第一次登录流程
-
-1. 打开登录页；
-2. 输入学校账号密码；
-3. 如学校端要求短信验证码，则根据页面提示完成验证；
-4. 登录成功后，系统会保存凭证和会话；
-5. 后续使用通常无需每次重复完成完整登录流程。
-
-### 建议先执行一次“强制刷新登录”的情况
-
-适用于以下场景：
-
-- 长时间未使用系统；
-- 即将执行较重要的预约任务；
-- 怀疑学校端会话已失效；
-- 日志中出现明显与登录状态有关的问题。
-
-### 场馆浏览与场次查看
-
-登录后进入“场馆广场”，可进行：
-
-- 场馆搜索；
-- 查看场馆信息；
-- 收藏常用场馆。
-
-进入场馆详情页后，可：
-
-1. 切换日期；
-2. 点击“获取该日场次”；
-3. 查看场次矩阵。
-
-场次矩阵颜色含义如下：
-
-| 颜色 | 含义 |
-|---|---|
-| 绿色 | 当前判断为可预约 |
-| 蓝色 | 系统中已有任务正在抢该格子 |
-| 黄色 | 已被预定 |
-| 红色 | 当前不可预约 |
-
-### 创建任务建议
-
-当目标格子为绿色时，可直接进入任务创建页。建议重点关注：
-
-- `target_day`：目标日期必须准确；
-- `time_no`：目标时段必须准确；
-- `field_id / display_name / code_name / num`：属于可选锁定条件，并非越多越好；
-- `force_relogin`：适用于担心账号状态不稳的情况；
-- `note`：建议写明任务用途，方便后续区分。
-
-### 查看任务与确认结果
-
-任务提交后，可在“我的任务”中查看：
-
-- 总状态；
-- 预取状态；
-- 抢场状态；
-- 是否需要立即执行、取消或删除。
-
-判断是否预约成功，应以以下两处为准：
-
-1. 任务详情日志；
-2. “我的场次”页面中的成功记录。
-
----
-
-## 关键页面截图
-
-### 登录页
-
-<p align="center">
-  <img src="./docs/images/login.png" alt="登录页截图占位" width="88%" />
-</p>
-
-### 场馆广场
-
-<p align="center">
-  <img src="./docs/images/home.png" alt="场馆广场截图占位" width="88%" />
-</p>
-
-### 场馆详情 / 场次矩阵
-
-<p align="center">
-  <img src="./docs/images/venue_detail.png" alt="场馆详情截图占位" width="88%" />
-</p>
-
-### 创建任务页
-
-<p align="center">
-  <img src="./docs/images/booking_form.png" alt="创建任务页截图占位" width="88%" />
-</p>
-
-### 我的任务页
-
-<p align="center">
-  <img src="./docs/images/tasks.png" alt="我的任务页截图占位" width="88%" />
-</p>
-
-### 任务详情页
-
-<p align="center">
-  <img src="./docs/images/task_detail.png" alt="任务详情页截图占位" width="88%" />
-</p>
-
-### 我的场次页
-
-<p align="center">
-  <img src="./docs/images/my_courts.png" alt="我的场次页截图占位" width="88%" />
-</p>
-
-### 管理员面板
-
-<p align="center">
-  <img src="./docs/images/admin_dashboard.png" alt="管理员面板截图占位" width="88%" />
-</p>
-
-### 允许登录名单页
-
-<p align="center">
-  <img src="./docs/images/admin_allowlist.png" alt="允许登录名单页截图占位" width="88%" />
-</p>
-
----
-
-## 关键注意事项
-
-> 本项目更适合作为“可信环境下的自动预约系统”，而不是默认具备完整公网安全加固能力的通用 SaaS 产品。
-
-### 1. 敏感信息存储
-
-当前实现为了支持自动预约，会在数据库中保存账号、密码、device_id、token 和会话状态。因此建议：
-
-- 仅部署在可信服务器；
-- 严格限制数据库访问权限；
-- 修改默认管理员密码与 `SECRET_KEY`；
-- 未经安全加固，不建议直接开放给完全不受控的公网用户使用。
-
-### 2. 短信验证码限制
-
-后台定时任务运行时，无法替用户人工完成短信验证码输入。因此：
-
-- 首次登录或强制重登时，需要优先在前台网页完成验证；
-- 若账号当前必须经过 MFA，而未提前完成，则后台任务可能失败。
-
-### 3. 场次实时获取存在时间窗口
-
-场次并非任意时刻都能稳定实时拉取。在允许窗口之外：
-
-- 页面可能仅展示数据库已有缓存；
-- 也可能提示当前不允许实时获取。
-
-### 4. 绿色并不等于最终一定可抢到
-
-绿色表示当前缓存或最新抓取结果判断其可预约，但正式提交时仍可能因为他人更早提交、接口状态变化或瞬时限制而失败。
-
-### 5. 锁定条件不宜滥用
-
-如果只希望抢到该时间段内任意可用场地，建议尽量少填锁定条件；只有明确指定某一块场地时，再使用 `field_id / display_name / code_name / num` 等精确约束。
-
-### 6. “立即执行”更适合排查与补抢
-
-立即执行不会替代正常开放日策略，其更适合：
-
-- 验证链路是否完整；
-- 已开放场次的补抢；
-- 故障排查。
-
-### 7. 真实执行核心仍在 legacy 模块
-
-当前 Web 系统更多承担管理与可视化职责，真正决定“是否能抢到”的核心仍在旧模块中。因此后续重构时，应重点保护以下能力：
-
-- 登录逻辑；
-- 会话恢复；
-- 验证码处理；
-- 场馆与场次解析；
-- 预约提交流程。
-
----
+历史诊断脚本 `analyze_api_responses.py`、`measure_tool_size.py`、`verify_archive.py` 使用 `XJTU_TEST_USERNAME` 指定测试账号，不再内置真实学号。这些脚本仍含既有部署路径或固定测试日期，须先调整到隔离测试环境后使用。
 
 ## 常见问题
 
-<details>
-<summary><strong>为什么网页能登录，但任务依然失败？</strong></summary>
+| 现象 | 优先检查 |
+| --- | --- |
+| 启动后退出、无法打开登录页 | `.env`、数据库是否创建、账号主机匹配、建表权限及 `logs/error.log`。 |
+| `ModuleNotFoundError` | 确认使用 `.venv/bin/python` 或 `start.sh`，依赖装在同一环境。 |
+| 普通用户不能登录 | 允许名单是否启用、学校账号是否有效、是否还需短信验证。 |
+| 场馆或日期没有场次 | 区分缓存为空与学校未开放数据，检查日期，再按需主动获取。 |
+| AI 未启用 | 检查 key、模型标识、base URL、认证头和环境变量导出。 |
+| 任务一直等待 | 核对目标日期、开放日、服务器时间和调度主进程，检查日志。 |
+| 提交超时但订单成功 | 保留不确定性，先同步“我的场次”，不要把超时直接当失败重试。 |
+| 成功后没有入场资格 | 查看学校订单、支付期限和状态，本地状态不是支付凭证。 |
+| 页面截图功能报错 | 安装 Chromium 及系统库，检查内存、超时和学校资源可达性。 |
+| 每日挑战没有新题 | 检查调度与模型配置；兜底出题不代表模型评分可用。 |
 
-常见原因包括：
+## 当前边界
 
-- 学校端会话已失效；
-- 当前账号仍需短信验证，但后台任务无法代为完成；
-- 锁定条件写得过死，导致目标场地筛选失败；
-- 目标时段在开放瞬间已被他人抢先提交。
+- 学校接口和政策可能变化，项目不保证持续兼容或预约成功。
+- 依赖按版本范围安装，尚未提供完整锁文件和跨平台 CI 矩阵。
+- 部分前端基础资源来自 CDN，受限网络环境可考虑固定版本并部署本地副本。
+- 凭证、会话、订单和 AI 对话涉及私有信息。限制数据库及服务访问，保护备份，不公开运行数据。
+- 多机调度、支付处理和入场核验不由本文演示或测试结果证明。
 
-</details>
-
-<details>
-<summary><strong>为什么“获取该日场次”会失败？</strong></summary>
-
-常见原因包括：
-
-- 当前不在允许的实时获取窗口内；
-- 学校接口暂时异常；
-- 登录状态失效；
-- 请求频率较高，受到临时限制。
-
-</details>
-
-<details>
-<summary><strong>为什么任务开始了，但没有最终结果？</strong></summary>
-
-“开始执行”只代表调度器已启动，不代表一定已命中目标场地并完成提交。应以任务详情日志为准，检查具体停留在预取、登录、筛选、验证码还是提交阶段。
-
-</details>
-
-<details>
-<summary><strong>为什么会出现蓝色格子“某用户预约中”？</strong></summary>
-
-系统会将同一时段同一场地上处于执行中的任务显示为占位状态，以避免用户误判该格子当前完全空闲。
-
-</details>
-
----
-
-## 设计方法概述
-
-从开发实现角度看，本项目的关键价值不只是功能堆叠，而在于若干核心方法的组合：
-
-### 1. 先缓存，后抢场
-
-通过将“场次查看 / 预取”和“正式预约提交”拆分，可以在正式窗口中尽可能直接从数据库筛选目标数据，降低临场等待真实接口返回的额外耗时。
-
-### 2. 会话持久化恢复
-
-将 session 相关状态序列化并落库，使服务重启后仍有机会恢复可用会话，减少重复登录成本。
-
-### 3. 结构化对象统一业务语义
-
-使用 `Venue`、`Field`、`StockSlot`、`BookingResult` 等统一建模，使页面层、数据库层和执行层共享一致的数据语义。
-
-### 4. 数据库状态抢占执行权
-
-在多进程或多执行器环境下，通过数据库原子更新保证同一 `booking_job` 不会被无序重复执行。
-
-### 5. 贴近服务器时间而非仅依赖本机时间
-
-通过估计学校端时间差，使密集提交阶段更接近服务器所认知的开放时点，从而提升时序判断的可靠性。
-
----
-
-## 后续可优化方向
-
-### 1. 多 worker + 多任务冗余策略
-
-这是一个非常值得继续优化的方向。
-
-在使用 **gunicorn** 部署时，可以考虑：
-
-- 合理增加 worker 数量；
-- 对同一目标场次创建多条逻辑等价任务；
-- 让多个执行链路在抢场窗口内形成受控冗余。
-
-这样做的现实意义在于：
-
-- 抢场失败未必来自策略错误，也可能只是某一轮请求恰好遇到验证码误差、网络抖动、服务器异常返回、瞬时超时等偶发因素；
-- 如果完全依赖单次执行链路，一次偶然失误就可能浪费掉关键窗口；
-- 适当引入冗余，有助于减少“等待服务器返回失败数据”所带来的时间损耗，从而提高整体成功率。
-
-不过需要特别说明：
-
-> 当前实现已经通过数据库原子抢占机制，避免同一个 `booking_job` 被多个执行器重复执行。
-
-因此，如果目标是实现“真正的冗余尝试”，更合理的做法是：
-
-- 创建多条 `job_id` 不同、但目标场次相同的任务；
-- 将其设计为**受控的多任务策略**，而不是依赖同一任务在多个 worker 中无序重复运行。
-
-### 2. 配置外置与环境隔离
-
-后续更建议将配置从 `main.py` 中逐步抽离，转为：
-
-- `.env` 管理；
-- 独立配置文件；
-- 开发 / 测试 / 生产环境分离。
-
-### 3. 安全性增强
-
-可进一步考虑：
-
-- 管理员密码哈希化；
-- 敏感字段加密存储；
-- 更细粒度的权限控制；
-- 登录频率限制；
-- 审计日志与异常告警。
-
-### 4. 通知能力补全
-
-可以逐步增加：
-
-- 抢场成功通知；
-- 抢场失败摘要通知；
-- 任务即将开始提醒；
-- 会话失效提醒。
-
-### 5. 可观测性提升
-
-后续还可以继续补充：
-
-- 更细的阶段耗时统计；
-- 验证码成功率统计；
-- 每类失败原因分布统计；
-- 按场馆、按时段、按用户的成功率看板。
-
----
-
-## 结语
-
-本项目本质上是在“自动预约脚本”之上，继续补齐了一个可实际运营的小型服务端所需要的管理能力与工程结构。
-
-如果只是个人使用，它已经覆盖了常见的预约链路；如果作为二次开发基础，也已经具备较清晰的模块边界。后续若继续在并发策略、安全性、通知机制和运维可观测性方面完善，其可用性仍有较大提升空间。
+维护时优先从 `main.py` 路由、`services.py` 业务实现与 `tests/` 回归用例核对行为。历史设计文档用于理解背景，若与源码冲突，以当前实现为准。

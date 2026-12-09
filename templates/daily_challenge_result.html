@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Daily Challenge · 结果</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/atom-one-dark.min.css">
+  <script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <link href="{{ url_for('static', filename='css/daily_challenge.css') }}" rel="stylesheet">
+</head>
+<body class="dc-result-body"
+      data-date-str="{{ date_str }}"
+      data-csrf-token="{{ csrf_token }}">
+  <!-- 用 JSON 脚本块传递数据：避免 data 属性 + tojson|forceescape 导致 LaTeX 反斜杠被双重转义 -->
+  <script type="application/json" id="dc-result-attempt-json">{{ attempt | tojson if attempt else "{}" }}</script>
+  <script type="application/json" id="dc-result-questions-json">{{ (question_set.questions | tojson) if question_set.questions else "[]" }}</script>
+  <div class="dc-shell dc-result-shell">
+    <div class="dc-bg" aria-hidden="true"></div>
+    <div class="dc-glow dc-glow-1" aria-hidden="true"></div>
+    <div class="dc-glow dc-glow-2" aria-hidden="true"></div>
+
+    <!-- 评分动画阶段 -->
+    <div class="dc-result-stage dc-stage-scoring" id="dcStageScoring">
+      <div class="dc-scoring-inner">
+        <div class="dc-scoring-ring"><div class="dc-spinner"></div></div>
+        <div class="dc-scoring-title" id="dcScoringText">Analyzing reasoning…</div>
+        <div class="dc-scoring-steps">
+          <div class="dc-scoring-step" data-step="0">Analyzing reasoning…</div>
+          <div class="dc-scoring-step" data-step="1">Evaluating mathematical rigor…</div>
+          <div class="dc-scoring-step" data-step="2">Checking algorithmic reasoning…</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 分数展示阶段 -->
+    <div class="dc-result-stage dc-stage-score" id="dcStageScore" hidden>
+      <div class="dc-score-card">
+        <div class="dc-score-kicker">Today's Reasoning Score</div>
+        <div class="dc-score-number">
+          <span class="dc-score-value" id="dcScoreValue" data-target="0">0</span><span class="dc-score-slash">/100</span>
+        </div>
+        <div class="dc-score-detail">
+          <span id="dcScoreDuration">–</span>
+          <span class="dc-score-dot">·</span>
+          <span id="dcScoreRank">–</span>
+        </div>
+        <div class="dc-score-per-question" id="dcScorePerQ"></div>
+        <button class="dc-btn dc-btn-primary dc-enter-btn" id="dcScoreNextBtn">View Ranking →</button>
+      </div>
+    </div>
+
+    <!-- 排行榜阶段 -->
+    <div class="dc-result-stage dc-stage-ranking" id="dcStageRanking" hidden>
+      <div class="dc-ranking-inner">
+        <div class="dc-ranking-title">Today's Ranking</div>
+        <div class="dc-ranking-sub">{{ date_str }}</div>
+        <div class="dc-ranking-list" id="dcRankingList"></div>
+        <div class="dc-ranking-actions">
+          <button class="dc-btn dc-btn-primary dc-enter-btn" id="dcEnterBtn">
+            <i class="dc-enter-icon"></i> 进入预订网站
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 展开解析的抽屉 -->
+  <div class="dc-detail-drawer" id="dcDetailDrawer" hidden>
+    <div class="dc-drawer-backdrop" data-close></div>
+    <div class="dc-drawer-panel">
+      <div class="dc-drawer-head">
+        <div>
+          <div class="dc-drawer-kicker" id="dcDrawerKicker">Q1 · Math</div>
+          <div class="dc-drawer-title" id="dcDrawerTitle">题目解析</div>
+        </div>
+        <button class="dc-btn dc-btn-ghost" data-close>关闭</button>
+      </div>
+      <div class="dc-drawer-body" id="dcDrawerBody"></div>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/daily_challenge_result.js') }}"></script>
+</body>
+</html>

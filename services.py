@@ -74,8 +74,11 @@ from app.config.sys_config import Urls  # type: ignore  # noqa: E402
 from app.data.data import BookingResult, Field, Venue  # type: ignore  # noqa: E402
 from app.data.db import FieldStore, VenueStore  # type: ignore  # noqa: E402
 from app.scheduler import Court, CourtTaskScheduler  # type: ignore  # noqa: E402
-from app.service.crawler import (
+from app.service.crawler import (  # noqa: F401
+    BookingAuthUnavailable,
+    ConnectTimeout,
     MFARequiredError,
+    ReadTimeout,
     UserSessionManager,  # type: ignore  # noqa: E402
 )
 
@@ -172,6 +175,13 @@ def compute_booking_run_datetime(
     lead = max(0.0, float(boot_lead_seconds or 0.0))
     open_dt = datetime.combine(_parse_date(open_day), time(8, 40, 0))
     return (open_dt - timedelta(seconds=lead)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def compute_local_effective_open(
+    open_dt: datetime,
+    bias_seconds: float,
+) -> datetime:
+    return open_dt - timedelta(seconds=max(0.0, float(bias_seconds)))
 
 
 def should_skip_prepare(prepare_run_at: Any, booking_run_at: Any) -> bool:
@@ -368,6 +378,49 @@ def build_booking_strategy_profile(
 # ---------------------------------------------------------------------------
 
 
+def _parse_field_id_list(payload: Dict[str, Any]) -> List[str]:
+    raw = payload.get("field_ids")
+    if isinstance(raw, str):
+        items = raw.replace("，", ",").split(",")
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = [raw]
+
+    result: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        field_id = str(item or "").strip()
+        if field_id and field_id not in seen:
+            result.append(field_id)
+            seen.add(field_id)
+    return result
+
+
+def describe_booking_outcome(result: Dict[str, Any]) -> Dict[str, str]:
+    """Summarize recorded evidence without changing submission decisions."""
+    status = str(result.get("status") or "FAILED")
+    message = str(result.get("message") or "未获得有效预约结果")
+    attempts = _safe_int(result.get("attempts"))
+    counters = result.get("attempt_counters") or {}
+    stats = (result.get("captcha_pool") or {}).get("captcha_stats") or {}
+    if status == "SUCCESS":
+        return {"code": "ORDER_CREATED", "message": message}
+    if status == "AWAITING_ORDER":
+        return {"code": "AWAITING_ORDER", "message": message if result.get("message") else "提交回执不完整，等待核对本人订单"}
+    if status == "ORDER_UNCONFIRMED":
+        return {"code": "ORDER_UNCONFIRMED", "message": message}
+    if attempts == 0:
+        if _safe_int(stats.get("miss")) > 0:
+            return {"code": "NOT_SUBMITTED_VERIFICATION", "message": "未发出预约请求：提交前缺少可用验证码"}
+        return {"code": "NOT_SUBMITTED", "message": "未发出预约请求：" + message}
+    if "数量超过限制" in message or "配额" in message:
+        return {"code": "QUOTA_REJECTED", "message": message}
+    if "已被预" in message or "同时段" in message or _safe_int(counters.get("occupied")) > 0:
+        return {"code": "BOOKING_REJECTED", "message": message}
+    return {"code": "UNCONFIRMED_RESPONSE", "message": message}
+
+
 class Database:
     def __init__(self, config: Dict[str, Any]):
         self.config = dict(config)
@@ -458,24 +511,101 @@ class Database:
         msg = str(exc)
         return "1213" in msg or "1205" in msg or "Deadlock" in msg or "deadlock" in msg
 
-    @staticmethod
-    def _clip_long_params(sql: str, params: Sequence[Any] | None) -> Sequence[Any] | None:
-        """把写入文本列的过长字符串截断，避免 MySQL 1406（Data too long）炸掉整个事务。
+    # 判定某列是否为"需要截断的短消息列"（varchar(255) 级别）：
+    #  booking_job.last_message / booking_slot_profile_stat.last_message /
+    #  pending_mfa_login.last_message / user_booked_slot.result_message。
+    # 注意：ai_chat_message.content / tool_calls_json（longtext）绝不能截断，
+    # 否则 AI 对话的工具结果会被截成 255 字符，助手就会报"工具返回内容被截断了"。
+    _MESSAGE_COL_RE = re.compile(r"(?:last_)?message$", re.IGNORECASE)
 
-        生产数据已出现多次 1406：update_booking_job_status / mark_booking_run /
-        heartbeat_booking_job 写入的 last_message（varchar(255)）偶尔超过 255 字符，
-        导致任务状态更新失败、真实失败原因被掩盖。这里只在 SQL 涉及
-        last_message / message 文本列时截断对应字符串参数，其余列不受影响。
+    @staticmethod
+    def _message_param_indices(sql: str) -> List[int]:
+        """返回 SQL 中绑定到"短消息列"的 %s 占位符下标（按参数顺序）。
+
+        只处理两种形态：
+          * INSERT INTO tbl (col1, col2, ...) VALUES (%s, %s, ...)
+              列列表顺序 == VALUES 占位符顺序；
+          * UPDATE tbl SET col1 = %s, col2 = IF(%s = '', col2, %s) ...
+              按 %s 出现的先后，各自绑定其左侧最近的 SET 目标列。
+
+        解析失败或未命中任何短消息列时返回 []（保守不截断）——
+        宁可偶尔触发 MySQL 1406，也绝不损坏 longtext 列的完整内容。
+        """
+        # 统一用原始 SQL 做匹配与占位符计数（sql.upper() 会把 %s 变成 %S，
+        # 破坏占位符定位），列名大小写交给 _MESSAGE_COL_RE(re.I) 处理。
+        m_ins = re.search(
+            r"INSERT\s+INTO\s+[^(\s]+(?:\s*\(([^)]*)\))?\s*VALUES\s*\(([^)]*)\)",
+            sql,
+            re.I | re.S,
+        )
+        if m_ins:
+            cols_raw = m_ins.group(1) or ""
+            if not cols_raw.strip():
+                return []
+            cols = [c.strip().strip("`") for c in cols_raw.split(",")]
+            values_raw = m_ins.group(2) or ""
+            # VALUES 括号内按顶层逗号切 token，逐个与列对齐：
+            #   %s  -> 占一个参数位，对应当前列
+            #   字面量(数字/NULL/字符串) -> 不占参数位，列继续推进
+            # 例：slot_profile_stat 的 VALUES (%s,%s,%s,1,...) 里 "1" 不占参数位，
+            #     last_message 列(第13个)对应第12个参数，二者错位必须这样对齐。
+            tokens = [t.strip() for t in values_raw.split(",")]
+            indices: List[int] = []
+            param_idx = 0
+            for col, token in zip(cols, tokens):
+                if token == "%s":
+                    if Database._MESSAGE_COL_RE.search(col):
+                        indices.append(param_idx)
+                    param_idx += 1
+            return indices
+
+        # UPDATE 分支用原始 SQL 分割 %s 定位每个占位符绑定的 SET 目标列
+        m_upd = re.search(
+            r"UPDATE\s+[^(\s]+\s+SET\s+(.*?)(?:\s+WHERE\s|\s*$)",
+            sql,
+            re.I | re.S,
+        )
+        if m_upd:
+            set_part = m_upd.group(1)
+            segments = set_part.split("%s")
+            indices: List[int] = []
+            for pos, seg in enumerate(segments[:-1]):
+                # 该 %s 左侧最近的 SET 目标列。覆盖三种赋值形态：
+                #   "... col = "               -> col（普通赋值）
+                #   "... col = IF(%s = '', c"  -> col（IF 三目，%s 在条件里，绑定同一列）
+                #   "... col = COALESCE(%s, c" -> col（COALESCE，%s 绑定该列）
+                m_col = (
+                    re.search(r"([A-Z_]+)\s*=\s*(?:IF|COALESCE)\s*\(?\s*$", seg, re.I)
+                    or re.search(r"([A-Z_]+)\s*=\s*$", seg, re.I)
+                    or re.search(r"([A-Z_]+)\s*,?\s*$", seg, re.I)
+                )
+                col = m_col.group(1) if m_col else ""
+                if col and Database._MESSAGE_COL_RE.search(col):
+                    indices.append(pos)
+            return indices
+
+        return []
+
+    @classmethod
+    def _clip_long_params(
+        cls, sql: str, params: Sequence[Any] | None
+    ) -> Sequence[Any] | None:
+        """把写入短消息列（varchar 255）的过长字符串截断，避免 MySQL 1406。
+
+        历史教训（本次修复的根因）：旧实现用 sql_lower.count("message") 判断，
+        ai_chat_message 表名里的 "message" 会被命中，导致该表 INSERT 的
+        content / tool_calls_json（longtext）被无差别截成 255 字符——
+        AI 工具返回被截断、对话报"工具返回内容被截断了"。
+        现在改为按列解析，只截断绑定到短消息列的参数，其余列原样保留。
         """
         if not params:
             return params
-        sql_lower = sql.lower()
-        targets = sql_lower.count("last_message") + sql_lower.count("message")
-        if targets == 0:
+        indices = cls._message_param_indices(sql)
+        if not indices:
             return params
         clipped: List[Any] = []
-        for value in params:
-            if isinstance(value, str) and len(value) > 255:
+        for i, value in enumerate(params):
+            if i in indices and isinstance(value, str) and len(value) > 255:
                 clipped.append(value[:255])
             else:
                 clipped.append(value)
@@ -548,9 +678,9 @@ class Database:
                     last_message = %s,
                     last_booking_at = COALESCE(last_booking_at, CURRENT_TIMESTAMP),
                     updated_at = CURRENT_TIMESTAMP
-                WHERE job_id = %s AND status = 'BOOKING'
+                WHERE job_id = %s AND status = 'BOOKING' AND updated_at < %s
                 """,
-                (message, job_id),
+                (message, job_id, stale_at),
             )
         return job_ids
 
@@ -862,6 +992,269 @@ class Database:
 
         return [self._normalize_booking_job_row(row) for row in rows]
 
+    # ---------------------------
+    # 场次使用市场 (slot market)
+    # 设计：市场自动展示所有人的"今日及之后"成功场次（无需挂单），
+    # 任何人可向持有者发起使用请求；同意后请求方获得凭证查看权。
+    # ---------------------------
+
+    def list_all_future_slots(
+        self, *, target_day: Optional[str | date] = None, viewer_key: str = ""
+    ) -> List[Dict[str, Any]]:
+        """市场货架：所有人的今日及之后成功场次（自动上架）。
+
+        每条附带：场主备注、该场次的待处理请求数、viewer 是否已有 pending/accepted 请求。
+        """
+        sql = """
+            SELECT u.sync_id, u.user_key AS owner_key, u.order_id,
+                   u.target_day, u.time_no, u.service_name, u.field_name,
+                   COALESCE(a.note, '') AS owner_note,
+                   (SELECT COUNT(*) FROM slot_trade_request r
+                     WHERE r.sync_id = u.sync_id AND r.status = 'PENDING') AS pending_requests,
+                   EXISTS(SELECT 1 FROM slot_trade_request r2
+                          WHERE r2.sync_id = u.sync_id AND r2.requester_key = %s
+                            AND r2.status = 'PENDING') AS i_requested,
+                   EXISTS(SELECT 1 FROM slot_trade_request r3
+                          WHERE r3.sync_id = u.sync_id AND r3.requester_key = %s
+                            AND r3.status = 'ACCEPTED') AS i_accepted
+            FROM user_order_sync u
+            LEFT JOIN allowed_site_user a ON a.username = u.user_key
+            WHERE u.target_day >= %s
+        """
+        params: List[Any] = [
+            str(viewer_key or "x"),
+            str(viewer_key or "x"),
+            date.today().isoformat(),
+        ]
+        if target_day:
+            day_str = (
+                target_day.isoformat()
+                if hasattr(target_day, "isoformat")
+                else str(target_day)
+            )
+            sql += " AND u.target_day = %s"
+            params.append(day_str)
+        sql += " ORDER BY u.target_day ASC, u.time_no ASC, u.user_key ASC"
+        return self._fetchall(sql, tuple(params))
+
+    def list_my_market_trades(self, user_key: str) -> Dict[str, List[Dict[str, Any]]]:
+        """我的市场视角：我收到的请求（按场次聚合）+ 我发出的请求。"""
+        received = self._fetchall(
+            """
+            SELECT r.*, u.target_day, u.time_no, u.service_name, u.field_name,
+                   u.user_key AS owner_key, COALESCE(a.note, '') AS requester_note
+            FROM slot_trade_request r
+            JOIN user_order_sync u ON u.sync_id = r.sync_id
+            LEFT JOIN allowed_site_user a ON a.username = r.requester_key
+            WHERE u.user_key = %s AND r.status = 'PENDING'
+            ORDER BY r.created_at DESC
+            """,
+            (str(user_key),),
+        )
+        sent = self._fetchall(
+            """
+            SELECT r.*, u.target_day, u.time_no, u.service_name, u.field_name,
+                   u.user_key AS owner_key, COALESCE(a2.note, '') AS owner_note
+            FROM slot_trade_request r
+            JOIN user_order_sync u ON u.sync_id = r.sync_id
+            LEFT JOIN allowed_site_user a2 ON a2.username = u.user_key
+            WHERE r.requester_key = %s
+            ORDER BY r.created_at DESC
+            """,
+            (str(user_key),),
+        )
+        return {"received": received, "sent": sent}
+
+    def request_slot_use(
+        self, sync_id: int, requester_key: str, message: str = ""
+    ) -> Tuple[bool, str]:
+        """向场次持有者发起使用请求。不能请求自己的场次。"""
+        row = self._fetchone(
+            "SELECT sync_id, user_key, target_day FROM user_order_sync WHERE sync_id=%s LIMIT 1",
+            (int(sync_id),),
+        )
+        if not row:
+            return False, "场次不存在"
+        if str(row.get("user_key")) == str(requester_key):
+            return False, "这是你自己的场次"
+        if row.get("target_day") and row["target_day"] < date.today():
+            return False, "该场次已过期"
+
+        dup = self._fetchone(
+            """
+            SELECT request_id FROM slot_trade_request
+            WHERE sync_id = %s AND requester_key = %s AND status = 'PENDING'
+            LIMIT 1
+            """,
+            (int(sync_id), str(requester_key)),
+        )
+        if dup:
+            return False, "你已提交过请求，等待对方处理"
+
+        accepted = self._fetchone(
+            """
+            SELECT request_id FROM slot_trade_request
+            WHERE sync_id = %s AND requester_key = %s AND status = 'ACCEPTED'
+            LIMIT 1
+            """,
+            (int(sync_id), str(requester_key)),
+        )
+        if accepted:
+            return False, "对方已同意过你的请求，直接查看凭证即可"
+
+        self._execute(
+            """
+            INSERT INTO slot_trade_request (sync_id, requester_key, message, status)
+            VALUES (%s, %s, %s, 'PENDING')
+            """,
+            (int(sync_id), str(requester_key), str(message or "")[:255]),
+        )
+        return True, "请求已发送，等待场主同意"
+
+    def respond_slot_use(
+        self, request_id: int, owner_key: str, accept: bool
+    ) -> Tuple[bool, str]:
+        """场主处理请求：同意→请求方获凭证查看权；拒绝→关闭。"""
+        row = self._fetchone(
+            """
+            SELECT r.request_id, r.sync_id, r.requester_key, r.status AS req_status,
+                   u.user_key AS owner_key
+            FROM slot_trade_request r
+            JOIN user_order_sync u ON u.sync_id = r.sync_id
+            WHERE r.request_id = %s
+            LIMIT 1
+            """,
+            (int(request_id),),
+        )
+        if not row:
+            return False, "请求不存在"
+        if str(row.get("owner_key")) != str(owner_key):
+            return False, "只有场次持有者可以处理请求"
+        if row.get("req_status") != "PENDING":
+            return False, "该请求已处理"
+
+        now = datetime.now()
+        if accept:
+            self._execute(
+                "UPDATE slot_trade_request SET status='ACCEPTED', handled_at=%s WHERE request_id=%s",
+                (now, int(request_id)),
+            )
+            return True, "已同意，对方现在可以查看你的订单凭证"
+        self._execute(
+            "UPDATE slot_trade_request SET status='REJECTED', handled_at=%s WHERE request_id=%s",
+            (now, int(request_id)),
+        )
+        return True, "已拒绝"
+
+    def withdraw_slot_use(self, request_id: int, requester_key: str) -> Tuple[bool, str]:
+        """请求方撤回自己的 PENDING 请求。"""
+        row = self._fetchone(
+            "SELECT request_id, requester_key, status FROM slot_trade_request WHERE request_id=%s LIMIT 1",
+            (int(request_id),),
+        )
+        if not row:
+            return False, "请求不存在"
+        if str(row.get("requester_key")) != str(requester_key):
+            return False, "只能撤回自己的请求"
+        if row.get("status") != "PENDING":
+            return False, "该请求已处理，无法撤回"
+        self._execute(
+            "UPDATE slot_trade_request SET status='WITHDRAWN', handled_at=%s WHERE request_id=%s",
+            (datetime.now(), int(request_id)),
+        )
+        return True, "已撤回"
+
+    def user_can_view_slot_credential(self, sync_id: int, user_key: str) -> Tuple[bool, str]:
+        """凭证查看权限：场主本人，或有 ACCEPTED 请求的成员。返回 (ok, sync_id_of_order)。"""
+        owner = self._fetchone(
+            "SELECT user_key FROM user_order_sync WHERE sync_id=%s LIMIT 1",
+            (int(sync_id),),
+        )
+        if not owner:
+            return False, ""
+        if str(owner.get("user_key")) == str(user_key):
+            return True, str(sync_id)
+        acc = self._fetchone(
+            """
+            SELECT r.request_id FROM slot_trade_request r
+            JOIN user_order_sync u ON u.sync_id = r.sync_id
+            WHERE r.sync_id = %s AND r.requester_key = %s AND r.status = 'ACCEPTED'
+            LIMIT 1
+            """,
+            (int(sync_id), str(user_key)),
+        )
+        if acc:
+            return True, str(sync_id)
+        return False, ""
+
+    def list_users_with_slots_on_day(self, target_day: str | date) -> List[Dict[str, Any]]:
+        """某目标日期"有场次"的成员汇总（管理员场次汇总表格用）。
+
+        口径：该日有成功场次（user_order_sync.target_day）或有目标任务
+        （booking_job.target_day，任意状态）的成员。返回按用户聚合的一行：
+        场次数、任务数、场馆/时段摘要、平均提交次数。
+        没有场次的成员不出现——页面只展示"当日有场次的成员"。
+        """
+        day_str = (
+            target_day.isoformat()
+            if hasattr(target_day, "isoformat")
+            else str(target_day)
+        )
+        rows = self._fetchall(
+            """
+            SELECT
+                base.user_key,
+                COALESCE(a.note, '') AS user_note,
+                COALESCE(o.booked_count, 0) AS booked_count,
+                COALESCE(j.task_count, 0) AS task_count,
+                o.venues,
+                o.times,
+                COALESCE(ast.avg_attempts, 0) AS avg_attempts
+            FROM (
+                SELECT user_key FROM user_order_sync WHERE target_day = %s
+                UNION
+                SELECT user_key FROM booking_job
+                WHERE target_day = %s
+                  AND status IN ('SCHEDULED', 'PREPARING', 'PREPARED', 'BOOKING', 'SUCCESS', 'FINISHED')
+            ) base
+            LEFT JOIN allowed_site_user a ON a.username = base.user_key
+            LEFT JOIN (
+                SELECT user_key,
+                       COUNT(*) AS booked_count,
+                       GROUP_CONCAT(DISTINCT COALESCE(NULLIF(service_name, ''), service_id) SEPARATOR '、') AS venues,
+                       GROUP_CONCAT(DISTINCT time_no ORDER BY time_no SEPARATOR '、') AS times
+                FROM user_order_sync
+                WHERE target_day = %s
+                GROUP BY user_key
+            ) o ON o.user_key = base.user_key
+            LEFT JOIN (
+                SELECT user_key, COUNT(*) AS task_count
+                FROM booking_job
+                WHERE target_day = %s
+                  AND status IN ('SCHEDULED', 'PREPARING', 'PREPARED', 'BOOKING', 'SUCCESS', 'FINISHED')
+                GROUP BY user_key
+            ) j ON j.user_key = base.user_key
+            LEFT JOIN (
+                SELECT user_key,
+                       ROUND(AVG(
+                           CASE WHEN JSON_VALID(raw_result_json)
+                                THEN JSON_EXTRACT(raw_result_json, '$.attempts')
+                                ELSE NULL END
+                       ), 1) AS avg_attempts
+                FROM user_booked_slot
+                WHERE target_day = %s AND raw_result_json IS NOT NULL
+                GROUP BY user_key
+            ) ast ON ast.user_key = base.user_key
+            ORDER BY base.user_key ASC
+            """,
+            (day_str, day_str, day_str, day_str, day_str),
+        )
+        for row in rows:
+            row["booked_count"] = int(row.get("booked_count") or 0)
+            row["task_count"] = int(row.get("task_count") or 0)
+            row["avg_attempts"] = float(row.get("avg_attempts") or 0)
+        return rows
+
     def list_booked_slots_for_admin(
         self,
         *,
@@ -940,6 +1333,7 @@ class Database:
         admin_key: str,
         title: str,
         body: str,
+        body_html: str = "",
         category: str = "info",
         is_pinned: bool = False,
     ) -> int:
@@ -948,14 +1342,15 @@ class Database:
             cur.execute(
                 """
                 INSERT INTO admin_user_message
-                    (user_key, admin_key, title, body, category, is_pinned)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                    (user_key, admin_key, title, body, body_html, category, is_pinned)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     str(user_key or "").strip(),
                     str(admin_key or "").strip(),
                     str(title or "").strip(),
                     str(body or "").strip(),
+                    str(body_html or "").strip(),
                     str(category or "info").strip(),
                     1 if is_pinned else 0,
                 ),
@@ -970,6 +1365,7 @@ class Database:
         admin_key: str,
         title: str,
         body: str,
+        body_html: str = "",
         category: str = "info",
         is_pinned: bool = False,
     ) -> int:
@@ -988,6 +1384,7 @@ class Database:
                 str(admin_key or "").strip(),
                 str(title or "").strip(),
                 str(body or "").strip(),
+                str(body_html or "").strip(),
                 str(category or "info").strip(),
                 1 if is_pinned else 0,
             )
@@ -996,8 +1393,8 @@ class Database:
         return self._executemany(
             """
             INSERT INTO admin_user_message
-                (user_key, admin_key, title, body, category, is_pinned)
-            VALUES (%s, %s, %s, %s, %s, %s)
+                (user_key, admin_key, title, body, body_html, category, is_pinned)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
             params,
         )
@@ -1018,7 +1415,7 @@ class Database:
             conditions.append("is_active = 1")
 
         sql = """
-            SELECT message_id, user_key, admin_key, title, body, category,
+            SELECT message_id, user_key, admin_key, title, body, body_html, category,
                    is_pinned, is_active, read_at, created_at, updated_at
             FROM admin_user_message
         """
@@ -1059,18 +1456,480 @@ class Database:
         )
         return int(affected or 0) == 1
 
-    def deactivate_admin_user_message(self, message_id: int) -> bool:
+    def deactivate_admin_user_message(self, message_ids: Sequence[int]) -> int:
+        ids = list(dict.fromkeys(int(value) for value in message_ids if int(value) > 0))
+        if not ids:
+            return 0
+        placeholders = ",".join("%s" for _ in ids)
         affected = self._execute(
-            """
+            f"""
             UPDATE admin_user_message
             SET is_active = 0,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE message_id = %s
+            WHERE message_id IN ({placeholders})
               AND is_active = 1
             """,
-            (int(message_id),),
+            tuple(ids),
+        )
+        return int(affected or 0)
+
+    # ---------------------------
+    # user_feedback (用户→管理员 工单)
+    # ---------------------------
+    def create_user_feedback(
+        self,
+        *,
+        user_key: str,
+        title: str,
+        body: str,
+        category: str = "other",
+    ) -> int:
+        self._execute(
+            """
+            INSERT INTO user_feedback (user_key, title, body, category)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                str(user_key or "").strip(),
+                str(title or "").strip(),
+                str(body or "").strip(),
+                str(category or "other").strip(),
+            ),
+        )
+        row = self._fetchone(
+            "SELECT feedback_id FROM user_feedback WHERE user_key = %s ORDER BY feedback_id DESC LIMIT 1",
+            (str(user_key or "").strip(),),
+        )
+        return int((row or {}).get("feedback_id") or 0)
+
+    def list_user_feedback(
+        self,
+        *,
+        user_key: str = "",
+        status: str = "",
+        include_inactive: bool = True,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        conditions: List[str] = []
+        params: List[Any] = []
+        if user_key:
+            conditions.append("user_key = %s")
+            params.append(str(user_key).strip())
+        if status:
+            conditions.append("status = %s")
+            params.append(str(status).strip())
+        if not include_inactive:
+            conditions.append("is_active = 1")
+
+        sql = """
+            SELECT feedback_id, user_key, title, body, category, status,
+                   admin_reply, reply_admin, replied_at, user_replied_at,
+                   is_active, created_at, updated_at
+            FROM user_feedback
+        """
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += """
+            ORDER BY
+                CASE status WHEN 'pending' THEN 0 WHEN 'replied' THEN 1 ELSE 2 END,
+                created_at DESC, feedback_id DESC
+            LIMIT %s
+        """
+        params.append(max(1, min(int(limit or 100), 500)))
+        rows = self._fetchall(sql, tuple(params))
+        for row in rows:
+            row["is_active"] = bool(int(row.get("is_active") or 0))
+        return rows
+
+    def list_user_feedback_for_user(
+        self, user_key: str, *, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        return self.list_user_feedback(
+            user_key=str(user_key or "").strip(),
+            include_inactive=True,
+            limit=limit,
+        )
+
+    def get_user_feedback_by_id(
+        self, feedback_id: int
+    ) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            """
+            SELECT feedback_id, user_key, title, body, category, status,
+                   admin_reply, reply_admin, replied_at, user_replied_at,
+                   is_active, created_at, updated_at
+            FROM user_feedback
+            WHERE feedback_id = %s
+            LIMIT 1
+            """,
+            (int(feedback_id),),
+        )
+        if row:
+            row["is_active"] = bool(int(row.get("is_active") or 0))
+        return row
+
+    def reply_user_feedback(
+        self,
+        feedback_id: int,
+        *,
+        admin_key: str,
+        reply: str,
+    ) -> bool:
+        affected = self._execute(
+            """
+            UPDATE user_feedback
+            SET status = 'replied',
+                admin_reply = %s,
+                reply_admin = %s,
+                replied_at = COALESCE(replied_at, CURRENT_TIMESTAMP),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE feedback_id = %s
+              AND is_active = 1
+            """,
+            (str(reply or "").strip(), str(admin_key or "").strip(), int(feedback_id)),
         )
         return int(affected or 0) == 1
+
+    def close_user_feedback(self, feedback_id: int) -> bool:
+        affected = self._execute(
+            """
+            UPDATE user_feedback
+            SET status = 'closed',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE feedback_id = %s
+              AND is_active = 1
+            """,
+            (int(feedback_id),),
+        )
+        return int(affected or 0) == 1
+
+    def reopen_user_feedback(self, feedback_id: int) -> bool:
+        affected = self._execute(
+            """
+            UPDATE user_feedback
+            SET status = 'pending',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE feedback_id = %s
+              AND is_active = 1
+            """,
+            (int(feedback_id),),
+        )
+        return int(affected or 0) == 1
+
+    def count_unreplied_feedback(self) -> int:
+        row = self._fetchone(
+            "SELECT COUNT(*) AS c FROM user_feedback WHERE status IN ('pending','replied') AND is_active = 1"
+        )
+        return int((row or {}).get("c") or 0)
+
+    def list_pending_feedback_for_user(
+        self, user_key: str, *, limit: int = 5
+    ) -> List[Dict[str, Any]]:
+        """用户侧未读回复提醒：管理员已回复且用户还没确认的工单。"""
+        rows = self.list_user_feedback(
+            user_key=str(user_key or "").strip(),
+            include_inactive=True,
+            limit=limit,
+        )
+        return [r for r in rows if str(r.get("status") or "") == "replied"]
+
+    # ---------------------------
+    # daily challenge
+    # ---------------------------
+    def get_question_set_by_date(self, challenge_date) -> Optional[Dict[str, Any]]:
+        if isinstance(challenge_date, date):
+            challenge_date = challenge_date.isoformat()
+        row = self._fetchone(
+            """
+            SELECT id, challenge_date, title, questions_json, model, generation_metadata, created_at
+            FROM daily_challenge_question_set
+            WHERE challenge_date = %s
+            LIMIT 1
+            """,
+            (str(challenge_date),),
+        )
+        if row:
+            row["id"] = int(row["id"])
+            try:
+                parsed = json.loads(row.get("questions_json") or "{}")
+                if isinstance(parsed, dict):
+                    row["questions"] = parsed.get("questions") or []
+                elif isinstance(parsed, list):
+                    row["questions"] = parsed
+                else:
+                    row["questions"] = []
+            except Exception:
+                row["questions"] = []
+        return row
+
+    def insert_question_set(
+        self,
+        *,
+        challenge_date,
+        title: str,
+        questions_json: str,
+        model: str,
+        generation_metadata: Any = None,
+        overwrite_existing: bool = False,
+    ) -> int:
+        if isinstance(challenge_date, date):
+            challenge_date = challenge_date.isoformat()
+        if overwrite_existing:
+            # 覆盖已有题包（用于 fallback 兜底题包被真正的 AI 题包替换）
+            affected = self._execute(
+                """
+                UPDATE daily_challenge_question_set
+                SET title=%s, questions_json=%s, model=%s, generation_metadata=%s
+                WHERE challenge_date=%s
+                """,
+                (
+                    str(title or "")[:200],
+                    questions_json,
+                    str(model or "")[:64],
+                    (
+                        json.dumps(generation_metadata, ensure_ascii=False, default=str)
+                        if generation_metadata is not None
+                        else None
+                    ),
+                    str(challenge_date),
+                ),
+            )
+            row = self._fetchone(
+                "SELECT id FROM daily_challenge_question_set WHERE challenge_date = %s LIMIT 1",
+                (str(challenge_date),),
+            )
+            return int((row or {}).get("id") or 0)
+        affected = self._execute(
+            """
+            INSERT IGNORE INTO daily_challenge_question_set
+                (challenge_date, title, questions_json, model, generation_metadata)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (
+                str(challenge_date),
+                str(title or "")[:200],
+                questions_json,
+                str(model or "")[:64],
+                (
+                    json.dumps(generation_metadata, ensure_ascii=False, default=str)
+                    if generation_metadata is not None
+                    else None
+                ),
+            ),
+        )
+        if int(affected or 0) == 0:
+            return 0  # 唯一约束冲突：已有当天题包
+        row = self._fetchone(
+            "SELECT id FROM daily_challenge_question_set WHERE challenge_date = %s LIMIT 1",
+            (str(challenge_date),),
+        )
+        return int((row or {}).get("id") or 0)
+
+    def get_attempt(self, user_key: str, question_set_id: int) -> Optional[Dict[str, Any]]:
+        row = self._fetchone(
+            """
+            SELECT id, user_key, question_set_id, started_at, submitted_at, status,
+                   answers_json, grading_json, total_score, duration_seconds,
+                   grading_model, grading_raw_json, created_at, updated_at
+            FROM daily_challenge_attempt
+            WHERE user_key = %s AND question_set_id = %s
+            LIMIT 1
+            """,
+            (str(user_key or "").strip(), int(question_set_id)),
+        )
+        if row:
+            row["id"] = int(row["id"])
+            row["question_set_id"] = int(row["question_set_id"])
+            try:
+                row["answers"] = json.loads(row.get("answers_json") or "{}")
+            except Exception:
+                row["answers"] = {}
+            try:
+                row["grading"] = json.loads(row.get("grading_json") or "{}")
+            except Exception:
+                row["grading"] = {}
+        return row
+
+    def create_attempt(
+        self, *, user_key: str, question_set_id: int, started_at=None
+    ) -> int:
+        if started_at is None:
+            started_at = datetime.now()
+        self._execute(
+            """
+            INSERT IGNORE INTO daily_challenge_attempt
+                (user_key, question_set_id, started_at, status)
+            VALUES (%s, %s, %s, 'in_progress')
+            """,
+            (str(user_key or "").strip(), int(question_set_id), started_at),
+        )
+        row = self._fetchone(
+            """
+            SELECT id FROM daily_challenge_attempt
+            WHERE user_key = %s AND question_set_id = %s LIMIT 1
+            """,
+            (str(user_key or "").strip(), int(question_set_id)),
+        )
+        return int((row or {}).get("id") or 0)
+
+    def save_attempt_answers(
+        self, attempt_id: int, answers: Dict[str, Any], current_question: int = 0
+    ) -> None:
+        self._execute(
+            """
+            UPDATE daily_challenge_attempt
+            SET answers_json = %s, status = 'in_progress',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (
+                json.dumps(
+                    {"answers": answers, "current_question": current_question},
+                    ensure_ascii=False,
+                    default=str,
+                ),
+                int(attempt_id),
+            ),
+        )
+
+    def complete_attempt(
+        self,
+        *,
+        attempt_id: int,
+        grading: Dict[str, Any],
+        total_score: int,
+        duration_seconds: int,
+        grading_model: str,
+        grading_raw_json: Any,
+        submitted_at=None,
+    ) -> None:
+        if submitted_at is None:
+            submitted_at = datetime.now()
+        self._execute(
+            """
+            UPDATE daily_challenge_attempt
+            SET status = 'completed',
+                submitted_at = %s,
+                grading_json = %s,
+                total_score = %s,
+                duration_seconds = %s,
+                grading_model = %s,
+                grading_raw_json = %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (
+                submitted_at,
+                json.dumps(grading, ensure_ascii=False, default=str),
+                int(total_score),
+                int(duration_seconds),
+                str(grading_model or "")[:64],
+                (
+                    json.dumps(grading_raw_json, ensure_ascii=False, default=str)
+                    if grading_raw_json is not None
+                    else None
+                ),
+                int(attempt_id),
+            ),
+        )
+
+    def skip_attempt(
+        self, user_key: str, question_set_id: int, *, duration_seconds: int = 0
+    ) -> int:
+        """用户跳过当天挑战：创建/更新一条 status='skipped' 的尝试，计 0 分。
+
+        返回 attempt_id。幂等：已存在则更新为 skipped（不覆盖已完成记录）。
+        """
+        attempt = self.get_attempt(user_key, question_set_id)
+        now = datetime.now()
+        if attempt:
+            aid = int(attempt["id"])
+            if str(attempt.get("status") or "") == "completed":
+                return aid  # 已完成的不再标记跳过
+            self._execute(
+                """
+                UPDATE daily_challenge_attempt
+                SET status = 'skipped',
+                    submitted_at = %s,
+                    total_score = 0,
+                    duration_seconds = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (now, max(0, int(duration_seconds)), aid),
+            )
+            return aid
+        self._execute(
+            """
+            INSERT INTO daily_challenge_attempt
+                (user_key, question_set_id, started_at, submitted_at, status, total_score, duration_seconds)
+            VALUES (%s, %s, %s, %s, 'skipped', 0, %s)
+            """,
+            (str(user_key), int(question_set_id), now, now, max(0, int(duration_seconds))),
+        )
+        row = self._fetchone(
+            "SELECT id FROM daily_challenge_attempt WHERE user_key=%s AND question_set_id=%s",
+            (str(user_key), int(question_set_id)),
+        )
+        return int((row or {}).get("id") or 0)
+
+    def get_leaderboard(
+        self, question_set_id: int, *, limit: int = 50
+    ) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            """
+            SELECT user_key, total_score, duration_seconds, submitted_at, status
+            FROM daily_challenge_attempt
+            WHERE question_set_id = %s AND status IN ('completed', 'skipped')
+              AND total_score IS NOT NULL
+            ORDER BY total_score DESC, duration_seconds ASC, submitted_at ASC
+            LIMIT %s
+            """,
+            (int(question_set_id), max(1, min(int(limit), 100))),
+        )
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            row["user_key"] = str(row.get("user_key") or "")
+            row["total_score"] = int(row.get("total_score") or 0)
+            row["duration_seconds"] = int(row.get("duration_seconds") or 0)
+            result.append(row)
+        return result
+
+    def get_question_history(self, days: int = 30) -> List[Dict[str, Any]]:
+        rows = self._fetchall(
+            """
+            SELECT id, challenge_date, title, concept_tags_json, question_fingerprints_json, created_at
+            FROM daily_challenge_question_history
+            WHERE challenge_date >= DATE_SUB(CURDATE(), INTERVAL %s DAY)
+            ORDER BY challenge_date DESC
+            """,
+            (int(days),),
+        )
+        return rows or []
+
+    def insert_question_history(
+        self,
+        *,
+        challenge_date,
+        title: str,
+        concept_tags: List[str],
+        question_fingerprints: List[str],
+    ) -> None:
+        if isinstance(challenge_date, date):
+            challenge_date = challenge_date.isoformat()
+        self._execute(
+            """
+            INSERT IGNORE INTO daily_challenge_question_history
+                (challenge_date, title, concept_tags_json, question_fingerprints_json)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (
+                str(challenge_date),
+                str(title or "")[:200],
+                json.dumps(concept_tags or [], ensure_ascii=False),
+                json.dumps(question_fingerprints or [], ensure_ascii=False),
+            ),
+        )
 
     # ---------------------------
     # venue / favorites / field
@@ -1219,6 +2078,7 @@ class Database:
                 field_id,
                 display_name,
                 status,
+                payload_json,
                 created_at
             FROM booking_job
             WHERE venue_id = %s
@@ -1227,7 +2087,75 @@ class Database:
             ORDER BY created_at ASC, job_id ASC
         """
         params = [venue_id, day, *ACTIVE_BOOKING_JOB_STATUSES]
-        return self._fetchall(sql, tuple(params))
+        rows = self._fetchall(sql, tuple(params))
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            raw_ids: Any = []
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+                raw_ids = payload.get("field_ids") or []
+            except Exception:
+                raw_ids = []
+            if isinstance(raw_ids, str):
+                raw_ids = [item.strip() for item in raw_ids.split(",") if item.strip()]
+            elif not isinstance(raw_ids, list):
+                raw_ids = []
+            field_ids = [str(item).strip() for item in raw_ids if str(item).strip()]
+            raw_groups = payload.get("candidate_time_groups")
+            if isinstance(raw_groups, list) and raw_groups:
+                global_rank_by_id = {
+                    field_id: index
+                    for index, field_id in enumerate(_parse_field_id_list(payload))
+                }
+                priority_offset = 0
+                for group in raw_groups:
+                    if not isinstance(group, dict):
+                        continue
+                    group_time = str(group.get("time_no") or "").strip()
+                    group_ids = group.get("field_ids") or []
+                    if isinstance(group_ids, str):
+                        group_ids = [
+                            value.strip()
+                            for value in group_ids.split(",")
+                            if value.strip()
+                        ]
+                    elif not isinstance(group_ids, list):
+                        group_ids = []
+                    group_ids = [str(value).strip() for value in group_ids if str(value).strip()]
+                    if not group_time or not group_ids:
+                        continue
+                    for group_field_id in group_ids:
+                        offset = global_rank_by_id.get(group_field_id, priority_offset)
+                        expanded = dict(row)
+                        expanded["time_no"] = group_time
+                        expanded["field_ids"] = [group_field_id]
+                        expanded["priority_offset"] = offset
+                        expanded["candidate_task_id"] = str(payload.get("candidate_task_id") or "")
+                        expanded["task_type"] = "candidate"
+                        expanded["candidate_queue"] = False
+                        results.append(expanded)
+                        priority_offset += 1
+                continue
+
+            has_empty_selector = not any(
+                str(row.get(key) or "").strip()
+                for key in ("field_id", "display_name", "code_name")
+            ) and not str(row.get("num") or "").strip()
+            inferred_kind = (
+                str(payload.get("task_kind") or "")
+                or ("candidate" if has_empty_selector or len(field_ids) > 1 else "single")
+            )
+            if not field_ids and row.get("field_id"):
+                field_ids = [str(row["field_id"]).strip()]
+            row["field_ids"] = field_ids
+            row["candidate_task_id"] = str(payload.get("candidate_task_id") or "")
+            row["candidate_queue"] = bool(
+                payload.get("candidate_queue")
+                or (payload.get("task_kind") == "candidate" and not field_ids)
+            )
+            row["task_type"] = inferred_kind
+            results.append(row)
+        return results
 
     @staticmethod
     def booking_app_ready_lock_name(user_key: str) -> str:
@@ -1278,6 +2206,7 @@ class Database:
             "display_name": str(payload.get("display_name") or "").strip(),
             "code_name": str(payload.get("code_name") or "").strip(),
             "num": "" if payload.get("num") is None else str(payload.get("num")).strip(),
+            "candidate_task_id": str(payload.get("candidate_task_id") or "").strip(),
         }
 
     def find_active_duplicate_booking_job(
@@ -1427,6 +2356,24 @@ class Database:
         booking_run_at: str,
         note: str = "",
     ) -> int:
+        # Freeze ordered submission IDs at creation; mutable availability stays diagnostic.
+        payload = dict(payload)
+        rows = self.list_field_rows_for_venue_day(venue_id, target_day)
+        raw_rows = [FieldStore._to_dict(row.get("raw_json")) for row in rows]
+        bridge = LegacyBookingBridge(Path(__file__).parent)
+        candidates = bridge._select_target_fields_from_rows(raw_rows, payload)
+        payload["_creation_snapshot"] = {
+            "captured_at": datetime.now().isoformat(timespec="seconds"),
+            "candidates": [
+                {"field_id": field.field_id, "stock_id": bridge._field_stock_id(field),
+                 "display_name": field.display_name, "code_name": field.code_name,
+                 "num": field.num, "time_no": field.time_no,
+                 "target_day": str(field.day), "remain": field.remain,
+                 "field_status": field.status,
+                 "stock_status": field.stock.status if field.stock else None}
+                for field in candidates
+            ],
+        }
         sql = """
             INSERT INTO booking_job (
                 user_key, venue_id, target_day, open_day, time_no,
@@ -1489,6 +2436,9 @@ class Database:
             prepare_status = "DONE" if has_prepare else "WAITING"
             booking_status = "RUNNING"
             view_status = "BOOKING"
+        elif raw_status in {"AWAITING_ORDER", "ORDER_UNCONFIRMED"}:
+            prepare_status = "DONE"
+            booking_status = raw_status
         elif raw_status == "SUCCESS":
             prepare_status = "DONE"
             booking_status = "SUCCESS"
@@ -1512,6 +2462,15 @@ class Database:
         out["prepare_status"] = prepare_status
         out["booking_status"] = booking_status
         out["venue_name"] = out.get("venue_name") or out.get("name") or ""
+        try:
+            payload = json.loads(out.get("payload_json") or "{}")
+        except Exception:
+            payload = {}
+        out["payload"] = payload
+        groups = payload.get("candidate_time_groups") if isinstance(payload, dict) else None
+        out["candidate_time_groups"] = groups if isinstance(groups, list) else []
+        task_kind = str(payload.get("task_kind") or "").strip() if isinstance(payload, dict) else ""
+        out["task_kind"] = task_kind or ("single" if out.get("field_id") else "")
         return out
 
     def list_booking_jobs(self, user_key: str) -> List[Dict[str, Any]]:
@@ -1588,7 +2547,9 @@ class Database:
                 job_row["venue_id"],
                 venue_name,
                 job_row["target_day"],
-                job_row["time_no"],
+                selected_field.get("time_no")
+                or job_row.get("time_no")
+                or payload.get("time_no"),
                 selected_field.get("field_id")
                 or job_row.get("field_id")
                 or payload.get("field_id"),
@@ -1615,6 +2576,70 @@ class Database:
             """,
             (user_key,),
         )
+        return rows
+
+    def list_booked_slot_attempt_stats(
+        self,
+        *,
+        user_keys: Optional[Sequence[str]] = None,
+        target_day: Optional[str | date] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        从 user_booked_slot.raw_result_json 聚合"抢场过程统计"（attempts / attempt_counters）。
+
+        这些字段由抢场模块在成功入库时写入 raw_result_json，但从未被任何页面解析展示。
+        这里用 SQL 做聚合，避免在 Python 里逐条解析长文本：
+          - attempts: 该次抢场实际提交次数（result.payload.attempts）
+          - time_sep: 提交时刻与开放时刻的偏差（秒，负值表示提前）
+          - attempts_json: 各失败原因计数（result.payload.attempt_counters）
+        按 user_key 分组汇总成功场次的次数与总提交次数，供管理员页面统计展示。
+        """
+        cleaned_users = [str(x).strip() for x in (user_keys or []) if str(x).strip()]
+        params: List[Any] = []
+        conditions: List[str] = []
+        if cleaned_users:
+            placeholders = ", ".join(["%s"] * len(cleaned_users))
+            conditions.append(f"user_key IN ({placeholders})")
+            params.extend(cleaned_users)
+        if target_day:
+            conditions.append("target_day = %s")
+            params.append(_parse_date(target_day))
+
+        where_sql = (
+            "WHERE " + " AND ".join(conditions)
+            if conditions
+            else "WHERE raw_result_json IS NOT NULL AND raw_result_json != ''"
+        )
+        sql = f"""
+            SELECT
+                user_key,
+                COUNT(*) AS booked_count,
+                COALESCE(SUM(
+                    CASE
+                        WHEN JSON_VALID(raw_result_json)
+                        THEN JSON_EXTRACT(raw_result_json, '$.attempts')
+                        ELSE 0
+                    END
+                ), 0) AS total_attempts,
+                COALESCE(AVG(
+                    CASE
+                        WHEN JSON_VALID(raw_result_json)
+                        THEN JSON_EXTRACT(raw_result_json, '$.attempts')
+                        ELSE NULL
+                    END
+                ), 0) AS avg_attempts
+            FROM user_booked_slot
+            {where_sql}
+            GROUP BY user_key
+            ORDER BY user_key ASC
+        """
+        rows = self._fetchall(sql, tuple(params))
+        for row in rows:
+            row["total_attempts"] = int(row.get("total_attempts") or 0)
+            try:
+                row["avg_attempts"] = round(float(row.get("avg_attempts") or 0), 1)
+            except Exception:
+                row["avg_attempts"] = 0.0
         return rows
 
     def upsert_user_order_sync_rows(
@@ -1742,7 +2767,7 @@ class Database:
     def list_pending_jobs_for_reschedule(self) -> List[Dict[str, Any]]:
         rows = self._fetchall("""
             SELECT * FROM booking_job
-            WHERE status IN ('SCHEDULED', 'PREPARED', 'PREPARING', 'BOOKING')
+            WHERE status IN ('SCHEDULED', 'PREPARED', 'PREPARING', 'PREPARE_FAILED', 'BOOKING')
             ORDER BY booking_run_at ASC, job_id ASC
             """)
         for row in rows:
@@ -1753,20 +2778,127 @@ class Database:
                     row["payload"] = {}
         return rows
 
+    def reconcile_booked_slots_with_jobs(
+        self, user_key: str, *, window_days: int = 3
+    ) -> List[Dict[str, Any]]:
+        """用实际提交记录和订单明细作一对一核对；证据不足的任务留待确认。"""
+        since = (date.today() - timedelta(days=max(0, int(window_days)))).isoformat()
+        jobs = self._fetchall(
+            """SELECT job_id, venue_id, target_day, time_no, status, payload_json, last_booking_at
+               FROM booking_job WHERE user_key=%s AND target_day >= %s
+               AND status IN ('AWAITING_ORDER', 'ORDER_UNCONFIRMED', 'FAILED', 'FINISHED')""", (user_key, since),
+        )
+        attempts = {}
+        for job in jobs:
+            try:
+                payload = json.loads(job["payload_json"])
+                field = payload.get("_submitted_field") or {}
+                # Earlier releases saved the selected field only in the final booking log.
+                if not field and job["status"] != "AWAITING_ORDER":
+                    logs = self._fetchall(
+                        "SELECT detail_json FROM booking_job_log WHERE job_id=%s AND stage='booking' "
+                        "AND detail_json IS NOT NULL ORDER BY log_id DESC LIMIT 1", (job["job_id"],),
+                    )
+                    final = json.loads(logs[0]["detail_json"]) if logs else {}
+                    if not final.get("attempts"):
+                        continue
+                    field = final.get("selected_field") or {}
+                finished_at = _parse_dt(job["last_booking_at"])
+                submitted_at = _parse_dt(field.get("submitted_at"))
+                if not finished_at or not all(field.get(k) for k in ("stock_id", "field_id", "time_no")):
+                    continue
+                key = (str(job["venue_id"]), str(job["target_day"]), field["time_no"],
+                       str(field["stock_id"]), str(field["field_id"]))
+                # Old logs lack the request timestamp; admit only orders close to completion.
+                earliest = (submitted_at or (finished_at - timedelta(seconds=30))) - timedelta(seconds=5)
+                attempts.setdefault(key, []).append((job, earliest, finished_at + timedelta(seconds=10)))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if not attempts:
+            return []
+        orders = self._fetchall(
+            """SELECT u.* FROM user_order_sync u WHERE u.user_key=%s AND u.target_day >= %s
+               AND (u.order_status IN (1, 3) OR (u.order_status=0 AND
+                    (u.pay_expire_at IS NULL OR u.pay_expire_at > CURRENT_TIMESTAMP)))
+               AND NOT EXISTS (SELECT 1 FROM user_booked_slot b WHERE b.order_id=u.order_id)""",
+            (user_key, since),
+        )
+        by_job = {}
+        by_order = {}
+        for order in orders:
+            key = (str(order["service_id"]), str(order["target_day"]), order["time_no"],
+                   str(order["stock_id"]), str(order["stockdetail_id"]))
+            created = _parse_dt(order["order_created_at"])
+            for job, earliest, latest in attempts.get(key, []):
+                if created and earliest <= created <= latest:
+                    by_job.setdefault(job["job_id"], []).append((job, order))
+                    by_order.setdefault(order["order_id"], []).append(job["job_id"])
+
+        fixed = []
+        for matches in by_job.values():
+            job, order = matches[0]
+            if len(matches) != 1 or len(by_order[order["order_id"]]) != 1:
+                continue
+            message = f"本人订单已确认（订单 {order['order_id']}，时段 {order['time_no']}）"
+            # Both unique keys on user_booked_slot participate, including during concurrent syncs.
+            self._ensure_conn()
+            self.conn.begin()
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute("UPDATE booking_job SET status='SUCCESS', last_message=%s, updated_at=CURRENT_TIMESTAMP "
+                                "WHERE job_id=%s AND status=%s", (message, job["job_id"], job["status"]))
+                    if not cur.rowcount:
+                        self.conn.rollback()
+                        continue
+                    cur.execute("""INSERT INTO user_booked_slot (source_job_id,order_id,user_key,venue_id,
+                                target_day,time_no,field_id,display_name,result_message,order_created_at,venue_name)
+                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                (job["job_id"], order["order_id"], user_key, job["venue_id"], job["target_day"],
+                                 order["time_no"], order["stockdetail_id"], order["field_name"], message,
+                                 order["order_created_at"], order["service_name"]))
+                    # Historical runs recorded their primary slot; pending runs record the submitted slot.
+                    profile_time = order["time_no"] if job["status"] in {"AWAITING_ORDER", "ORDER_UNCONFIRMED"} else job["time_no"]
+                    cur.execute("""UPDATE booking_slot_profile_stat SET success_count=success_count+1,
+                                finished_count=CASE WHEN finished_count>0 THEN finished_count-%s ELSE 0 END
+                                WHERE venue_id=%s AND weekday=%s AND time_no=%s""",
+                                (int(job["status"] == "FINISHED"), job["venue_id"],
+                                 _target_weekday(job["target_day"]), profile_time))
+                self.conn.commit()
+            except pymysql.err.IntegrityError as exc:
+                self.conn.rollback()
+                if exc.args[0] == 1062:  # another sync already attributed this order or job
+                    continue
+                raise
+            except Exception:
+                self.conn.rollback()
+                raise
+            fixed.append({"job_id": job["job_id"], "order_id": order["order_id"], "time_no": order["time_no"],
+                          "service_name": order["service_name"], "target_day": str(job["target_day"])})
+            try:
+                self.add_job_log(job["job_id"], "order_sync", "INFO", message)
+            except Exception:
+                logger.exception("订单已确认，任务日志写入失败 job_id=%s", job["job_id"])
+        return fixed
+
     def update_booking_job_status(
         self, job_id: int, status: str, message: str = ""
-    ) -> None:
-        self._execute(
-            "UPDATE booking_job SET status = %s, last_message = %s, updated_at = CURRENT_TIMESTAMP WHERE job_id = %s",
-            (status, message, job_id),
-        )
+    ) -> bool:
+        guard = ""
+        if status == "PREPARE_FAILED":
+            guard = " AND status = 'PREPARING'"
+        elif status == "CANCELLED":
+            guard = " AND status IN ('SCHEDULED', 'PREPARING', 'PREPARED', 'PREPARE_FAILED', 'BOOKING')"
+        return bool(self._execute(
+            "UPDATE booking_job SET status = %s, last_message = %s, updated_at = CURRENT_TIMESTAMP "
+            "WHERE job_id = %s" + guard, (status, message, job_id),
+        ))
 
     def mark_prepare_run(self, job_id: int, message: str = "") -> None:
         self._execute(
             """
             UPDATE booking_job
             SET status = 'PREPARED', last_message = %s, last_prepare_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE job_id = %s
+            WHERE job_id = %s AND status = 'PREPARING'
             """,
             (message, job_id),
         )
@@ -1776,7 +2908,7 @@ class Database:
             """
             UPDATE booking_job
             SET status = %s, last_message = %s, last_booking_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE job_id = %s
+            WHERE job_id = %s AND status = 'BOOKING'
             """,
             (status, message, job_id),
         )
@@ -2296,6 +3428,21 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
     try:
         table_sqls = [
             """
+            CREATE TABLE IF NOT EXISTS slot_trade_request (
+                request_id   BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                sync_id      BIGINT UNSIGNED NOT NULL COMMENT '目标场次 user_order_sync.sync_id',
+                requester_key VARCHAR(128) NOT NULL,
+                message      VARCHAR(255) NULL,
+                status       VARCHAR(32) NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING/ACCEPTED/REJECTED/WITHDRAWN',
+                handled_at   DATETIME NULL,
+                created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (request_id),
+                KEY idx_sync (sync_id),
+                KEY idx_requester (requester_key),
+                KEY idx_status (status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
             CREATE TABLE IF NOT EXISTS user_cred (
                 username      VARCHAR(128) NOT NULL,
                 password      VARCHAR(255) NOT NULL,
@@ -2333,6 +3480,7 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 admin_key   VARCHAR(128) NOT NULL,
                 title       VARCHAR(120) NOT NULL DEFAULT '',
                 body        TEXT NOT NULL,
+                body_html   MEDIUMTEXT NULL,
                 category    VARCHAR(32) NOT NULL DEFAULT 'info',
                 is_pinned   TINYINT NOT NULL DEFAULT 0,
                 is_active   TINYINT NOT NULL DEFAULT 1,
@@ -2342,6 +3490,73 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
                 PRIMARY KEY (message_id),
                 KEY idx_admin_msg_user (user_key, is_active, created_at),
                 KEY idx_admin_msg_admin (admin_key, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS user_feedback (
+                feedback_id  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                user_key     VARCHAR(128) NOT NULL,
+                title        VARCHAR(120) NOT NULL DEFAULT '',
+                body         TEXT NOT NULL,
+                category     VARCHAR(32) NOT NULL DEFAULT 'other',
+                status       VARCHAR(16) NOT NULL DEFAULT 'pending',
+                admin_reply  TEXT NULL,
+                reply_admin  VARCHAR(128) NULL,
+                replied_at   DATETIME NULL,
+                user_replied_at DATETIME NULL,
+                is_active    TINYINT NOT NULL DEFAULT 1,
+                created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (feedback_id),
+                KEY idx_feedback_user (user_key, is_active, created_at),
+                KEY idx_feedback_status (status, created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS daily_challenge_question_set (
+                id                   BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                challenge_date       DATE NOT NULL,
+                title                VARCHAR(200) NOT NULL DEFAULT '',
+                questions_json       LONGTEXT NOT NULL,
+                model                VARCHAR(64) NOT NULL DEFAULT '',
+                generation_metadata  LONGTEXT NULL,
+                created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_challenge_date (challenge_date)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS daily_challenge_attempt (
+                id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                user_key         VARCHAR(128) NOT NULL,
+                question_set_id  BIGINT UNSIGNED NOT NULL,
+                started_at       DATETIME NOT NULL,
+                submitted_at     DATETIME NULL,
+                status           VARCHAR(16) NOT NULL DEFAULT 'in_progress',
+                answers_json     LONGTEXT NULL,
+                grading_json     LONGTEXT NULL,
+                total_score      INT NULL,
+                duration_seconds INT NULL,
+                grading_model    VARCHAR(64) NULL,
+                grading_raw_json LONGTEXT NULL,
+                created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_user_set (user_key, question_set_id),
+                KEY idx_attempt_status (status),
+                KEY idx_attempt_score (total_score)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS daily_challenge_question_history (
+                id                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                challenge_date        DATE NOT NULL,
+                title                 VARCHAR(200) NOT NULL DEFAULT '',
+                concept_tags_json     LONGTEXT NULL,
+                question_fingerprints_json LONGTEXT NULL,
+                created_at            TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_hist_date (challenge_date)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             """,
             """
@@ -2606,6 +3821,14 @@ def ensure_app_tables(config: Dict[str, Any]) -> None:
         for sql in table_sqls:
             db._execute(sql)
 
+        try:
+            db._execute(
+                "ALTER TABLE admin_user_message ADD COLUMN body_html MEDIUMTEXT NULL AFTER body"
+            )
+        except Exception as exc:
+            if "1060" not in str(exc) and "Duplicate column" not in str(exc):
+                raise
+
         pending_mfa_session_state_col = db._fetchone(
             """
             SELECT COLUMN_NAME
@@ -2688,7 +3911,7 @@ class ExcelBootstrapper:
 # ---------------------------------------------------------------------------
 # 页面展示辅助
 # ---------------------------------------------------------------------------
-ACTIVE_BOOKING_JOB_STATUSES = {"SCHEDULED", "PREPARING", "PREPARED", "BOOKING"}
+ACTIVE_BOOKING_JOB_STATUSES = {"SCHEDULED", "PREPARING", "PREPARED", "PREPARE_FAILED", "BOOKING", "AWAITING_ORDER"}
 
 
 class SlotState:
@@ -2770,6 +3993,44 @@ def slot_visual_state(row: Dict[str, Any]) -> Tuple[str, str]:
 def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
     rows = db.list_field_rows_for_venue_day(venue_id, day)
     active_claims = db.list_active_booking_claims(venue_id, day)
+    row_by_field = {
+        (str(row.get("time_no") or ""), str(row.get("field_id") or "")): row
+        for row in rows
+    }
+    active_task_cells: List[Dict[str, Any]] = []
+    for claim in active_claims:
+        claim_time = str(claim.get("time_no") or "").strip()
+        claim_field_ids = claim.get("field_ids") or []
+        if claim.get("task_type") == "candidate" and not claim_field_ids:
+            claim_field_ids = [
+                str(row.get("field_id") or "")
+                for row in rows
+                if str(row.get("time_no") or "") == claim_time
+                and slot_visual_state(row)[0] == SlotState.GREEN
+            ]
+        priority_offset = int(claim.get("priority_offset") or 0)
+        for priority, field_id in enumerate(claim_field_ids, start=priority_offset + 1):
+            row = row_by_field.get((claim_time, str(field_id)))
+            if not row:
+                continue
+            active_task_cells.append(
+                {
+                    "job_id": int(claim.get("job_id") or 0),
+                    "user_key": str(claim.get("user_key") or ""),
+                    "time_no": claim_time,
+                    "field_id": str(field_id),
+                    "field_name": str(
+                        row.get("display_name")
+                        or row.get("code_name")
+                        or row.get("field_id")
+                        or ""
+                    ),
+                    "priority": priority,
+                    "task_type": str(claim.get("task_type") or "single"),
+                    "candidate_task_id": str(claim.get("candidate_task_id") or ""),
+                    "status": str(claim.get("status") or ""),
+                }
+            )
 
     time_labels: List[str] = []
     field_labels: List[str] = []
@@ -2807,8 +4068,10 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
             for k in ("field_id", "display_name", "code_name")
         )
         num_raw = str(claim.get("num") or "").strip()
-        if has_selector or num_raw:
-            continue  # 锁定了具体场地，不算候选队列
+        if claim.get("task_type") != "candidate":
+            continue
+        if not claim.get("candidate_queue") and has_selector:
+            continue
         claim_user = str(claim.get("user_key") or "").strip()
         if claim_user:
             lst = candidate_claimers_by_time.setdefault(claim_time, [])
@@ -2848,7 +4111,11 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
             reserved_user_list = [x for x in reserved_user_list if x]
             if reserved_user_list:
                 reserved_by_user = reserved_user_list[0]
-                state = SlotState.BLUE
+                has_candidate_claim = any(
+                    str(claim.get("task_type") or "") == "candidate"
+                    for claim in matched_claims
+                )
+                state = "candidate" if has_candidate_claim else "single"
                 if len(reserved_user_list) == 1:
                     label = f"{reserved_by_user} 预约中"
                 else:
@@ -2895,6 +4162,7 @@ def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
         "field_labels": field_labels,
         "cell_map": cell_map,
         "rows": rows,
+        "active_task_cells": active_task_cells,
         # 每个时段抢候选队列（未锁定具体场地）的用户，供"本时段任意场地"列展示
         "candidate_claimers_by_time": candidate_claimers_by_time,
     }
@@ -3107,6 +4375,152 @@ class LegacyRuntime:
 
 
 # ---------------------------------------------------------------------------
+# 跨 job 协同：同账号多 job 的提交限速 / 成功联动 / 配额感知
+# ---------------------------------------------------------------------------
+
+
+class UserBookingCoordinator:
+    """仅在同场馆、同日期的明确成功/超限后协调兄弟任务。
+
+    正式提交不在此排队；缓存订单仅用于诊断，不作为提交前硬门槛。
+    """
+
+    SLOT_OVERLAP_MINUTES = 60
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # user_key -> {job_id: {"time_no": str, "stop": threading.Event}}
+        self._active_jobs: Dict[str, Dict[int, Dict[str, Any]]] = {}
+
+    # ---- 注册 / 注销 ----
+
+    @contextmanager
+    def booking_slot(self, user_key: str, job_id: int, venue_id: int, target_day: date, time_no: str):
+        scope = (venue_id, target_day)
+        stop = threading.Event()
+        with self._lock:
+            jobs = self._active_jobs.setdefault(user_key, {})
+            jobs[job_id] = {"scope": scope, "time_no": time_no, "stop": stop}
+            running = sum(info["scope"] == scope and not info["stop"].is_set() for info in jobs.values())
+        try:
+            yield stop, running
+        finally:
+            self.unregister(user_key, job_id)
+
+    def unregister(self, user_key: str, job_id: int) -> None:
+        with self._lock:
+            jobs = self._active_jobs.get(user_key)
+            if jobs:
+                jobs.pop(int(job_id), None)
+                if not jobs:
+                    self._active_jobs.pop(user_key, None)
+
+    # ---- 规则2：成功联动 ----
+
+    @staticmethod
+    def _slot_key(time_no: str) -> Optional[int]:
+        """时段起始小时（同 _time_no_start_hour 口径），None 表示无法解析。"""
+        s = str(time_no or "").strip()
+        m = re.match(r"^(\d{1,2}):(\d{2})", s)
+        if not m:
+            return None
+        return int(m.group(1)) * 60 + int(m.group(2))
+
+    def on_success(
+        self, user_key: str, job_id: int, time_no: str
+    ) -> List[int]:
+        """某 job 成功后：取消同用户时段重叠的兄弟 job，返回被取消的 job_id 列表。
+
+        时段不重叠的 job 不受影响（用户合理地抢多个不同时段）。
+        """
+        cancelled: List[int] = []
+        my_slot = self._slot_key(time_no)
+        with self._lock:
+            jobs = dict(self._active_jobs.get(user_key, {}))
+            current = jobs.get(job_id)
+            if current is None:
+                return []
+            for other_id, info in jobs.items():
+                if other_id == job_id or info["scope"] != current["scope"]:
+                    continue
+                other_slot = self._slot_key(info.get("time_no") or "")
+                overlap = (
+                    my_slot is not None
+                    and other_slot is not None
+                    and abs(my_slot - other_slot) < self.SLOT_OVERLAP_MINUTES
+                )
+                # 无法确认重叠时不误停兄弟任务。
+                if overlap:
+                    info["stop"].set()
+                    cancelled.append(int(other_id))
+        if cancelled:
+            logger.warning(
+                f"🔗同用户时段重叠联动：user={user_key}, job_id={job_id} 成功，"
+                f"取消兄弟 job={cancelled}（避免同时段/超配额无效请求）"
+            )
+        return cancelled
+
+    # ---- 规则3：配额感知 ----
+
+    def check_quota_before_booking(
+        self,
+        db: Any,
+        user_key: str,
+        *,
+        venue_id: int,
+        target_day: Any,
+        running_jobs_for_user: int,
+    ) -> Tuple[bool, str]:
+        """开抢前检查：剩余配额是否容得下本次抢场。
+
+        返回 (ok, reason)。查 venue.advancenum（每场馆不同）与
+        user_order_sync 当日已订数。查询失败时放行（不因诊断故障挡抢场）。
+        """
+        try:
+            venue_row = db.get_venue(int(venue_id)) or {}
+            daily_limit = _safe_int(venue_row.get("advancenum"), 0)
+            if daily_limit <= 0:
+                return True, ""
+            day_str = (
+                target_day.isoformat()
+                if hasattr(target_day, "isoformat")
+                else str(target_day)
+            )
+            booked = db._fetchall(
+                """
+                SELECT COUNT(DISTINCT order_id) AS c
+                FROM user_order_sync
+                WHERE user_key = %s AND target_day = %s
+                  AND service_id = %s
+                  AND (order_status IN (1, 3) OR (order_status = 0
+                       AND (pay_expire_at IS NULL OR pay_expire_at > CURRENT_TIMESTAMP)))
+                """,
+                (user_key, day_str, str(venue_id)),
+            )
+            booked_count = _safe_int((booked[0] or {}).get("c"), 0) if booked else 0
+            remain = daily_limit - booked_count
+            if remain <= 0:
+                return False, f"场馆{venue_id}当日限订{daily_limit}个，已订{booked_count}个"
+            return True, ""
+        except Exception as exc:
+            logger.warning(
+                f"⚠️配额检查异常（放行不阻塞抢场）：user={user_key}, "
+                f"venue_id={venue_id}, error={exc}"
+            )
+            return True, ""
+
+    def on_quota_exhausted(self, user_key: str, venue_id: int, target_day: date) -> None:
+        with self._lock:
+            for info in self._active_jobs.get(user_key, {}).values():
+                if info["scope"] == (venue_id, target_day):
+                    info["stop"].set()
+
+
+# 进程级单例：抢场 job 全部经过它协调
+BOOKING_COORDINATOR = UserBookingCoordinator()
+
+
+# ---------------------------------------------------------------------------
 # legacy 抢场桥接：真正调用旧模块进行拉场次/抢场
 # ---------------------------------------------------------------------------
 
@@ -3309,6 +4723,33 @@ class LegacyBookingBridge:
     def _is_login_expired_result(self, result: Optional[BookingResult]) -> bool:
         return self._result_message(result) == "USERNOTLOGINYET"
 
+    # pay_field 网络异常时返回的 message 前缀（见 crawler.pay_field 的
+    # RequestException 分支），用于把"网络超时/不可达"与"服务器真实空响应"区分开。
+    NETWORK_ERROR_MESSAGE_PREFIX = "__network_error__:"
+
+    def _is_network_error_result(self, result: Optional[BookingResult]) -> bool:
+        msg = self._result_message(result) or ""
+        return msg.startswith(self.NETWORK_ERROR_MESSAGE_PREFIX)
+
+    def _submission_needs_confirmation(self, result: Optional[BookingResult]) -> bool:
+        # A connect timeout precedes the POST. Other transport failures can lose a receipt.
+        return (self._is_network_error_result(result)
+                and self._result_message(result) != self.NETWORK_ERROR_MESSAGE_PREFIX + "ConnectTimeout")
+
+    def _lane_result_rank(self, item: Dict[str, Any]) -> int:
+        result = item.get("result")
+        if self._is_success_result(result):
+            return 0
+        if self._submission_needs_confirmation(result):
+            return 1
+        if self._is_terminal_result(result):
+            return 2
+        if self._is_before_booking_window_result(result):
+            return 3
+        if self._is_login_expired_result(result):
+            return 4
+        return 5 if result is not None else 6
+
     def _is_occupied_result(self, result: Optional[BookingResult]) -> bool:
         """判断目标场地是否已经被别人占用。"""
         msg = self._result_message(result)
@@ -3373,7 +4814,7 @@ class LegacyBookingBridge:
         if result is None:
             return False
 
-        if self._is_success_result(result):
+        if self._is_success_result(result) or self._submission_needs_confirmation(result):
             return True
 
         msg = self._result_message(result)
@@ -3383,7 +4824,7 @@ class LegacyBookingBridge:
         normalized_terminal = {
             self._normalize_message(i) for i in self.TERMINAL_MESSAGES
         }
-        if msg in normalized_terminal:
+        if msg in normalized_terminal or "数量超过限制" in msg:
             return True
 
         if "未支付" in msg:
@@ -3402,6 +4843,8 @@ class LegacyBookingBridge:
 
         msg = self._result_message(result) or "无返回消息"
 
+        if self._submission_needs_confirmation(result):
+            return "AWAITING_ORDER", "提交后未收到完整回执，已停止提交，等待同步本人订单确认"
         if self._is_success_result(result):
             return "SUCCESS", msg
 
@@ -3469,6 +4912,7 @@ class LegacyBookingBridge:
         force_relogin: bool = False,
         max_mfa_wait_seconds: Optional[float] = None,
         probe_online: bool = False,
+        fast_auth: bool = False,
     ) -> None:
         try:
             # probe_online=True 时走 userOnlineDetect 轻量探测：
@@ -3479,6 +4923,7 @@ class LegacyBookingBridge:
                 user_key,
                 force_relogin=force_relogin,
                 validate=bool(probe_online),
+                fast_auth=fast_auth,
             )
             return
         except MFARequiredError as e:
@@ -3608,9 +5053,19 @@ class LegacyBookingBridge:
         force_jump: bool = False,
         max_mfa_wait_seconds: Optional[float] = None,
         probe_online: bool = False,
+        fast_auth: bool = False,
     ) -> None:
         if force_relogin:
             self._clear_booking_app_jump_ready(user_key)
+
+        if not force_relogin:
+            if rt.manager.get(user_key, validate=False) is None:
+                rt.manager.load(user_key, validate=False)
+            if rt.manager.probe_booking_app_session(user_key):
+                logger.info(f"✅用户{user_key}预约应用会话严格校验通过，跳过登录探测与跳转")
+                if force_jump:
+                    self._mark_booking_app_jump_ready(user_key)
+                return
 
         if (
             force_jump
@@ -3659,6 +5114,7 @@ class LegacyBookingBridge:
                 force_jump=force_jump,
                 max_mfa_wait_seconds=max_mfa_wait_seconds,
                 probe_online=probe_online,
+                fast_auth=fast_auth,
             )
             if force_jump:
                 self._mark_booking_app_jump_ready(user_key)
@@ -3676,11 +5132,17 @@ class LegacyBookingBridge:
         force_jump: bool = False,
         max_mfa_wait_seconds: Optional[float] = None,
         probe_online: bool = False,
+        fast_auth: bool = False,
     ) -> None:
+        if not force_relogin and rt.manager.probe_booking_app_session(user_key):
+            logger.info(f"✅用户{user_key}预约应用会话已就绪，跳过登录刷新")
+            return
+
         self._ensure_login(
             rt, user_key, force_relogin=force_relogin,
             max_mfa_wait_seconds=max_mfa_wait_seconds,
             probe_online=probe_online,
+            fast_auth=fast_auth,
         )
 
         jump_ok = False
@@ -3695,20 +5157,25 @@ class LegacyBookingBridge:
                 force=force_jump,
                 verify=True,
             )
+        except BookingAuthUnavailable:
+            raise
         except Exception as exc:
-            logger.warning(f"⚠️预约应用预跳转异常：{exc}")
-            jump_ok = False
+            raise BookingAuthUnavailable(f"预约应用跳转失败（{type(exc).__name__}）") from None
 
         if jump_ok:
             return
 
+        if rt.manager.get(user_key, validate=True) is not None:
+            raise BookingAuthUnavailable("统一认证仍有效，预约应用会话未建立，请检查预约入口")
+
         logger.warning(
-            f"⚠️用户{user_key}首次进入预约应用失败，尝试强制重登后重建预约态"
+            f"⚠️用户{user_key}统一认证已失效，重新登录后进入预约应用"
         )
 
         self._ensure_login(
             rt, user_key, force_relogin=True,
             max_mfa_wait_seconds=max_mfa_wait_seconds,
+            fast_auth=fast_auth,
         )
         try:
             jump_ok = self._jump_to_booking_app_checked(
@@ -3796,7 +5263,7 @@ class LegacyBookingBridge:
                             detail.get("stockid") or stock.get("id") or 0
                         )
                         or None,
-                        "stockdetail_id": _safe_int(detail.get("stockdetailid") or 0)
+                        "stockdetail_id": _safe_int(detail.get("stockdetailid") or stockdetail.get("id") or 0)
                         or None,
                         "raw_order_json": json.dumps(
                             order, ensure_ascii=False, default=_json_default
@@ -3926,17 +5393,32 @@ class LegacyBookingBridge:
                     break
 
         db = Database(self.config)
+        reconciled: List[Dict[str, Any]] = []
         try:
             saved = db.upsert_user_order_sync_rows(user_key, flat_rows)
+            # 幽灵成功校正：订单里存在的场次，若对应任务被判过失败，纠正为 SUCCESS。
+            try:
+                reconciled = db.reconcile_booked_slots_with_jobs(
+                    user_key, window_days=5
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"⚠️订单同步后任务状态校正异常（不影响入库）：user={user_key}, error={exc}"
+                )
         finally:
             db.close()
 
+        message = f"订单同步完成：读取 {len(all_orders)} 条订单、解析 {len(flat_rows)} 条场次明细"
+        if reconciled:
+            message += f"；校正 {len(reconciled)} 个误判任务为成功"
         return {
             "ok": True,
             "orders": len(all_orders),
             "details": len(flat_rows),
             "saved": int(saved or 0),
-            "message": f"订单同步完成：读取 {len(all_orders)} 条订单、解析 {len(flat_rows)} 条场次明细",
+            "reconciled": len(reconciled),
+            "reconciled_jobs": reconciled,
+            "message": message,
         }
 
     def fetch_venues(
@@ -4047,6 +5529,20 @@ class LegacyBookingBridge:
             }
 
     @staticmethod
+    def _field_exclusion_key(field: Field, stock_id: Optional[int] = None) -> Any:
+        """候选排除键：必须 (field_id, stock_id) 联合唯一。
+
+        同一时段下多个场地可能共享同一个 stock_id（学校的库存池按"时段"
+        而非"场地"建池），因此仅用 stock_id 作排除键会把同池的其它场地
+        一并排除，导致候选列表被清空、误报"候选场次已全部尝试完毕"。
+        """
+        fid = getattr(field, "field_id", None)
+        if fid is None:
+            fid = ""
+        sid = stock_id if stock_id is not None else LegacyBookingBridge._field_stock_id(field)
+        return (str(fid), int(sid) if sid is not None else 0)
+
+    @staticmethod
     def _field_stock_id(field: Field) -> Optional[int]:
         if field.stock is not None and field.stock.stock_id is not None:
             return int(field.stock.stock_id)
@@ -4089,22 +5585,53 @@ class LegacyBookingBridge:
         return result
 
     @staticmethod
+    def _parse_field_ids(payload: Dict[str, Any]) -> List[str]:
+        """解析矩阵多选提交的唯一场地 ID 队列。"""
+        raw = payload.get("field_ids")
+        if isinstance(raw, str):
+            items = raw.replace("，", ",").split(",")
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            items = [raw]
+
+        result: List[str] = []
+        seen: set[str] = set()
+        for item in items:
+            field_id = str(item or "").strip()
+            if field_id and field_id not in seen:
+                result.append(field_id)
+                seen.add(field_id)
+        return result
+
+    @staticmethod
+    def _use_priority_as_candidate_set(payload: Dict[str, Any]) -> bool:
+        """判断 field_priority 是完整候选集合，还是仅作为排序提示。
+
+        矩阵多选提交时必须把用户勾选的场地作为完整集合；此时未勾选的场地
+        不能因为系统默认顺序而追加到队尾。
+        """
+        return bool(payload.get("field_priority_only"))
+
+    @staticmethod
     def _field_candidate_num(field: Field) -> Optional[int]:
         """
         只从真正可能表示“场地编号”的字段里取编号：
-        num -> display_name -> code_name
+        code_name -> display_name -> num
         不再从 field_id 猜编号，避免主键数字误伤优先级匹配。
         """
+        # 部分场馆所有候选的 num 都固定为 1，真正可读的序号在 code_name 里。
+        # 因此这里必须先看 code_name，再退回 display_name，最后才用 num。
+        for val in (field.code_name, field.display_name):
+            m = re.search(r"\d+", str(val or ""))
+            if m:
+                return int(m.group())
+
         if field.num is not None:
             try:
                 return int(field.num)
             except (TypeError, ValueError):
                 pass
-
-        for val in (field.display_name, field.code_name):
-            m = re.search(r"\d+", str(val or ""))
-            if m:
-                return int(m.group())
 
         return None
 
@@ -4124,18 +5651,92 @@ class LegacyBookingBridge:
         payload: Dict[str, Any],
         *,
         excluded_stock_ids: Optional[set[int]] = None,
+        execution: bool = False,
+    ) -> List[Field]:
+        snapshot = payload.get("_creation_snapshot")
+        if execution and isinstance(snapshot, dict) and snapshot.get("candidates"):
+            fields = []
+            for item in snapshot["candidates"]:
+                if (str(item.get("target_day")) != str(payload["target_day"])
+                        or not item.get("field_id") or not item.get("stock_id")
+                        or not item.get("time_no")):
+                    continue
+                field = Field.from_dict({
+                    "id": item["field_id"], "stockid": item["stock_id"],
+                    "name": item.get("code_name"), "sname": item.get("display_name"),
+                    "num": item.get("num"), "status": item.get("field_status"),
+                    "stock": {"id": item["stock_id"], "serviceid": payload["court_id"],
+                              "s_date": item["target_day"], "time_no": item["time_no"],
+                              "status": item.get("stock_status")},
+                })
+                if self._field_exclusion_key(field) not in (excluded_stock_ids or set()):
+                    fields.append(field)
+            return fields
+        # 老任务没有快照：只从本地缓存恢复 ID，不联网、不再按余量剔除。
+        raw_rows = rt.field_store.load_all_raw(
+            day=_parse_date(payload["target_day"]), service_id=int(payload["court_id"])
+        )
+        return self._select_target_fields_from_rows(
+            raw_rows, payload, excluded_stock_ids=excluded_stock_ids, only_available=not execution)
+
+    def _select_target_fields_from_rows(
+        self, raw_rows: Sequence[Dict[str, Any]], payload: Dict[str, Any],
+        *, excluded_stock_ids: Optional[set[int]] = None, only_available: bool = True,
     ) -> List[Field]:
         target_day = _parse_date(payload["target_day"])
-        court_id = int(payload["court_id"])
         time_no = str(payload["time_no"]).strip()
-
-        raw_rows = rt.field_store.load_all_raw(day=target_day, service_id=court_id)
         fields = [Field.from_dict(i) for i in raw_rows if isinstance(i, dict)]
         if not fields:
             return []
 
+        raw_groups = payload.get("candidate_time_groups")
+        if isinstance(raw_groups, list) and raw_groups:
+            selected_fields: List[Field] = []
+            selected_keys: set[tuple[str, str]] = set()
+            global_field_id_index = {
+                value: index for index, value in enumerate(self._parse_field_ids(payload))
+            }
+            for raw_group in raw_groups:
+                if not isinstance(raw_group, dict):
+                    continue
+                group_time = str(raw_group.get("time_no") or "").strip()
+                group_ids = self._parse_field_ids(raw_group)
+                if not group_time or not group_ids:
+                    continue
+                group_candidates = Field.fields_by_time(
+                    fields, time_no=group_time, day=target_day, only_available=only_available
+                )
+                if excluded_stock_ids:
+                    group_candidates = [
+                        field
+                        for field in group_candidates
+                        if self._field_exclusion_key(field) not in excluded_stock_ids
+                    ]
+                field_id_index = {
+                    value: index for index, value in enumerate(group_ids)
+                }
+                group_selected = [
+                    field
+                    for field in group_candidates
+                    if str(field.field_id or "") in field_id_index
+                ]
+                group_selected.sort(key=lambda field: field_id_index[str(field.field_id or "")])
+                for field in group_selected:
+                    key = (str(field.field_id or ""), str(field.time_no or ""))
+                    if key in selected_keys:
+                        continue
+                    selected_keys.add(key)
+                    selected_fields.append(field)
+            if global_field_id_index:
+                selected_fields.sort(
+                    key=lambda field: global_field_id_index.get(
+                        str(field.field_id or ""), len(global_field_id_index)
+                    )
+                )
+            return selected_fields
+
         candidates = Field.fields_by_time(
-            fields, time_no=time_no, day=target_day, only_available=True
+            fields, time_no=time_no, day=target_day, only_available=only_available
         )
         if not candidates:
             return []
@@ -4145,7 +5746,7 @@ class LegacyBookingBridge:
             candidates = [
                 f
                 for f in candidates
-                if self._field_stock_id(f) not in excluded_stock_ids
+                if self._field_exclusion_key(f) not in excluded_stock_ids
             ]
 
         field_id = (payload.get("field_id") or "").strip() or None
@@ -4172,10 +5773,37 @@ class LegacyBookingBridge:
 
             return True
 
+        field_ids = self._parse_field_ids(payload)
+        if field_ids:
+            field_id_index = {value: idx for idx, value in enumerate(field_ids)}
+            selected = [
+                f
+                for f in candidates
+                if str(f.field_id or "") in field_id_index
+            ]
+            selected.sort(
+                key=lambda f: field_id_index[str(f.field_id or "")]
+            )
+            return selected
+
+        priority = self._parse_field_priority(payload)
+        if self._use_priority_as_candidate_set(payload) and not priority:
+            return []
+        if self._use_priority_as_candidate_set(payload) and priority:
+            priority_index = {num: idx for idx, num in enumerate(priority)}
+            priority_fields = [
+                f
+                for f in candidates
+                if self._field_candidate_num(f) in priority_index
+            ]
+            priority_fields.sort(
+                key=lambda f: priority_index[self._field_candidate_num(f)]
+            )
+            return priority_fields
+
         if self._has_specific_field_selector(payload):
             return [f for f in candidates if matched(f)]
 
-        priority = self._parse_field_priority(payload)
         if priority:
             priority_index = {num: idx for idx, num in enumerate(priority)}
 
@@ -4254,10 +5882,47 @@ class LegacyBookingBridge:
             "message": message,
         }
 
+    def prewarm_booking_auth(
+        self,
+        payload: Dict[str, Any],
+        *,
+        max_mfa_wait_seconds: float = 30.0,
+    ) -> Dict[str, Any]:
+        """Warm the booking-app session before the critical 08:40 window."""
+        user_key = str(payload["user_key"])
+        booking_job_id = _safe_int(payload.get("_booking_job_id"), 0) or None
+        with self.runtime() as rt:
+            self._ensure_booking_app_ready(
+                rt,
+                user_key,
+                force_relogin=False,
+                force_jump=True,
+                max_mfa_wait_seconds=max_mfa_wait_seconds,
+                probe_online=False,
+                fast_auth=True,
+            )
+        return {
+            "ok": True,
+            "user_key": user_key,
+            "booking_job_id": booking_job_id,
+            "message": "预约应用会话预热完成",
+        }
+
     def book_payload(
         self, payload: Dict[str, Any], immediate: bool = False
     ) -> Dict[str, Any]:
-        payload = dict(payload or {})
+        payload = dict(payload)
+        coordinator_id = _safe_int(payload.get("_booking_job_id")) or id(payload)
+        with BOOKING_COORDINATOR.booking_slot(
+            str(payload["user_key"]), coordinator_id,
+            int(payload["court_id"]), _parse_date(payload["target_day"]), str(payload["time_no"]),
+        ) as (stop, _):
+            return self._book_registered_payload(payload, immediate, stop, coordinator_id)
+
+    def _book_registered_payload(
+        self, payload: Dict[str, Any], immediate: bool, coordinator_stop: threading.Event,
+        coordinator_id: int,
+    ) -> Dict[str, Any]:
         user_key = str(payload["user_key"])
         court_id = int(payload["court_id"])
         target_day = _parse_date(payload["target_day"])
@@ -4271,6 +5936,8 @@ class LegacyBookingBridge:
         )
         parallel_submitters = _safe_int(payload.get("parallel_submitters"), 1) or 1
         parallel_submitters = min(max(1, parallel_submitters), max_parallel_submitters)
+
+        # 缓存配额可能过期，进行中任务也不等于已下单；由上游明确响应决定终态。
 
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now_local = datetime.now(tz)
@@ -4337,6 +6004,7 @@ class LegacyBookingBridge:
                     force_jump=True,
                     max_mfa_wait_seconds=mfa_wait_cap,
                     probe_online=True,
+                    fast_auth=True,
                 )
                 logger.info(
                     f"✅抢场前置准备完成：job_id={booking_job_id}, user={user_key}"
@@ -4368,46 +6036,88 @@ class LegacyBookingBridge:
                 )
                 return final
 
-            # 抢场窗口直接使用本机时间控制。学校侧 Date 响应不一定等同于
-            # 预约接口开放判定时钟，继续用它修正提交窗口反而可能引入偏差。
+            # 本机已由 chrony/NTP 校准。学校 Date 头只到整秒，且 11 月实测
+            # 估计值在 +3.25s 到 -2.97s 之间漂移，会直接把发车时刻带偏。
+            # 11-04 最后一次提前拒绝发生在本机 08:39:56.160，11-09 为 56.185，
+            # 因此把实际可提交点固定在本机 08:39:56.15 附近。
             time_sep = 0.0
-            time_sync_ok = False
-            # S2: 顺带测量学校 Date 响应头时钟偏移（只测量、只诊断，不改提交窗口）。
-            school_clock_offset = rt.manager.get_clock_offset_seconds()
-            if school_clock_offset is not None:
-                logger.info(
-                    "⏱️学校 Date 响应头时钟偏移测量（仅诊断）："
-                    f"job_id={booking_job_id}, user={user_key}, "
-                    f"school_minus_local_ms={school_clock_offset * 1000.0:.0f}"
-                )
+            time_sync_ok = True
+            school_clock_offset = None
+            calibration_precision = None
+            local_open_bias_seconds = max(
+                0.0,
+                float(
+                    _cfg(
+                        self.config,
+                        "BOOKING_LOCAL_OPEN_BIAS_SECONDS",
+                        3.85,
+                    )
+                ),
+            )
+            school_open_dt = compute_local_effective_open(
+                open_dt,
+                local_open_bias_seconds,
+            )
+            open_dt_effective = school_open_dt
             logger.info(
-                "⏱️抢场提交时间控制使用本机时间："
-                f"job_id={booking_job_id}, user={user_key}, time_sep={time_sep:.3f}"
+                "⏱️使用 NTP 校准的本机开窗时刻："
+                f"job_id={booking_job_id}, user={user_key}, "
+                f"local_open_bias={local_open_bias_seconds:.3f}s, "
+                f"open_dt_effective={open_dt_effective.isoformat()}, "
+                "school_date_header=diagnostic_only"
             )
 
             def _server_now() -> datetime:
                 return datetime.now(tz)
 
             def _pay_timeout_for(now_dt: datetime) -> Tuple[Tuple[float, float], str]:
-                open_delta = (now_dt - open_dt).total_seconds()
-                if -3.0 <= open_delta <= 3.0:
-                    return (0.5, 0.2), "hot_connect_0_5_read_0_2"
+                # 用校准后的开窗时刻：拥塞发生在学校时钟的开窗瞬间
+                open_delta = (now_dt - school_open_dt).total_seconds()
+                # 真实开窗前后都保留宽带超时，避免把已经受理的请求掐断。
+                if -3.0 <= open_delta <= 10.0:
+                    return (1.0, 2.0), "congestion_connect_1_0_read_2_0"
                 if -5.0 <= open_delta < -3.0:
-                    return (0.5, 0.5), "steady_0_5"
-                return (0.5, 0.5), "tail_0_5"
+                    return (1.0, 1.0), "steady_1_0"
+                return (1.0, 1.0), "tail_1_0"
 
             def _is_aggressive_timeout_window(now_dt: datetime) -> bool:
-                open_delta = (now_dt - open_dt).total_seconds()
+                open_delta = (now_dt - school_open_dt).total_seconds()
                 return -3.0 <= open_delta <= 3.0
 
+            def _before_open_retry_wait(seconds_to_open: float) -> float:
+                # 学校已明确返回未开窗；仍按距离递减等待，靠近开窗逐步加密，
+                # 但每个阶段都短于开窗后的等待，保证“开窗前更密”。
+                if seconds_to_open > 3.0:
+                    return random.uniform(0.60, 0.80)
+                if seconds_to_open > 2.0:
+                    return random.uniform(0.35, 0.45)
+                if seconds_to_open > 1.0:
+                    return random.uniform(0.20, 0.28)
+                if seconds_to_open > 0.5:
+                    return random.uniform(0.10, 0.15)
+                return random.uniform(0.05, 0.07)
+
+            def _after_open_retry_wait(seconds_after_open: float) -> float:
+                # 开窗后的节奏整体慢于开窗前，避免把“未开窗反馈”变成连发。
+                if seconds_after_open < 0.5:
+                    return random.uniform(0.10, 0.15)
+                if seconds_after_open < 2.0:
+                    return random.uniform(0.20, 0.30)
+                if seconds_after_open < 4.0:
+                    return random.uniform(0.40, 0.60)
+                return random.uniform(0.90, 1.30)
+
+            # 指数退避轮次计数：开窗后第 1/2/3/4... 轮重试间隔
+            # 0.2/0.4/0.8/1.6s（带 ±30% 抖动）。黄金第一轮不变，
+            # 之后请求数从原 30-50ms 连发的 20+ 次降到约 6-8 次，
+            # 总请求量降 70% 且呈"快速人工重试"节奏而非脚本齐发。
+            nonlocal_counter = {"retry_round": 0}
+
             def _next_submit_retry_wait(now_dt: datetime) -> float:
-                if _is_aggressive_timeout_window(now_dt):
-                    return random.uniform(0.03, 0.05)
-                return self._next_booking_wait_seconds(
-                    now_dt,
-                    open_dt,
-                    profile=strategy_profile,
-                )
+                seconds_to_open = (school_open_dt - now_dt).total_seconds()
+                if seconds_to_open > 0:
+                    return _before_open_retry_wait(seconds_to_open)
+                return _after_open_retry_wait(-seconds_to_open)
 
             def _update_runtime_snapshot(**extra: Any) -> None:
                 snapshot = {
@@ -4438,11 +6148,11 @@ class LegacyBookingBridge:
             last_result: Optional[BookingResult] = None
             excluded_stock_ids: set[int] = set()
             candidate_fields: List[Field] = []
-            unknown_retry_count: Dict[int, int] = {}
+            unknown_retry_count: Dict[Any, int] = {}
             # 同一候选"连续拿到空结果/未知结果"的重试上限：防止无脑反复提交触发风控。
             # 开窗瞬间（-3s~+3s）允许更高频，但超过阈值后要么换候选、要么停下来等，
             # 而不是一直打到窗口结束。
-            null_retry_count: Dict[int, int] = {}
+            null_retry_count: Dict[Any, int] = {}
             MAX_NULL_RETRY = 3
             MAX_UNKNOWN_RETRY = 3
             relogin_done = False
@@ -4450,6 +6160,7 @@ class LegacyBookingBridge:
                 "occupied": 0,
                 "login_expired": 0,
                 "null_result": 0,
+                "captcha_unavailable": 0,
                 "unknown": 0,
                 "before_open_rejected": 0,
                 "captcha_prefetch_error": 0,
@@ -4459,6 +6170,24 @@ class LegacyBookingBridge:
             captcha_prefill_extra_seconds = float(
                 _cfg(self.config, "CAPTCHA_PREFILL_EXTRA_SECONDS", 25.0)
             )
+            captcha_prefill_max_lead_seconds = max(
+                1.0,
+                float(
+                    _cfg(
+                        self.config,
+                        "CAPTCHA_PREFILL_MAX_LEAD_SECONDS",
+                        12.0,
+                    )
+                ),
+            )
+            captcha_prefill_lead_seconds = min(
+                max(
+                    1.0,
+                    float(strategy_profile.prefetch_lead_seconds)
+                    + max(0.0, captcha_prefill_extra_seconds),
+                ),
+                captcha_prefill_max_lead_seconds,
+            )
             early_submit_seconds = max(
                 0.0, float(_cfg(self.config, "BOOKING_EARLY_SUBMIT_SECONDS", 5.0))
             )
@@ -4466,17 +6195,14 @@ class LegacyBookingBridge:
                 max(0.0, float(strategy_profile.prefetch_lead_seconds)),
                 early_submit_seconds,
             )
-            submit_start_dt = (
-                open_dt - timedelta(seconds=effective_submit_lead_seconds)
+            # 提交窗口/验证码预取全部基于校准后的开窗时刻：
+            # 目标是首批请求落在理论学校开窗前 4 秒；若被拒，会等待到开窗前 0.1s。
+            submit_start_dt = open_dt_effective - timedelta(
+                seconds=effective_submit_lead_seconds
             )
             captcha_prefill_dt = (
-                open_dt
-                - timedelta(
-                    seconds=(
-                        strategy_profile.prefetch_lead_seconds
-                        + max(0.0, captcha_prefill_extra_seconds)
-                    )
-                )
+                open_dt_effective
+                - timedelta(seconds=captcha_prefill_lead_seconds)
             )
             captcha_pool_multiplier = parallel_submitters
             captcha_submit_reserve_per_lane = max(
@@ -4538,7 +6264,7 @@ class LegacyBookingBridge:
             captcha_refill_start_lock = threading.Lock()
 
             candidate_fields = self._load_target_fields_from_db(
-                rt, payload, excluded_stock_ids=excluded_stock_ids
+                rt, payload, excluded_stock_ids=excluded_stock_ids, execution=True
             )
             logger.info(
                 "🏸抢场阶段已从数据库缓存加载候选场次："
@@ -4755,7 +6481,7 @@ class LegacyBookingBridge:
                 f"time_control=local_clock, time_sep={time_sep:.3f}, "
                 f"immediate_simulated_open={bool(immediate)}"
             )
-            if captcha_realtime_refill_enabled:
+            if captcha_realtime_refill_enabled and _server_now() >= captcha_prefill_dt:
                 _start_realtime_captcha_refill()
                 captcha_prefill_done = True
                 snapshot = rt.manager.get_captcha_pool_snapshot(user_key)
@@ -4773,6 +6499,13 @@ class LegacyBookingBridge:
                     f"batch_size={captcha_realtime_refill_batch_size}, "
                     f"threads={captcha_realtime_refill_threads}, "
                     "submit_thread_wait=False"
+                )
+            else:
+                logger.info(
+                    "🧩验证码预取延后到新鲜窗口："
+                    f"job_id={booking_job_id}, user={user_key}, "
+                    f"prefill_at={captcha_prefill_dt.isoformat()}, "
+                    f"max_lead={captcha_prefill_max_lead_seconds:.1f}s"
                 )
 
             heartbeat_interval = max(
@@ -4813,7 +6546,39 @@ class LegacyBookingBridge:
                 while True:
                     now_dt = _server_now()
                     _booking_heartbeat()
-    
+
+                    # 跨 job 协同：兄弟 job 成功（时段重叠）或当日配额耗尽时，
+                    # 协调器会 set coordinator_stop，本 job 立即优雅退出，
+                    # 不再发出任何注定失败的请求。
+                    if coordinator_stop.is_set():
+                        logger.info(
+                            f"🛑协同停止：job_id={booking_job_id}, user={user_key} "
+                            f"因兄弟 job 成功或当日配额耗尽而终止（不发无效请求）"
+                        )
+                        final = {
+                            "ok": False,
+                            "status": "FINISHED",
+                            "message": "同账号其他任务已成功或当日配额已满，本任务协同停止",
+                            "result": asdict(last_result) if last_result else None,
+                            "attempts": attempt,
+                            "time_sep": time_sep,
+                            "immediate": immediate,
+                            "strategy_profile": strategy_profile.to_dict(),
+                            "attempt_counters": dict(result_counters),
+                            "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                        }
+                        self._set_runtime_snapshot(
+                            booking_job_id,
+                            {
+                                "active": False,
+                                "stage": "finished",
+                                "attempt": attempt,
+                                "status": "FINISHED",
+                                "message": final["message"],
+                            },
+                        )
+                        return _finish_booking(final)
+
                     if now_dt < start_dt:
                         import time as _time
     
@@ -4831,17 +6596,33 @@ class LegacyBookingBridge:
                             or now_dt >= next_captcha_prefill_retry_at
                         )
                     ):
-                        captcha_prefill_attempts += 1
-                        snapshot = _fill_captcha_pool_for_booking(
-                            "prefilling_captcha_pool"
-                        )
-                        pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
-                        captcha_prefill_done = pool_size >= captcha_low_target
-                        if not captcha_prefill_done:
-                            next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
-                            if captcha_prefill_attempts >= 3:
-                                captcha_prefill_done = True
-                        _start_realtime_captcha_refill()
+                        if captcha_realtime_refill_enabled:
+                            # 11-18 复盘：同步取满 60 个验证码耗时约 13s，把主循环
+                            # 卡到开窗后 1.5~2.6s 才首发。改为只启动后台补码线程，
+                            # 主循环不等待，按 submit_start_dt 准时提交。
+                            _start_realtime_captcha_refill()
+                            captcha_prefill_done = True
+                            logger.info(
+                                "🧩验证码池预取交由实时补充线程："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"trigger_low={captcha_realtime_refill_low_target}, "
+                                f"high={captcha_high_target}, "
+                                f"threads={captcha_realtime_refill_threads}, "
+                                f"seconds_to_submit={(submit_start_dt - now_dt).total_seconds():.3f}, "
+                                "submit_thread_wait=False"
+                            )
+                        else:
+                            captcha_prefill_attempts += 1
+                            snapshot = _fill_captcha_pool_for_booking(
+                                "prefilling_captcha_pool"
+                            )
+                            pool_size = _safe_int((snapshot or {}).get("pool_size"), 0)
+                            captcha_prefill_done = pool_size >= captcha_low_target
+                            if not captcha_prefill_done:
+                                next_captcha_prefill_retry_at = now_dt + timedelta(seconds=0.6)
+                                if captcha_prefill_attempts >= 3:
+                                    captcha_prefill_done = True
+                            _start_realtime_captcha_refill()
     
                     if now_dt > end_dt:
                         status, message = self._booking_status_from_result(last_result)
@@ -4881,11 +6662,26 @@ class LegacyBookingBridge:
     
                     if not candidate_fields:
                         result_counters["missing_cached_candidates"] += 1
-                        message = (
-                            "数据库缓存中的候选场次已全部尝试完毕，抢场阶段不会联网刷新场次"
-                            if excluded_stock_ids
-                            else "数据库缓存中没有匹配的候选场次，抢场阶段不会联网拉取场次"
-                        )
+                        # 区分"场次真的没了" vs "预约服务器超时/不可达导致提交全失败"：
+                        # null_result 多 → 提交基本是网络超时/空结果，应提示服务器问题而非误导用户。
+                        null_cnt = int(result_counters.get("null_result") or 0)
+                        occupied_cnt = int(result_counters.get("occupied") or 0)
+                        unknown_cnt = int(result_counters.get("unknown") or 0)
+                        net_err_cnt = int(result_counters.get("network_error") or 0)
+                        network_fail_cnt = null_cnt + unknown_cnt + net_err_cnt
+                        if network_fail_cnt > 0 and network_fail_cnt >= max(occupied_cnt, 1):
+                            message = (
+                                "预约服务器响应超时/不可达，候选场次提交全部失败"
+                                "（场次可能仍在，可稍后重试）"
+                            )
+                        elif excluded_stock_ids:
+                            message = (
+                                "数据库缓存中的候选场次已全部尝试完毕，抢场阶段不会联网刷新场次"
+                            )
+                        else:
+                            message = (
+                                "数据库缓存中没有匹配的候选场次，抢场阶段不会联网拉取场次"
+                            )
                         final = {
                             "ok": False,
                             "status": "FAILED",
@@ -4943,6 +6739,7 @@ class LegacyBookingBridge:
                         "code_name": target_field.code_name,
                         "num": target_field.num,
                         "stock_id": stock_id,
+                        "time_no": target_field.time_no,
                     }
     
                     _start_realtime_captcha_refill()
@@ -4964,18 +6761,22 @@ class LegacyBookingBridge:
                                 high_watermark=needed_bundles,
                             )
     
+                    selected_field_info["submitted_at"] = _server_now().replace(tzinfo=None, microsecond=0).isoformat(" ")
                     submit_stop_event = threading.Event()
+                    # coordinator_stop 已在主循环前注册(见上)
+                    attempts_before_batch = attempt
                     lane_results: List[Dict[str, Any]] = []
                     lane_results_lock = threading.Lock()
     
                     def _submit_lane(lane_id: int) -> None:
                         nonlocal attempt, first_submit_logged
-                        if submit_stop_event.is_set():
+                        if submit_stop_event.is_set() or coordinator_stop.is_set():
                             return
-    
+
                         bundle = rt.manager.acquire_captcha_bundle(
                             user_key,
                             max_age_seconds=strategy_profile.captcha_max_age_seconds,
+                            prefer_newest=True,
                         )
                         if bundle is None:
                             with lane_results_lock:
@@ -5007,6 +6808,7 @@ class LegacyBookingBridge:
                                     f"planned={submit_start_dt.isoformat()}, "
                                     f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
                                     f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                                    f"open_delta_school={(submit_now_dt - school_open_dt).total_seconds():.3f}, "
                                     f"captcha_age={captcha_age_seconds:.3f}s, "
                                     f"pool_after_acquire={pool_after_size}, "
                                     f"parallel_submitters={parallel_submitters}, lane={lane_id}, "
@@ -5039,6 +6841,7 @@ class LegacyBookingBridge:
                             f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
                             f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
                             f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
+                            f"open_delta_school={(submit_now_dt - school_open_dt).total_seconds():.3f}, "
                             f"field_id={target_field.field_id}, stock_id={stock_id}, "
                             f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
                             f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}, "
@@ -5070,6 +6873,9 @@ class LegacyBookingBridge:
                                     f"job_id={booking_job_id}, user={user_key}, lane={lane_id}, error={exc}"
                                 )
     
+                        if submit_stop_event.is_set() or coordinator_stop.is_set():
+                            rt.manager.release_captcha_bundle(user_key, bundle)
+                            return
                         try:
                             raw = rt.manager.pay_field(
                                 user_key,
@@ -5134,13 +6940,7 @@ class LegacyBookingBridge:
                             )
                             for lane_id in range(1, parallel_submitters + 1)
                         ]
-                        # S4: lane 启动抖动（30~90ms 错开），让并发请求到达学校网关的
-                        # 时间戳不再毫秒级对齐，更像"快速人工重试"而非脚本齐发。
-                        # 抖动发生在 acquire 之前，不影响热窗计时精度（acquire 后才取
-                        # submit_now_dt）。
-                        for idx, thread in enumerate(threads):
-                            if idx > 0:
-                                pytime.sleep(random.uniform(0.03, 0.09))
+                        for thread in threads:
                             thread.start()
                         for thread in threads:
                             thread.join()
@@ -5148,21 +6948,7 @@ class LegacyBookingBridge:
                     if not lane_results:
                         result = None
                     else:
-                        def _lane_result_rank(item: Dict[str, Any]) -> int:
-                            item_result = item.get("result")
-                            if self._is_success_result(item_result):
-                                return 0
-                            if self._is_terminal_result(item_result):
-                                return 1
-                            if self._is_before_booking_window_result(item_result):
-                                return 2
-                            if self._is_login_expired_result(item_result):
-                                return 3
-                            if item_result is not None:
-                                return 4
-                            return 5
-    
-                        lane_results.sort(key=_lane_result_rank)
+                        lane_results.sort(key=self._lane_result_rank)
                         result = lane_results[0].get("result")
     
                         if parallel_submitters > 1:
@@ -5181,11 +6967,41 @@ class LegacyBookingBridge:
                             f"results={[{'lane': i.get('lane_id'), 'message': i.get('message')} for i in lane_results]}"
                         )
     
+                    if result is None and attempt == attempts_before_batch:
+                        # 没有发出 POST（例如暂时缺码）不消耗空回执预算，也不丢弃候选。
+                        result_counters["captcha_unavailable"] += 1
+                        _update_runtime_snapshot(stage="waiting_captcha", attempt=attempt)
+                        pytime.sleep(0.05)
+                        continue
+
                     last_result = result
                     result_message = self._result_message(result)
     
                     if self._is_login_expired_result(result):
                         result_counters["login_expired"] += 1
+                        # 风控视角：抢场中途重登是高风险动作（新会话+立即高频提交）。
+                        # USERNOTLOGINYET 偶发可能是网关抖动/并发会话竞争，先用轻量
+                        # probe 确认登录态真的失效，再走重登；probe 通过则跳过重登
+                        # 直接继续提交，减少不必要的重登暴露。
+                        try:
+                            _sess = rt.manager.get(user_key, validate=False)
+                            _probe_ok = bool(
+                                _sess is not None and _sess.probe_booking_app_login()
+                            )
+                        except Exception:
+                            _probe_ok = False
+                        if _probe_ok:
+                            logger.info(
+                                "🟡收到未登录响应但 probe 校验登录态仍有效"
+                                "（疑似网关抖动），跳过重登继续提交："
+                                f"job_id={booking_job_id}, user={user_key}"
+                            )
+                            result_counters["login_expired_false_positive"] = (
+                                result_counters.get("login_expired_false_positive", 0) + 1
+                            )
+                            import time as _time
+                            _time.sleep(_next_submit_retry_wait(_server_now()))
+                            continue
                         self._clear_booking_app_jump_ready(user_key)
                         if relogin_done:
                             final = {
@@ -5248,6 +7064,7 @@ class LegacyBookingBridge:
                                 force_relogin=True,
                                 force_jump=True,
                                 max_mfa_wait_seconds=relogin_mfa_cap,
+                                fast_auth=True,
                             )
                             rt.manager.clear_captcha_pool(user_key, reset_stats=True)
     
@@ -5295,17 +7112,20 @@ class LegacyBookingBridge:
                     if self._is_before_booking_window_result(result):
                         result_counters["before_open_rejected"] += 1
                         now_for_wait = _server_now()
-                        seconds_to_open = (open_dt - now_for_wait).total_seconds()
-                        if _is_aggressive_timeout_window(now_for_wait):
-                            wait_seconds = random.uniform(0.03, 0.05)
-                        elif seconds_to_open > 0.25:
-                            target_margin = max(0.15, early_submit_seconds * 0.35)
-                            wait_seconds = min(
-                                max(seconds_to_open - target_margin, 0.08),
-                                0.35,
+                        # 用校准后的开窗时刻计算剩余等待（提前被拒本身也是
+                        # 一次"学校时钟还没到"的真实反馈，与校准互为印证）
+                        seconds_to_open = (school_open_dt - now_for_wait).total_seconds()
+                        if seconds_to_open > 0:
+                            # 学校明确返回未开窗时，按“越近越密”的梯度等待；
+                            # 不再一次性睡到开窗，也不会在 4 秒空窗内高频连发。
+                            wait_seconds = _before_open_retry_wait(seconds_to_open)
+                            logger.info(
+                                f"⏭️提前提交再次被拒，直接等待开窗（减少无效请求）："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"seconds_to_open={seconds_to_open:.2f}s"
                             )
                         else:
-                            wait_seconds = 0.06
+                            wait_seconds = _after_open_retry_wait(-seconds_to_open)
                         _update_runtime_snapshot(
                             stage="waiting_exact_open_after_early_reject",
                             attempt=attempt,
@@ -5320,7 +7140,12 @@ class LegacyBookingBridge:
     
                     if self._is_occupied_result(result) and not specified_field:
                         result_counters["occupied"] += 1
-                        excluded_stock_ids.add(stock_id)
+                        # 2026-10-30 修复：只排除"这个场地的这个池"，
+                        # 不能只记 stock_id —— 同一时段多个场地共享一个
+                        # stock_id（实测 19:01 的场地1/2/3 都是 475591），
+                        # 只记 stock_id 会把另外两个场地一起排除，
+                        # 造成"候选场次已全部尝试完毕"的误判。
+                        excluded_stock_ids.add(self._field_exclusion_key(target_field, stock_id))
                         candidate_fields.pop(0)
                         _update_runtime_snapshot(
                             stage="switching_candidate",
@@ -5332,6 +7157,28 @@ class LegacyBookingBridge:
     
                     if self._is_terminal_result(result):
                         status, message = self._booking_status_from_result(result)
+                        # 跨 job 协同钩子：
+                        # 1) 成功 → 取消同用户时段重叠的兄弟 job（防"同时段已订"无效请求）
+                        # 2) 当日配额超限 → 终止同用户全部进行中 job（防继续刷必败请求）
+                        try:
+                            if status == "SUCCESS":
+                                BOOKING_COORDINATOR.on_success(
+                                    user_key,
+                                    coordinator_id,
+                                    str(
+                                        selected_field_info.get("time_no")
+                                        or payload.get("time_no")
+                                        or ""
+                                    ),
+                                )
+                            elif "数量超过限制" in (message or ""):
+                                BOOKING_COORDINATOR.on_quota_exhausted(
+                                    user_key, court_id, target_day
+                                )
+                        except Exception as coord_exc:
+                            logger.warning(
+                                f"⚠️跨job协同钩子异常（不影响本任务收尾）：{coord_exc}"
+                            )
                         final = {
                             "ok": status == "SUCCESS",
                             "status": status,
@@ -5362,21 +7209,35 @@ class LegacyBookingBridge:
                         )
                         return _finish_booking(final)
     
-                    if result is None:
-                        result_counters["null_result"] += 1
-                        null_retry_count[stock_id] = null_retry_count.get(stock_id, 0) + 1
+                    if result is None or self._is_network_error_result(result):
+                        is_network_error = self._is_network_error_result(result)
+                        null_reason = "network_error" if is_network_error else "empty_response"
+                        if not is_network_error:
+                            # 只有服务器真实返回的空/无效响应才计入放弃计数；
+                            # 网络超时（ReadTimeout/ConnectTimeout）不消耗重试预算，
+                            # 避免开窗瞬间服务器拥塞超时把黄金窗口的提交机会耗尽。
+                            result_counters["null_result"] += 1
+                            _rk = self._field_exclusion_key(target_field, stock_id)
+                            null_retry_count[_rk] = null_retry_count.get(_rk, 0) + 1
+                        else:
+                            result_counters["network_error"] = (
+                                result_counters.get("network_error", 0) + 1
+                            )
                         import time as _time
 
                         # 防无脑提交：同一候选连续空结果超过上限后，不再无限打同一个场。
                         # - 未锁定场地：换下一个候选
                         # - 已锁定场地：已经过了黄金窗口（开窗后）就停止，避免反复请求触发风控
+                        # 网络超时不计入该上限（见上），但开窗后的持续超时仍受
+                        # 黄金窗口结束（open+10s）自然收尾约束，不会无限打下去。
                         if (
-                            null_retry_count[stock_id] >= MAX_NULL_RETRY
-                            and _server_now() >= open_dt
+                            not is_network_error
+                            and null_retry_count.get(_rk, 0) >= MAX_NULL_RETRY
+                            and _server_now() >= school_open_dt
                         ):
                             if not specified_field and len(candidate_fields) > 1:
                                 logger.warning(
-                                    f"⚠️同一候选连续空结果 {null_retry_count[stock_id]} 次，切换下一个候选："
+                                    f"⚠️同一候选连续空结果 {null_retry_count.get(_rk, 0)} 次，切换下一个候选："
                                     f"job_id={booking_job_id}, user={user_key}, "
                                     f"field_id={target_field.field_id}, stock_id={stock_id}"
                                 )
@@ -5390,7 +7251,7 @@ class LegacyBookingBridge:
                                 continue
                             # 锁定场地且空结果过多：进入"等待窗口结束"状态，不再提交
                             logger.warning(
-                                f"⚠️锁定场地连续空结果 {null_retry_count[stock_id]} 次，停止提交等待窗口结束："
+                                f"⚠️锁定场地连续空结果 {null_retry_count.get(_rk, 0)} 次，停止提交等待窗口结束："
                                 f"job_id={booking_job_id}, user={user_key}, "
                                 f"field_id={target_field.field_id}, stock_id={stock_id}"
                             )
@@ -5404,10 +7265,18 @@ class LegacyBookingBridge:
                             candidate_fields.clear()
                             continue
 
+                        if is_network_error:
+                            logger.warning(
+                                f"⚠️提交请求网络超时/不可达（不计入放弃计数，继续重试）："
+                                f"job_id={booking_job_id}, user={user_key}, "
+                                f"field_id={target_field.field_id}, stock_id={stock_id}, "
+                                f"detail={self._result_message(result)}"
+                            )
+
                         _update_runtime_snapshot(
                             stage="retry_current_candidate",
                             attempt=attempt,
-                            last_result_message="<none>",
+                            last_result_message=f"<{null_reason}>",
                             null_retry_count=dict(null_retry_count),
                         )
                         _time.sleep(
@@ -5416,18 +7285,19 @@ class LegacyBookingBridge:
                         continue
     
                     result_counters["unknown"] += 1
-                    unknown_retry_count[stock_id] = unknown_retry_count.get(stock_id, 0) + 1
+                    _uk = self._field_exclusion_key(target_field, stock_id)
+                    unknown_retry_count[_uk] = unknown_retry_count.get(_uk, 0) + 1
                     # 未知结果也设上限：非锁定场地超过 1 次即换候选（原逻辑）；
                     # 锁定场地超过上限后停止提交等待窗口结束，避免无脑重试触发风控。
                     if (
-                        _server_now() >= open_dt
-                        and unknown_retry_count[stock_id] > 1
+                        _server_now() >= school_open_dt
+                        and unknown_retry_count.get(_uk, 0) > 1
                     ):
                         if not specified_field:
                             candidate_fields.pop(0)
-                        elif unknown_retry_count[stock_id] >= MAX_UNKNOWN_RETRY:
+                        elif unknown_retry_count.get(_uk, 0) >= MAX_UNKNOWN_RETRY:
                             logger.warning(
-                                f"⚠️锁定场地未知结果 {unknown_retry_count[stock_id]} 次，停止提交等待窗口结束："
+                                f"⚠️锁定场地未知结果 {unknown_retry_count.get(_uk, 0)} 次，停止提交等待窗口结束："
                                 f"job_id={booking_job_id}, user={user_key}, "
                                 f"field_id={target_field.field_id}, stock_id={stock_id}"
                             )
@@ -5447,8 +7317,8 @@ class LegacyBookingBridge:
     
     
             finally:
-                # 无论循环正常结束还是抛出异常，都确保实时补码线程被停止，
-                # 避免异常路径泄漏后台线程；心跳连接一并关闭。
+                # 无论循环正常结束还是抛出异常，都确保实时补码线程被停止、
+                # 协调器注册被清理，避免异常路径泄漏后台线程/幽灵注册。
                 _stop_realtime_captcha_refill()
                 if heartbeat_db is not None:
                     try:
@@ -5556,14 +7426,106 @@ class BackgroundJobManager:
     def _booking_job_id(self, booking_job_id: int) -> str:
         return f"booking_{booking_job_id}"
 
+    def _auth_warm_job_id(self, booking_job_id: int, lead_seconds: float) -> str:
+        return f"auth_warm_{int(lead_seconds)}_{booking_job_id}"
+
     def _order_sync_job_id(self, booking_job_id: int) -> str:
         return f"order_sync_{booking_job_id}"
+
+    def _auth_warm_schedule(
+        self, row: Dict[str, Any]
+    ) -> List[Tuple[str, datetime, float]]:
+        booking_run_at = _parse_dt(row.get("booking_run_at"))
+        if not booking_run_at:
+            return []
+        tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+        if booking_run_at.tzinfo is None:
+            booking_run_at = booking_run_at.replace(tzinfo=tz)
+        open_dt = datetime.combine(booking_run_at.date(), time(8, 40, 0), tzinfo=tz)
+        leads = {
+            max(
+                1.0,
+                float(
+                    _cfg(
+                        self.config,
+                        "BOOKING_AUTH_PREWARM_LEAD_SECONDS",
+                        600.0,
+                    )
+                ),
+            ),
+            max(
+                1.0,
+                float(
+                    _cfg(
+                        self.config,
+                        "BOOKING_AUTH_CONFIRM_LEAD_SECONDS",
+                        120.0,
+                    )
+                ),
+            ),
+        }
+        return [
+            (
+                self._auth_warm_job_id(int(row["job_id"]), lead),
+                open_dt - timedelta(seconds=lead),
+                lead,
+            )
+            for lead in sorted(leads, reverse=True)
+        ]
+
+    def run_booking_auth_warm_job(
+        self, booking_job_id: int, lead_seconds: float
+    ) -> None:
+        db = self._db()
+        try:
+            row = db.get_booking_job(booking_job_id)
+            if not row:
+                return
+            status_raw = str(row.get("status_raw") or row.get("status") or "").upper()
+            if status_raw not in {"SCHEDULED", "PREPARING", "PREPARED", "PREPARE_FAILED"}:
+                return
+            payload = dict(row.get("payload") or {})
+            payload["_booking_job_id"] = int(booking_job_id)
+            db.add_job_log(
+                booking_job_id,
+                "auth_warm",
+                "INFO",
+                f"开始提前确认预约应用会话：lead={int(lead_seconds)}s",
+            )
+            self.bridge.prewarm_booking_auth(
+                payload,
+                max_mfa_wait_seconds=30.0,
+            )
+            db.add_job_log(
+                booking_job_id,
+                "auth_warm",
+                "INFO",
+                f"预约应用会话已就绪：lead={int(lead_seconds)}s",
+            )
+        except Exception as exc:
+            logger.warning(
+                f"⚠️抢场前登录预热失败 job_id={booking_job_id}, "
+                f"lead={int(lead_seconds)}s: {exc}"
+            )
+            try:
+                db.add_job_log(
+                    booking_job_id,
+                    "auth_warm",
+                    "WARNING",
+                    f"登录预热失败，抢场时继续尝试：{exc}",
+                )
+            except Exception:
+                pass
+        finally:
+            db.close()
 
     def _compute_order_sync_run_at(
         self, row: Optional[Dict[str, Any]] = None
     ) -> datetime:
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now = datetime.now(tz)
+        if (row or {}).get("status_raw") == "AWAITING_ORDER":
+            return now + timedelta(seconds=10)
         booking_dt = _parse_dt((row or {}).get("booking_run_at")) or now
         if booking_dt.tzinfo is None:
             booking_dt = booking_dt.replace(tzinfo=tz)
@@ -5582,6 +7544,8 @@ class BackgroundJobManager:
                 return
             run_at = self._compute_order_sync_run_at(row)
             if not self._scheduler_active():
+                if row.get("status_raw") == "AWAITING_ORDER":
+                    return  # Leader recovers pending confirmations from the database.
                 delay = max((run_at - datetime.now(run_at.tzinfo)).total_seconds(), 5.0)
                 timer = threading.Timer(delay, self.run_order_sync_job, args=[booking_job_id])
                 timer.daemon = True
@@ -5622,7 +7586,7 @@ class BackgroundJobManager:
             payload = row.get("payload") or {}
             db.add_job_log(
                 booking_job_id,
-                "order_sync",
+                "order_check_start" if row.get("status_raw") == "AWAITING_ORDER" else "order_sync",
                 "INFO",
                 "开始同步 showorderlist 订单记录",
                 {"user_key": user_key},
@@ -5631,6 +7595,10 @@ class BackgroundJobManager:
                 user_key=user_key,
                 force_relogin=bool(payload.get("force_relogin")),
             )
+            if not result.get("ok"):
+                raise RuntimeError(str(result.get("message") or "订单同步未完成"))
+            if row.get("status_raw") == "AWAITING_ORDER":
+                db.add_job_log(booking_job_id, "order_check_done", "INFO", "本人订单核对完成")
             db.add_job_log(
                 booking_job_id,
                 "order_sync",
@@ -5667,21 +7635,48 @@ class BackgroundJobManager:
                 1, int(_cfg(self.config, "BOOKING_RESCHEDULE_LATE_GRACE_SECONDS", 60))
             )
             late_before = now_local - timedelta(seconds=late_grace_seconds)
+            # Recover read-only confirmations after restart, including delayed upstream orders.
+            for pending in db._fetchall(
+                """SELECT j.job_id, j.last_booking_at,
+                          (SELECT COUNT(*) FROM booking_job_log l WHERE l.job_id=j.job_id
+                           AND l.stage IN ('order_check', 'order_check_done')) AS checks
+                   FROM booking_job j WHERE j.status='AWAITING_ORDER'""",
+            ):
+                delays = (10, 60, 600)
+                checks = int(pending["checks"])
+                finished = _parse_dt(pending["last_booking_at"])
+                if not finished:
+                    continue
+                job_id = int(pending["job_id"])
+                sync_id = self._order_sync_job_id(job_id)
+                if checks >= len(delays) or now_local >= finished + timedelta(minutes=30):
+                    message = "自动订单核对已结束，尚未确认匹配订单；请核对官方订单，勿直接视为预约失败"
+                    if db._execute(
+                        "UPDATE booking_job SET status='ORDER_UNCONFIRMED', last_message=%s, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE job_id=%s AND status='AWAITING_ORDER'",
+                        (message, job_id),
+                    ):
+                        db.add_job_log(job_id, "order_sync", "WARNING", message)
+                    continue
+                if self.scheduler.get_job(sync_id) is None:
+                    due = max(now_local, finished + timedelta(seconds=delays[checks]))
+                    self.scheduler.add_job(self.run_order_sync_job, trigger="date", run_date=due.replace(tzinfo=tz),
+                                           args=[job_id], id=sync_id, replace_existing=True)
             for row in db.list_pending_jobs_for_reschedule():
                 booking_job_id = int(row["job_id"])
                 status_raw = str(row.get("status") or "").upper()
                 if status_raw == "BOOKING":
                     continue
                 booking_run_at = _parse_dt(row.get("booking_run_at"))
-                if booking_run_at and booking_run_at < late_before:
-                    missed_message = (
-                        f"任务已错过抢场启动时间超过 {late_grace_seconds} 秒，"
-                        "主调度器不再反复补挂；如需再次执行请重新创建任务"
+                open_day = _parse_date_safe(row.get("open_day"))
+                window_closed = (now_local > datetime.combine(open_day, time(8, 40, 10))
+                                 if open_day else booking_run_at and booking_run_at < late_before)
+                if window_closed:
+                    db._execute(
+                        "UPDATE booking_job SET status='FAILED', last_message=%s, updated_at=CURRENT_TIMESTAMP "
+                        "WHERE job_id=%s AND status=%s",
+                        ("任务已错过有效抢场窗口", booking_job_id, status_raw),
                     )
-                    if str(row.get("last_message") or "") != missed_message:
-                        db.update_booking_job_status(
-                            booking_job_id, status_raw, missed_message
-                        )
                     continue
                 booking_missing = (
                     self.scheduler.get_job(self._booking_job_id(booking_job_id))
@@ -5691,13 +7686,19 @@ class BackgroundJobManager:
                     self.scheduler.get_job(self._prepare_job_id(booking_job_id))
                     is None
                 )
+                now_with_tz = datetime.now(tz)
+                auth_warm_missing = any(
+                    warm_run_at > now_with_tz
+                    and self.scheduler.get_job(warm_job_id) is None
+                    for warm_job_id, warm_run_at, _ in self._auth_warm_schedule(row)
+                )
                 skip_prepare = should_skip_prepare(
                     row.get("prepare_run_at"), row.get("booking_run_at")
                 )
                 should_prepare = status_raw in {"SCHEDULED", "PREPARING"}
                 if booking_missing or (
                     prepare_missing and should_prepare and not skip_prepare
-                ):
+                ) or auth_warm_missing:
                     self.schedule_booking_pair(booking_job_id, row=row, quiet=True)
                     db.add_job_log(
                         booking_job_id,
@@ -5706,6 +7707,7 @@ class BackgroundJobManager:
                         "主调度器已自动扫描接管任务："
                         f"booking_missing={booking_missing}, "
                         f"prepare_missing={prepare_missing}, "
+                        f"auth_warm_missing={auth_warm_missing}, "
                         f"skip_prepare={skip_prepare}",
                     )
         finally:
@@ -5790,6 +7792,20 @@ class BackgroundJobManager:
                 executor=booking_executor,
             )
 
+            tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+            now = datetime.now(tz)
+            for warm_job_id, warm_run_at, warm_lead in self._auth_warm_schedule(row):
+                if warm_run_at <= now:
+                    continue
+                self.scheduler.add_job(
+                    self.run_booking_auth_warm_job,
+                    trigger="date",
+                    run_date=warm_run_at,
+                    args=[booking_job_id, warm_lead],
+                    id=warm_job_id,
+                    replace_existing=True,
+                )
+
             if quiet:
                 return
 
@@ -5819,7 +7835,7 @@ class BackgroundJobManager:
 
             status_raw = str(row.get("status_raw") or row.get("status") or "").upper()
 
-            if status_raw in ["SUCCESS", "FINISHED", "FAILED", "CANCELLED"]:
+            if status_raw in ["BOOKING", "AWAITING_ORDER", "ORDER_UNCONFIRMED", "SUCCESS", "FINISHED", "FAILED", "CANCELLED"]:
                 raise ValueError(f"任务当前状态为 {status_raw}，不能立即执行")
 
             tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
@@ -5932,9 +7948,12 @@ class BackgroundJobManager:
             if not row:
                 return
             payload = row.get("payload") or {}
-            db.update_booking_job_status(
-                booking_job_id, "PREPARING", "开始校验数据库缓存场次"
-            )
+            if not db._execute(
+                "UPDATE booking_job SET status='PREPARING', last_message=%s "
+                "WHERE job_id=%s AND status IN ('SCHEDULED', 'PREPARING')",
+                ("开始校验数据库缓存场次", booking_job_id),
+            ) and status_raw != "PREPARING":
+                return
             db.add_job_log(
                 booking_job_id,
                 "prepare",
@@ -5986,6 +8005,7 @@ class BackgroundJobManager:
     def run_booking_job(self, booking_job_id: int, immediate: bool = False) -> None:
         db = self._db()
         row: Optional[Dict[str, Any]] = None
+        claimed = False
         try:
             row = db.get_booking_job(booking_job_id)
             if not row:
@@ -6017,13 +8037,26 @@ class BackgroundJobManager:
 
             result = self.bridge.book_payload(payload, immediate=immediate)
             status = str(result.get("status") or "FAILED")
-            message = str(result.get("message") or "抢场结束")
-            db.mark_booking_run(booking_job_id, status, message)
+            outcome = describe_booking_outcome(result)
+            message = outcome["message"]
+            result = dict(result, message=message, outcome_code=outcome["code"])
+            if status == "AWAITING_ORDER":
+                # Write the state and the exact attempted slot together; log storage is optional.
+                stored_payload = dict(row["payload"], _submitted_field=result["selected_field"])
+                db._execute(
+                    "UPDATE booking_job SET status=%s, last_message=%s, payload_json=%s, "
+                    "last_booking_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE job_id=%s AND status='BOOKING'",
+                    (status, message, json.dumps(stored_payload, ensure_ascii=False), booking_job_id),
+                )
+                row["status_raw"] = status
+            else:
+                db.mark_booking_run(booking_job_id, status, message)
             try:
                 db.record_booking_slot_profile_outcome(
                     venue_id=int(payload["court_id"]),
                     target_day=str(payload["target_day"]),
-                    time_no=str(payload["time_no"]),
+                    time_no=str((result.get("selected_field") or {}).get("time_no") or payload["time_no"]),
                     status=status,
                     message=message,
                     attempt_counters=result.get("attempt_counters") or {},
@@ -6048,19 +8081,23 @@ class BackgroundJobManager:
             level = (
                 "INFO"
                 if status == "SUCCESS"
-                else ("WARNING" if status == "FINISHED" else "ERROR")
+                else ("WARNING" if status in {"FINISHED", "AWAITING_ORDER"} else "ERROR")
             )
-            db.add_job_log(booking_job_id, "booking", level, message, result)
+            try:
+                db.add_job_log(booking_job_id, "booking", level, message, result)
+            except Exception:
+                logger.exception(f"预约结果已保存，明细日志写入失败 job_id={booking_job_id}")
         except Exception as exc:
             logger.exception(f"抢场任务执行失败 job_id={booking_job_id}: {exc}")
             try:
-                db.mark_booking_run(booking_job_id, "FAILED", str(exc))
+                if claimed:
+                    db.mark_booking_run(booking_job_id, "FAILED", str(exc))
                 db.add_job_log(booking_job_id, "booking", "ERROR", str(exc))
             except Exception:
                 pass
         finally:
             try:
-                if row:
+                if row and claimed:
                     self.schedule_order_sync_after_booking(booking_job_id, row=row)
             except Exception as exc:
                 logger.exception(f"调度订单同步失败 job_id={booking_job_id}: {exc}")

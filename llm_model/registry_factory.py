@@ -297,13 +297,13 @@ def build_registry_for_context(ctx: AIRequestContext) -> ToolRegistry:
     )
     registry.register(
         name="run_booking_task_now",
-        description="启动一条任务的立即模拟抢场。系统会立刻开始正式链路测试：预热登录态、预取验证码、等待模拟开放时间后提交真实预约请求。普通用户只能操作自己的任务；管理员可以操作任意用户任务。",
+        description="启动一条任务的立即模拟抢场。系统会立刻开始正式链路测试：预热登录态、预取验证码、等待模拟开放时间后提交真实预约请求。⚠️ 仅管理员可用：提交的是真实请求，频繁使用可能触发学校风控（已有账号因此被封号），请仅在排查问题时使用并优先用测试场馆(venue_id=161)验证。",
         parameters=_basic_object_schema(
             {"job_id": {"type": "integer", "description": "任务 ID。"}},
             required=["job_id"],
         ),
         handler=tool_run_booking_task_now,
-        roles=("user", "admin"),
+        roles=("admin",),
         read_only=False,
     )
     registry.register(

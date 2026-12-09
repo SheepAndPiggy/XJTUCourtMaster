@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """深度解析学校接口返回结构，用于优化抢场流程。
 
-用正常账号 3125332052 走只读链路（建立会话 → 获取真实场馆101场次 → 获取验证码），
+用 XJTU_TEST_USERNAME 指定的测试账号走读取链路（建立会话 → 获取场馆101场次 → 获取验证码），
 捕获并打印每个接口的完整返回结构，重点分析：
 - findOkArea 场次返回（remain/stock_status 等可优化字段）
 - /gen 验证码返回（滑块参数）
@@ -20,6 +20,7 @@ def load_dotenv_file(path):
         if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")): v=v[1:-1]
         os.environ.setdefault(k, v)
 load_dotenv_file("/opt/XJTUCourtMaster/.env")
+test_username = os.environ["XJTU_TEST_USERNAME"]
 
 from services import LegacyRuntime, LegacyBookingBridge
 from app.config.sys_config import Urls
@@ -29,7 +30,7 @@ config = {
     "DB_USER": os.environ["DB_USER"], "DB_PASSWORD": os.environ["DB_PASSWORD"],
     "DB_NAME": os.environ["DB_NAME"],
 }
-U = "3125332052"
+U = test_username
 
 bridge = LegacyBookingBridge("/opt/XJTUCourtMaster", config)
 

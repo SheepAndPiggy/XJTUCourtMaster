@@ -77,11 +77,32 @@ class DatabaseSessionStore:
             if row.get("tool_calls_json"):
                 try:
                     parsed = json.loads(row["tool_calls_json"])
-                    # 只保留"非空数组"的 tool_calls：
+                    # 只保留"非空数组"且结构合法的 tool_calls：
                     # - 解析失败或非法结构 → 不设该字段（避免发空数组导致 API 400）
                     # - 空数组 [] → 也不设该字段（DeepSeek 拒绝 messages[].tool_calls 为空数组）
+                    # - arguments 不是合法 JSON 字符串 / id 为空 → 丢弃该条 tool_call，
+                    #   否则回放时 DeepSeek 会拒绝整段消息历史（Invalid tool_calls）。
                     if isinstance(parsed, list) and parsed:
-                        msg["tool_calls"] = parsed
+                        valid_calls: List[Dict[str, Any]] = []
+                        for call in parsed:
+                            if not isinstance(call, dict):
+                                continue
+                            fn = call.get("function") or {}
+                            if not isinstance(fn, dict):
+                                continue
+                            args = fn.get("arguments") or ""
+                            if not isinstance(args, str):
+                                continue
+                            try:
+                                json.loads(args)
+                            except Exception:
+                                continue
+                            call_id = str(call.get("id") or "")
+                            if not call_id:
+                                continue
+                            valid_calls.append(call)
+                        if valid_calls:
+                            msg["tool_calls"] = valid_calls
                 except Exception:
                     pass
             result.append(msg)
