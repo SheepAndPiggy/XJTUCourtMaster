@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from unittest.mock import Mock, patch
 
 from app.data.data import BookingResult
-from app.service.crawler import CaptchaBundle, UserSessionManager
+from app.service.crawler import CaptchaBundle, UserSession, UserSessionManager
 from services import LegacyBookingBridge, UserBookingCoordinator
 from test_booking_candidates import DAY, TIME_NO, FakeRuntime, _raw_field
 
@@ -85,6 +85,9 @@ class BookingSubmissionTests(unittest.TestCase):
         runtime.field_store = Mock()
         runtime.field_store.load_all_raw.return_value = [_raw_field(1, 11)]
         runtime.manager = Mock()
+        base_session = UserSession()
+        self.addCleanup(base_session.close)
+        runtime.manager.get.return_value = base_session
         runtime.manager.get_captcha_pool_snapshot.return_value = {'pool_size': 10}
         bundles = [None] * missing + [Mock(fetched_at=datetime.now(timezone.utc))]
         runtime.manager.acquire_captcha_bundle.side_effect = bundles
@@ -131,6 +134,9 @@ class BookingSubmissionTests(unittest.TestCase):
                 return clock[0].astimezone(zone) if zone else clock[0].replace(tzinfo=None)
         runtime = FakeRuntime()
         runtime.manager = Mock()
+        base_session = UserSession()
+        self.addCleanup(base_session.close)
+        runtime.manager.get.return_value = base_session
         runtime.manager.get_captcha_pool_snapshot.return_value = {'pool_size': 10}
         runtime.manager.fill_captcha_pool.return_value = {'pool_size': 10}
         runtime.manager.acquire_captcha_bundle.side_effect = lambda *a, **k: Mock(

@@ -82,6 +82,8 @@ from app.service.crawler import (  # noqa: F401
     UserSessionManager,  # type: ignore  # noqa: E402
 )
 
+from app.service.booking_runtime import BookingLaneSessions, BookingTiming
+
 logger = logger_set_up(__name__)
 
 IMAGE_PREFIX = "http://202.117.17.144:8080/web/upload/image"
@@ -6036,88 +6038,28 @@ class LegacyBookingBridge:
                 )
                 return final
 
-            # 本机已由 chrony/NTP 校准。学校 Date 头只到整秒，且 11 月实测
-            # 估计值在 +3.25s 到 -2.97s 之间漂移，会直接把发车时刻带偏。
-            # 11-04 最后一次提前拒绝发生在本机 08:39:56.160，11-09 为 56.185，
-            # 因此把实际可提交点固定在本机 08:39:56.15 附近。
+            # 提前发送点只是本机调度参数，不是学校已开放或学校时钟已校准的证据。
+            # 重试阶段始终以名义开放时刻判定；保留现有首次发送提前量。
             time_sep = 0.0
-            time_sync_ok = True
+            time_sync_ok = None
             school_clock_offset = None
-            calibration_precision = None
             local_open_bias_seconds = max(
                 0.0,
-                float(
-                    _cfg(
-                        self.config,
-                        "BOOKING_LOCAL_OPEN_BIAS_SECONDS",
-                        3.85,
-                    )
-                ),
+                float(_cfg(self.config, "BOOKING_LOCAL_OPEN_BIAS_SECONDS", 3.85)),
             )
-            school_open_dt = compute_local_effective_open(
-                open_dt,
-                local_open_bias_seconds,
-            )
-            open_dt_effective = school_open_dt
-            logger.info(
-                "⏱️使用 NTP 校准的本机开窗时刻："
-                f"job_id={booking_job_id}, user={user_key}, "
-                f"local_open_bias={local_open_bias_seconds:.3f}s, "
-                f"open_dt_effective={open_dt_effective.isoformat()}, "
-                "school_date_header=diagnostic_only"
+            nominal_open_dt = open_dt
+            early_send_reference = compute_local_effective_open(
+                nominal_open_dt, local_open_bias_seconds,
             )
 
             def _server_now() -> datetime:
                 return datetime.now(tz)
 
             def _pay_timeout_for(now_dt: datetime) -> Tuple[Tuple[float, float], str]:
-                # 用校准后的开窗时刻：拥塞发生在学校时钟的开窗瞬间
-                open_delta = (now_dt - school_open_dt).total_seconds()
-                # 真实开窗前后都保留宽带超时，避免把已经受理的请求掐断。
-                if -3.0 <= open_delta <= 10.0:
-                    return (1.0, 2.0), "congestion_connect_1_0_read_2_0"
-                if -5.0 <= open_delta < -3.0:
-                    return (1.0, 1.0), "steady_1_0"
-                return (1.0, 1.0), "tail_1_0"
-
-            def _is_aggressive_timeout_window(now_dt: datetime) -> bool:
-                open_delta = (now_dt - school_open_dt).total_seconds()
-                return -3.0 <= open_delta <= 3.0
-
-            def _before_open_retry_wait(seconds_to_open: float) -> float:
-                # 学校已明确返回未开窗；仍按距离递减等待，靠近开窗逐步加密，
-                # 但每个阶段都短于开窗后的等待，保证“开窗前更密”。
-                if seconds_to_open > 3.0:
-                    return random.uniform(0.60, 0.80)
-                if seconds_to_open > 2.0:
-                    return random.uniform(0.35, 0.45)
-                if seconds_to_open > 1.0:
-                    return random.uniform(0.20, 0.28)
-                if seconds_to_open > 0.5:
-                    return random.uniform(0.10, 0.15)
-                return random.uniform(0.05, 0.07)
-
-            def _after_open_retry_wait(seconds_after_open: float) -> float:
-                # 开窗后的节奏整体慢于开窗前，避免把“未开窗反馈”变成连发。
-                if seconds_after_open < 0.5:
-                    return random.uniform(0.10, 0.15)
-                if seconds_after_open < 2.0:
-                    return random.uniform(0.20, 0.30)
-                if seconds_after_open < 4.0:
-                    return random.uniform(0.40, 0.60)
-                return random.uniform(0.90, 1.30)
-
-            # 指数退避轮次计数：开窗后第 1/2/3/4... 轮重试间隔
-            # 0.2/0.4/0.8/1.6s（带 ±30% 抖动）。黄金第一轮不变，
-            # 之后请求数从原 30-50ms 连发的 20+ 次降到约 6-8 次，
-            # 总请求量降 70% 且呈"快速人工重试"节奏而非脚本齐发。
-            nonlocal_counter = {"retry_round": 0}
+                return timing.pay_timeout(now_dt)
 
             def _next_submit_retry_wait(now_dt: datetime) -> float:
-                seconds_to_open = (school_open_dt - now_dt).total_seconds()
-                if seconds_to_open > 0:
-                    return _before_open_retry_wait(seconds_to_open)
-                return _after_open_retry_wait(-seconds_to_open)
+                return timing.retry_wait(now_dt, uniform=random.uniform)
 
             def _update_runtime_snapshot(**extra: Any) -> None:
                 snapshot = {
@@ -6131,7 +6073,9 @@ class LegacyBookingBridge:
                     "parallel_submitters": parallel_submitters,
                     "slot_source_mode": "database_cache_only_during_booking",
                     "network_slot_refresh_during_booking": False,
-                    "time_control_source": "local_clock",
+                    "time_control_source": "local_nominal_schedule",
+                    "nominal_open_at": nominal_open_dt.isoformat(),
+                    "school_clock_measured": False,
                     "time_sep": time_sep,
                     "time_sync_ok": time_sync_ok,
                     "school_clock_offset_ms": (
@@ -6195,14 +6139,21 @@ class LegacyBookingBridge:
                 max(0.0, float(strategy_profile.prefetch_lead_seconds)),
                 early_submit_seconds,
             )
-            # 提交窗口/验证码预取全部基于校准后的开窗时刻：
-            # 目标是首批请求落在理论学校开窗前 4 秒；若被拒，会等待到开窗前 0.1s。
-            submit_start_dt = open_dt_effective - timedelta(
-                seconds=effective_submit_lead_seconds
+            timing = BookingTiming(
+                nominal_open=nominal_open_dt,
+                send_lead_seconds=local_open_bias_seconds + effective_submit_lead_seconds,
             )
-            captcha_prefill_dt = (
-                open_dt_effective
-                - timedelta(seconds=captcha_prefill_lead_seconds)
+            submit_start_dt = timing.submit_at
+            captcha_prefill_dt = early_send_reference - timedelta(
+                seconds=captcha_prefill_lead_seconds
+            )
+            logger.info(
+                "⏱️预约调度时间基准："
+                f"job_id={booking_job_id}, user={user_key}, "
+                f"nominal_open={nominal_open_dt.isoformat()}, "
+                f"submit_start={submit_start_dt.isoformat()}, "
+                f"send_lead_seconds={timing.send_lead_seconds:.3f}, "
+                "school_clock_measured=False"
             )
             captcha_pool_multiplier = parallel_submitters
             captcha_submit_reserve_per_lane = max(
@@ -6262,6 +6213,7 @@ class LegacyBookingBridge:
             captcha_refill_stop_event = threading.Event()
             captcha_refill_threads: List[threading.Thread] = []
             captcha_refill_start_lock = threading.Lock()
+            lane_sessions = BookingLaneSessions(parallel_submitters)
 
             candidate_fields = self._load_target_fields_from_db(
                 rt, payload, excluded_stock_ids=excluded_stock_ids, execution=True
@@ -6543,6 +6495,23 @@ class LegacyBookingBridge:
                     )
 
             try:
+                try:
+                    lane_sessions.rebuild(rt.manager.get(user_key, validate=False))
+                except Exception:
+                    logger.exception(
+                        f"预约提交连接初始化失败：job_id={booking_job_id}, user={user_key}"
+                    )
+                    final = {
+                        "ok": False, "status": "FAILED",
+                        "message": "预约提交连接初始化失败，未发送预约请求",
+                        "result": None, "attempts": 0, "time_sep": time_sep,
+                        "immediate": immediate, "strategy_profile": strategy_profile.to_dict(),
+                        "attempt_counters": dict(result_counters),
+                        "captcha_pool": rt.manager.get_captcha_pool_snapshot(user_key),
+                    }
+                    _update_runtime_snapshot(active=False, stage="failed", status="FAILED",
+                                             message=final["message"])
+                    return _finish_booking(final)
                 while True:
                     now_dt = _server_now()
                     _booking_heartbeat()
@@ -6808,7 +6777,7 @@ class LegacyBookingBridge:
                                     f"planned={submit_start_dt.isoformat()}, "
                                     f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
                                     f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                                    f"open_delta_school={(submit_now_dt - school_open_dt).total_seconds():.3f}, "
+                                    f"open_delta_nominal={(submit_now_dt - nominal_open_dt).total_seconds():.3f}, "
                                     f"captcha_age={captcha_age_seconds:.3f}s, "
                                     f"pool_after_acquire={pool_after_size}, "
                                     f"parallel_submitters={parallel_submitters}, lane={lane_id}, "
@@ -6841,7 +6810,7 @@ class LegacyBookingBridge:
                             f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
                             f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
                             f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                            f"open_delta_school={(submit_now_dt - school_open_dt).total_seconds():.3f}, "
+                            f"open_delta_nominal={(submit_now_dt - nominal_open_dt).total_seconds():.3f}, "
                             f"field_id={target_field.field_id}, stock_id={stock_id}, "
                             f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
                             f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}, "
@@ -6859,20 +6828,9 @@ class LegacyBookingBridge:
                             "captcha_source=prefetched, slot_source=database_cache"
                         )
     
-                        session_override = None
-                        if parallel_submitters > 1:
-                            try:
-                                base_session = rt.manager.get(user_key, validate=False)
-                                if base_session is not None:
-                                    session_override = base_session.__class__.from_state(
-                                        base_session.export_state()
-                                    )
-                            except Exception as exc:
-                                logger.warning(
-                                    "⚠️并发提交克隆会话失败，将回退使用当前会话："
-                                    f"job_id={booking_job_id}, user={user_key}, lane={lane_id}, error={exc}"
-                                )
-    
+                        # 每条 lane 独占一个会话，跨轮复用其 HTTPAdapter/连接池。
+                        session_override = lane_sessions.get(lane_id)
+
                         if submit_stop_event.is_set() or coordinator_stop.is_set():
                             rt.manager.release_captcha_bundle(user_key, bundle)
                             return
@@ -6991,6 +6949,9 @@ class LegacyBookingBridge:
                         except Exception:
                             _probe_ok = False
                         if _probe_ok:
+                            # Base auth is valid but a lane may carry stale response cookies.
+                            # Rebuild isolated sessions only on this recovery path.
+                            lane_sessions.rebuild(_sess)
                             logger.info(
                                 "🟡收到未登录响应但 probe 校验登录态仍有效"
                                 "（疑似网关抖动），跳过重登继续提交："
@@ -7041,6 +7002,7 @@ class LegacyBookingBridge:
     
                         try:
                             _stop_realtime_captcha_refill()
+                            lane_sessions.close()
                             # 抢场中途重登：已经进入 8:40 窗口，验证码等待绝不能再拖满 180 秒。
                             # 最多容忍到抢场结束时刻（open+10s），否则直接快速失败，
                             # 避免"重登等验证码"把整个收尾阶段卡死。
@@ -7067,7 +7029,8 @@ class LegacyBookingBridge:
                                 fast_auth=True,
                             )
                             rt.manager.clear_captcha_pool(user_key, reset_stats=True)
-    
+                            lane_sessions.rebuild(rt.manager.get(user_key, validate=False))
+
                             _update_runtime_snapshot(
                                 stage="relogin_done",
                                 attempt=attempt,
@@ -7112,20 +7075,9 @@ class LegacyBookingBridge:
                     if self._is_before_booking_window_result(result):
                         result_counters["before_open_rejected"] += 1
                         now_for_wait = _server_now()
-                        # 用校准后的开窗时刻计算剩余等待（提前被拒本身也是
-                        # 一次"学校时钟还没到"的真实反馈，与校准互为印证）
-                        seconds_to_open = (school_open_dt - now_for_wait).total_seconds()
-                        if seconds_to_open > 0:
-                            # 学校明确返回未开窗时，按“越近越密”的梯度等待；
-                            # 不再一次性睡到开窗，也不会在 4 秒空窗内高频连发。
-                            wait_seconds = _before_open_retry_wait(seconds_to_open)
-                            logger.info(
-                                f"⏭️提前提交再次被拒，直接等待开窗（减少无效请求）："
-                                f"job_id={booking_job_id}, user={user_key}, "
-                                f"seconds_to_open={seconds_to_open:.2f}s"
-                            )
-                        else:
-                            wait_seconds = _after_open_retry_wait(-seconds_to_open)
+                        # 学校明确拒绝提前提交时，按名义开放点而不是提前发送点退避。
+                        seconds_to_open = (nominal_open_dt - now_for_wait).total_seconds()
+                        wait_seconds = _next_submit_retry_wait(now_for_wait)
                         _update_runtime_snapshot(
                             stage="waiting_exact_open_after_early_reject",
                             attempt=attempt,
@@ -7233,7 +7185,7 @@ class LegacyBookingBridge:
                         if (
                             not is_network_error
                             and null_retry_count.get(_rk, 0) >= MAX_NULL_RETRY
-                            and _server_now() >= school_open_dt
+                            and _server_now() >= nominal_open_dt
                         ):
                             if not specified_field and len(candidate_fields) > 1:
                                 logger.warning(
@@ -7290,7 +7242,7 @@ class LegacyBookingBridge:
                     # 未知结果也设上限：非锁定场地超过 1 次即换候选（原逻辑）；
                     # 锁定场地超过上限后停止提交等待窗口结束，避免无脑重试触发风控。
                     if (
-                        _server_now() >= school_open_dt
+                        _server_now() >= nominal_open_dt
                         and unknown_retry_count.get(_uk, 0) > 1
                     ):
                         if not specified_field:
@@ -7320,6 +7272,7 @@ class LegacyBookingBridge:
                 # 无论循环正常结束还是抛出异常，都确保实时补码线程被停止、
                 # 协调器注册被清理，避免异常路径泄漏后台线程/幽灵注册。
                 _stop_realtime_captcha_refill()
+                lane_sessions.close()
                 if heartbeat_db is not None:
                     try:
                         heartbeat_db.close()

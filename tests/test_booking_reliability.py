@@ -160,6 +160,9 @@ class BookingReliability(unittest.TestCase):
         })
         runtime = FakeRuntime()
         runtime.manager = Mock()
+        base_session = UserSession()
+        self.addCleanup(base_session.close)
+        runtime.manager.get.return_value = base_session
         runtime.manager.get_captcha_pool_snapshot.return_value = {'pool_size': 10}
         runtime.manager.acquire_captcha_bundle.return_value = Mock(fetched_at=datetime.now(timezone.utc))
         runtime.manager.pay_field.return_value = BookingResult.from_dict(

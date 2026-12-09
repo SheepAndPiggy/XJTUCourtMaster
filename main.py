@@ -43,6 +43,7 @@ except Exception:
 
 from app.config.env import build_app_config
 from app.service.admin_message_sanitizer import sanitize_admin_message_html
+from app.service.booking_recommendations import get_venue_recommendations, normalize_time_no
 from app.service.crawler import MFARequiredError, UserSession
 from app.service.utils import gen_device_id
 from llm_model.config import DeepSeekConfig
@@ -2006,6 +2007,16 @@ def create_app() -> Flask:
             # 不管成功失败，都重新从数据库读一次矩阵
             # 成功的话会显示新数据；失败的话仍显示数据库已有缓存
             matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
+
+        # Read-only global history; recommendation failures must not block booking.
+        recommendations = get_venue_recommendations(g.db, venue_id)
+        # Keep booking labels untouched, while matching canonical history keys.
+        slots = dict(recommendations.get("slots", {}))
+        for label in matrix.get("time_labels", []):
+            canonical = normalize_time_no(label)
+            if canonical in slots:
+                slots[label] = slots[canonical]
+        matrix["recommendations"] = {**recommendations, "slots": slots}
 
         available_days = get_distinct_days_for_venue(g.db, venue_id)
         if (

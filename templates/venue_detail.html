@@ -1,6 +1,8 @@
 {% extends "layout.html" %}
 {% block title %}{{ venue.name }}{% endblock %}
 {% block content %}
+{% set recommendation_data = matrix.recommendations|default({}) %}
+{% set recommendation_slots = recommendation_data.get('slots', {}) %}
 <div class="detail-hero shadow-sm">
   <img src="{{ venue.cover_url }}" alt="{{ venue.name }}" class="detail-cover">
   <div class="detail-body">
@@ -65,6 +67,13 @@
 </div>
 
 {% if matrix.has_data %}
+{% if recommendation_data.get('available') %}
+<div class="recommendation-guide" aria-label="历史预约推荐说明">
+  <span class="recommendation-guide-mark" aria-hidden="true"><i class="bi bi-stars"></i></span>
+  <div><strong>历史数据，帮你多一分把握</strong><span>参考全站近 {{ recommendation_data.get('lookback_days', 90) }} 天已确认结果；微光绿色表示本场馆内相对表现较好、且订单样本充足的时段。</span></div>
+  <span class="recommendation-guide-note">按时段统计 · 不保证本次成功</span>
+</div>
+{% endif %}
 <div class="slot-selection-bar shadow-sm" aria-live="polite">
   <div>
     <div class="fw-semibold" id="slotSelectionTitle">多选候选场地</div>
@@ -101,9 +110,25 @@
     </thead>
     <tbody>
       {% for t in matrix.time_labels %}
+      {% set recommendation = recommendation_slots.get(t, {}) if recommendation_data.get('available') else {} %}
       <tr>
         <th class="sticky-col time-action-cell">
           <div class="time-label">{{ t }}</div>
+          {% if recommendation %}
+          <button type="button"
+                  class="slot-history-summary{% if recommendation.get('recommended') %} is-recommended{% endif %}"
+                  data-recommendation-time="{{ t }}"
+                  aria-describedby="slot-history-description-{{ loop.index }}"
+                  aria-label="{{ t }} 历史预约情况">
+            {% if recommendation.get('success_rate') is not none %}
+            <span class="slot-history-rate">{% if recommendation.get('recommended') %}<i class="bi bi-stars" aria-hidden="true"></i> {% endif %}{{ (recommendation.success_rate * 100)|round(0)|int }}%</span>
+            <span class="slot-history-count">{{ recommendation.get('success_count', 0) }} / {{ recommendation.get('sample_count', 0) }} · {{ recommendation.get('order_count', 0) }}单</span>
+            {% else %}
+            <span class="slot-history-count">样本积累中 <i class="bi bi-info-circle" aria-hidden="true"></i></span>
+            {% endif %}
+          </button>
+          <span class="visually-hidden" id="slot-history-description-{{ loop.index }}">{% if recommendation.get('recommended') %}推荐。{% endif %}全站近 {{ recommendation_data.get('lookback_days', 90) }} 天，该场馆此时段历史成功 {{ recommendation.get('success_count', 0) }} / {{ recommendation.get('sample_count', 0) }}，确认订单 {{ recommendation.get('order_count', 0) }}。仅作参考，不保证本次成功。</span>
+          {% endif %}
           <button type="button" class="btn btn-sm btn-outline-primary slot-queue-open" data-time="{{ t }}">
             创建候选队列
           </button>
@@ -134,12 +159,13 @@
             {% if cell %}
               {% if cell.state == 'green' %}
               <button type="button"
-                      class="slot-box pick slot-pick"
+                      class="slot-box pick slot-pick{% if recommendation.get('recommended') %} is-recommended{% endif %}"
                       data-state="none"
                       data-time="{{ t }}"
                       data-field-id="{{ cell.field_id }}"
                       data-display-name="{{ cell.display_name }}"
                       data-num="{{ cell.num }}"
+                      {% if recommendation %}data-recommendation-time="{{ t }}" aria-describedby="slot-history-description-{{ row_index + 1 }}"{% endif %}
                       aria-pressed="false">
                 <span class="slot-order" data-state="none" aria-hidden="true"></span>
                 <div class="slot-label">选择此场地</div>
@@ -218,6 +244,7 @@
     </div>
     <div class="slot-modal-body">
       <div class="slot-modal-hint" id="slotModalHint"></div>
+      <div class="slot-recommendation-insight" id="slotRecommendationInsight" hidden aria-live="polite"></div>
       <div class="slot-modal-items" id="slotModalItems"></div>
     </div>
     <div class="slot-modal-foot">
@@ -233,6 +260,8 @@
   </div>
 </div>
 
+<script type="application/json" id="slotRecommendationsData">{{ recommendation_data|tojson }}</script>
+<script src="{{ url_for('static', filename='js/booking-recommendations.js') }}"></script>
 <script>
 (function () {
   const allActiveTaskCells = {{ matrix.active_task_cells|tojson }};
@@ -544,6 +573,12 @@
 
       modalItems.append(item);
     });
+    if (window.BookingRecommendations) {
+      window.BookingRecommendations.renderModal(
+        document.getElementById("slotRecommendationInsight"),
+        modalButtons.map((button) => button.dataset.time)
+      );
+    }
   }
 
   function moveModalItem(from, to) {
