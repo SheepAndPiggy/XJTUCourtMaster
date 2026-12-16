@@ -111,6 +111,7 @@
           <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_archived_tasks' %}active{% endif %}" href="{{ url_for('admin_archived_tasks') }}">归档任务分析</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% endif %}
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'booking_lab_page' %}active{% endif %}" href="{{ url_for('booking_lab_page') }}">预约沙箱</a></li>
       </ul>
       <div class="nav-actions d-flex align-items-center gap-2 gap-xl-3 flex-nowrap ms-lg-3">
         <span class="user-pill"><i class="bi bi-person-circle me-1"></i>{{ current_user_key }}</span>

@@ -1,0 +1,78 @@
+{% extends "layout.html" %}
+{% block title %}预约沙箱{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/booking-lab.css') }}">
+<section id="bookingLab" data-compare="{{ url_for('run_booking_lab', mode='compare') }}" data-race="{{ url_for('run_booking_lab', mode='race') }}">
+  <header class="lab-intro">
+    <div>
+      <h1>预约策略沙箱</h1>
+      <p>调整发单时机、等待和重试，观察同一批对手下的结果。</p>
+    </div>
+    <span><i class="bi bi-shield-check"></i> 隔离模拟 · 不占用学校场地</span>
+  </header>
+  <div class="lab-grid">
+    <form id="labForm">
+      <div class="lab-line">
+        <h2>实验参数</h2>
+        <button class="btn btn-sm btn-outline-secondary" type="reset">恢复默认</button>
+      </div>
+      <label class="lab-preset">场景
+        <select id="labPreset" class="form-select form-select-sm">
+          <option value="normal">常规竞争</option><option value="busy">拥挤开场</option>
+          <option value="slow">慢响应和丢回执</option><option value="late">服务器晚开</option>
+          <option value="custom">自定义</option>
+        </select>
+      </label>
+      {% for group, fields in parameters.items() %}
+      <details {% if loop.first %}open{% endif %}>
+        <summary>{{ group }}</summary>
+        <div class="lab-fields">
+          {% for key,label,default,low,high in fields %}
+          <label>{{ label }}
+            <input type="number" class="form-control form-control-sm" name="{{ key }}" required
+                   value="{{ default }}" min="{{ low }}" max="{{ high }}" step="1" title="{{ low }} – {{ high }}">
+          </label>
+          {% endfor %}
+        </div>
+      </details>
+      {% endfor %}
+      <div class="lab-actions">
+        <button type="submit" data-no-loading class="btn btn-primary">批量对比</button>
+        <button type="button" class="btn btn-outline-dark" id="labRace">HTTP 实跑一局</button>
+      </div>
+      <small>参数仅用于本次实验。每天 08:38–08:40 暂停运行，为正式预约留出资源。</small>
+    </form>
+    <div class="lab-results">
+      <div id="labStatus" role="status" aria-live="polite">运行批量对比，查看三个方案在相同场景下的表现。</div>
+      <article id="labSummary" hidden>
+        <div class="lab-line"><h2>批量对比</h2><small id="labSample"></small></div>
+        <div id="labBars"></div>
+        <div class="table-responsive">
+          <table class="table align-middle text-nowrap">
+            <thead><tr><th>方案</th><th>获场率</th><th>直接确认</th><th>核单找回</th><th>待核实</th><th>最弱组</th><th>请求 / 局</th></tr></thead>
+            <tbody id="labRows"></tbody>
+          </table>
+        </div>
+        <small>获场率看模拟服务器实际分配。直接确认、找回和待核实为局数。待核实也可能已获场。</small>
+      </article>
+      <article>
+        <div class="lab-line"><h2>单局时间线</h2><small id="labRound"></small></div>
+        <p id="labVerdict">开放时刻记为 0 ms。负值代表提前，正值代表延后。</p>
+        <div id="labTimeline" tabindex="0" aria-label="模拟请求与回执"></div>
+      </article>
+      <article>
+        <h2>如何读分</h2>
+        <p>满分 100。实际获场占 50 分、最终确认占 25 分、最弱组获场率占 15 分、直接确认占 10 分。平均每局超过 1 个请求，每多 1 个扣 2 分，最多扣 10 分。</p>
+        <p>按随机种子轮流分成 5 组，取获场率最低的一组衡量稳定性。先增大轮次，再更换种子验证，避免只适合某一组网络条件。</p>
+        <details>
+          <summary>模拟边界与策略说明</summary>
+          <p>每个脚本最多占一片场地。服务端按到达顺序分配，模拟排队、连接失败、慢响应、丢回执和订单延迟。准备耗时合并登录与提交前准备，不会读取真实账号。</p>
+          <p>批量对比使用可复现的事件时钟。当前基线使用线上默认提交参数，旧版近似使用提前 3850 ms、读取超时 2000 ms 和原分段等待。并发数与场地数在同组保持一致。场景分数不能预测学校预约成功率。</p>
+          <p>HTTP 实跑在本机临时启动隔离服务器，对手独立发起请求，模拟时间按 10 倍速推进。请求到达顺序受真实线程调度影响，回执与核单延迟按模型计算。服务结束即释放库存。</p>
+        </details>
+      </article>
+    </div>
+  </div>
+</section>
+<script src="{{ url_for('static', filename='js/booking-lab.js') }}"></script>
+{% endblock %}

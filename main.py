@@ -42,6 +42,7 @@ except Exception:
     sync_playwright = None
 
 from app.config.env import build_app_config
+from app.service import booking_lab
 from app.service.admin_message_sanitizer import sanitize_admin_message_html
 from app.service.booking_recommendations import get_venue_recommendations, normalize_time_no
 from app.service.crawler import MFARequiredError, UserSession
@@ -940,6 +941,38 @@ def create_app() -> Flask:
     @app.get("/health")
     def health():
         return {"ok": True, "time": datetime.now().isoformat(timespec="seconds")}
+
+    @app.get("/booking-lab")
+    @login_required
+    def booking_lab_page():
+        return render_template("booking_lab.html", parameters=booking_lab.PARAMETERS)
+
+    @app.post("/api/booking-lab/<mode>")
+    @login_required
+    def run_booking_lab(mode):
+        if mode not in {"compare", "race"}:
+            abort(404)
+        if request.content_length is None or request.content_length > 4096:
+            return jsonify(ok=False, message="实验参数过大"), 413
+        try:
+            config = booking_lab.settings(request.get_json(silent=True))
+        except ValueError as exc:
+            return jsonify(ok=False, message=str(exc)), 400
+
+        # The booking scheduler shares this host. Keep CPU and sockets free during opening.
+        now = datetime.now(ZoneInfo(app.config["TZ_NAME"]))
+        if (now.hour, now.minute) in {(8, 38), (8, 39), (8, 40)}:
+            return jsonify(ok=False, message="正式预约时段暂停运行实验，请在 08:41 后重试。"), 503
+        if not booking_lab.RUN_SLOT.acquire(blocking=False):
+            return jsonify(ok=False, message="实验正在运行，请稍后再试。"), 429
+        try:
+            if mode == "race":
+                result = booking_lab.race(config, config["seed"], http=True)
+            else:
+                result = booking_lab.compare(config)
+            return jsonify(ok=True, result=result, config=config)
+        finally:
+            booking_lab.RUN_SLOT.release()
 
     @app.get("/guide")
     def guide():
@@ -2229,7 +2262,7 @@ def create_app() -> Flask:
         try:
             job_manager.trigger_booking_now(job_id)
             flash(
-                "任务已设置为立即模拟抢场：系统会立刻启动，但按正式抢场链路预热、等待模拟开放时间并提交。",
+                "任务已启动，将在准备后向学校提交真实预约。",
                 "success",
             )
         except Exception as e:
