@@ -33,7 +33,8 @@
       bar.append(node("span", label), meter, node("b", s.score.toFixed(1)));
       bars.append(bar);
       const row = node("tr", "");
-      for (const value of [label, (100*s.wins/c.runs).toFixed(1)+"%", s.direct, s.recovered,
+      for (const value of [label, (100*s.wins/c.runs).toFixed(1)+"%", s.reached,
+                           s.first_valid_ms ?? "—", s.direct, s.recovered,
                            s.uncertain, s.worst+"%", s.requests]) row.append(node("td",value));
       rows.append(row);
     }
@@ -41,7 +42,7 @@
   function drawRace(r, http, seed) {
     id("labRound").textContent = (http ? "HTTP 实跑" : "首局回放") + " · " + seed;
     id("labVerdict").textContent = (r.won ? "服务端已分配" : "服务端未分配") +
-      " · " + verdicts[r.status] + " · 本方 " + r.attempts + " 次请求 · 开放参考点 0 ms";
+      " · " + verdicts[r.status] + " · 本方 " + r.attempts + " 次请求 · 实际开放 " + r.open_ms + " ms";
     const list = id("labTimeline");
     list.replaceChildren();
     for (const item of r.trace) {

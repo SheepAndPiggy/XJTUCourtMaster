@@ -7,7 +7,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from itertools import count
 from random import Random
-from statistics import mean
+from statistics import mean, median
 from threading import BoundedSemaphore, Thread
 from time import monotonic, sleep
 
@@ -22,6 +22,7 @@ PARAMETERS = {
         ("lead_ms", "首发提前量 · ms", LIVE_POLICY.lead_ms, 0, 4000),
         ("warm_ms", "准备提前量 · ms", 12000, 0, 60000),
         ("lanes", "每轮并发数", 1, 1, 3),
+        ("early_gap_ms", "未开放后间隔 · ms（0 自动）", 0, 0, 2000),
         ("max_rounds", "最多轮数", LIVE_POLICY.max_rounds, 1, 12),
         ("retry_ms", "重试基准 · ms", LIVE_POLICY.retry_ms, 30, 1500),
         ("connect_ms", "连接超时 · ms", LIVE_POLICY.connect_ms, 100, 3000),
@@ -34,7 +35,8 @@ PARAMETERS = {
         ("courts", "顺序候选场地数", 3, 1, 8),
         ("rival_ms", "对手首发偏移 · ms", 0, -500, 1000),
         ("spread_ms", "对手时间波动 ± ms", 100, 0, 1000),
-        ("skew_ms", "服务器晚开 · ms", 0, -500, 500),
+        ("skew_ms", "开放偏移 · ms（负值早开）", 0, -500, 500),
+        ("skew_range_ms", "开放波动 ± ms", 0, 0, 500),
         ("prepare_ms", "准备耗时 · ms", 3000, 0, 30000),
         ("transit_ms", "单程网络延迟 · ms", 110, 1, 1500),
         ("jitter_ms", "单程抖动 ± ms", 70, 0, 1500),
@@ -95,7 +97,9 @@ def race(c, seed, *, legacy=False, http=False):
     """One race. The same client scripts run on an event clock or local HTTP."""
     policy = WindowPolicy(**{key: c[key] for key in asdict(LIVE_POLICY)})
     old_clock = BookingTiming(datetime(2000, 1, 1), 3.85)
-    stock = Inventory(c)
+    # Independent opening jitter, identical for all policies with the same seed.
+    offset = c["skew_ms"] + Random(seed * 1009 + 100).randint(-c["skew_range_ms"], c["skew_range_ms"])
+    stock = Inventory({**c, "skew_ms": offset})
     attempts = 0
     receipts = []
     status = "miss"
@@ -181,6 +185,9 @@ def race(c, seed, *, legacy=False, http=False):
             elif legacy:
                 at += old_clock.retry_wait(old_clock.nominal_open + timedelta(milliseconds=at),
                                            uniform=rand.uniform) * 1000
+            elif "early" in kinds and c["early_gap_ms"]:
+                # Simulation only. Never overlap waves or retry an ambiguous receipt.
+                at += c["early_gap_ms"]
             else:
                 at += policy.retry_delay(at, turn + 1, rand.uniform)
 
@@ -206,7 +213,9 @@ def race(c, seed, *, legacy=False, http=False):
         opening = monotonic() + .06 + max(lead, c["spread_ms"] - c["rival_ms"]) / scale
         _run_http(clients, stock, now, scale, c)
     trace = sorted(stock.trace + receipts, key=lambda row: row["at"])
-    return dict(status=status, won=0 in stock.visible, attempts=attempts, trace=trace)
+    first = next((r["at"] for r in stock.trace if r["actor"] == 0 and r["event"] != "early"), None)
+    return dict(status=status, won=0 in stock.visible, attempts=attempts, trace=trace,
+                open_ms=offset, first_valid_ms=None if first is None else round(first - offset, 1))
 
 
 def _run_http(clients, stock, now, scale, c):
@@ -268,16 +277,18 @@ def summarize(results):
     uncertain = sum(r["status"] == "uncertain" for r in results)
     worst = min(mean(r["won"] for r in results[i::5]) for i in range(5))
     requests = mean(r["attempts"] for r in results)
+    valid = [r["first_valid_ms"] for r in results if r["first_valid_ms"] is not None]
     score = 50 * wins/n + 25 * (direct + recovered)/n + 15 * worst + 10 * direct/n
     score -= min(10, 2 * max(0, requests - 1))
     return dict(score=round(max(0, score), 1), wins=wins, direct=direct, recovered=recovered,
+                reached=len(valid), first_valid_ms=round(median(valid), 1) if valid else None,
                 uncertain=uncertain, worst=round(100 * worst, 1), requests=round(requests, 2))
 
 
 def compare(c):
     outputs = {}
     for label, config in (("trial", c), ("live", {**c, **asdict(LIVE_POLICY),
-                                               "warm_ms": 12000, "confirm_ms": 15000}),
+                                               "warm_ms": 12000, "confirm_ms": 15000, "early_gap_ms": 0}),
                           ("legacy", {**c, "window_ms": 10000, "confirm_ms": 120000, "warm_ms": 12000})):
         rows = [race(config, c["seed"] + i, legacy=label == "legacy") for i in range(c["runs"])]
         outputs[label] = summarize(rows)

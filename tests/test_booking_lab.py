@@ -65,3 +65,22 @@ def test_lab_login_csrf_and_opening_pause(logged_in):
     with client.session_transaction() as session:
         session.clear()
     assert client.get("/booking-lab").status_code == 302
+
+
+def test_jitter_replays_identical_opening_and_keeps_baseline_independent():
+    default = settings(dict(skew_range_ms=300, runs=20))
+    earlier = dict(default, early_gap_ms=100, lead_ms=1000)
+    a, b = compare(default), compare(earlier)
+    assert a['live'] == b['live']
+    assert a['example']['open_ms'] == b['example']['open_ms']
+    assert a['trial']['first_valid_ms'] >= 0
+    assert len({race(default, i)['open_ms'] for i in range(10)}) > 1
+
+
+def test_early_retry_only_follows_explicit_refusal_and_reports_unreached():
+    c = settings(dict(rivals=0, lead_ms=500, early_gap_ms=100, transit_ms=10, jitter_ms=0,
+                      service_ms=30, slow_pct=0, connect_pct=0, loss_pct=0, max_rounds=2))
+    result = race(c, 1)
+    assert [r['at'] for r in result['trace'] if r['event'] == 'send'] == [-500, -350]
+    assert result['first_valid_ms'] is None
+    assert race(dict(c, loss_pct=100), 1)['attempts'] == 1

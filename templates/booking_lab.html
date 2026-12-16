@@ -36,6 +36,7 @@
         </div>
       </details>
       {% endfor %}
+      <p>未开放后间隔设为 0 时按当前策略等待。设为正值时，仅在明确收到未开放回执后再等指定毫秒数。三种方案共用每局的实际开放时刻。</p>
       <div class="lab-actions">
         <button type="submit" data-no-loading class="btn btn-primary">批量对比</button>
         <button type="button" class="btn btn-outline-dark" id="labRace">HTTP 实跑一局</button>
@@ -49,11 +50,11 @@
         <div id="labBars"></div>
         <div class="table-responsive">
           <table class="table align-middle text-nowrap">
-            <thead><tr><th>方案</th><th>获场率</th><th>直接确认</th><th>核单找回</th><th>待核实</th><th>最弱组</th><th>请求 / 局</th></tr></thead>
+            <thead><tr><th>方案</th><th>获场率</th><th>开后到达</th><th>首次到达 / ms</th><th>直接确认</th><th>核单找回</th><th>待核实</th><th>最弱组</th><th>请求 / 局</th></tr></thead>
             <tbody id="labRows"></tbody>
           </table>
         </div>
-        <small>获场率看模拟服务器实际分配。直接确认、找回和待核实为局数。待核实也可能已获场。</small>
+        <small>开后到达为至少有一次请求在实际开放后到达的局数。首次到达为这些局中第一次到达相对实际开放点的延迟中位数。待核实也可能已获场。</small>
       </article>
       <article>
         <div class="lab-line"><h2>单局时间线</h2><small id="labRound"></small></div>
