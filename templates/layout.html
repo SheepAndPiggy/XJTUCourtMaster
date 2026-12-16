@@ -9,6 +9,9 @@
   <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
   <link href="{{ url_for('static', filename='css/responsive-enhancements.css') }}" rel="stylesheet">
   <link href="{{ url_for('static', filename='css/ai-chat.css') }}" rel="stylesheet">
+  {% if request.endpoint == 'booking_lab_page' %}
+  <link href="{{ url_for('static', filename='css/booking-lab.css') }}" rel="stylesheet">
+  {% endif %}
   {% if request.endpoint == 'venue_detail' %}
   <link href="{{ url_for('static', filename='css/venue.css') }}" rel="stylesheet">
   {% endif %}
@@ -76,7 +79,7 @@
   </form>
 </div>
 {% endif %}
-<nav class="navbar navbar-expand-lg navbar-dark glass-nav sticky-top">
+<nav class="navbar navbar-expand-xl navbar-dark glass-nav sticky-top">
   <div class="container-fluid px-3 px-xl-4">
     <a class="navbar-brand fw-bold" href="{{ url_for('home') }}">
       <i class="bi bi-lightning-charge-fill me-1"></i> XJTUCourtMaster
@@ -111,12 +114,14 @@
           <li class="nav-item"><a class="nav-link {% if request.endpoint == 'admin_archived_tasks' %}active{% endif %}" href="{{ url_for('admin_archived_tasks') }}">归档任务分析</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-bs-toggle="offcanvas" data-bs-target="#aiAssistantPanel">AI 助手</a></li>
         {% endif %}
-        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'booking_lab_page' %}active{% endif %}" href="{{ url_for('booking_lab_page') }}">预约沙箱</a></li>
       </ul>
-      <div class="nav-actions d-flex align-items-center gap-2 gap-xl-3 flex-nowrap ms-lg-3">
+      <div class="nav-actions d-flex align-items-center gap-2 flex-wrap ms-lg-3">
         <span class="user-pill"><i class="bi bi-person-circle me-1"></i>{{ current_user_key }}</span>
-          <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('guide') }}">
-            <i class="bi bi-journal-richtext me-1"></i>操作手册
+          <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('booking_lab_page') }}"{% if request.endpoint == 'booking_lab_page' %} aria-current="page"{% endif %}>
+            <i class="bi bi-bezier2 me-1" aria-hidden="true"></i>预约沙箱
+          </a>
+          <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('guide') }}" aria-label="操作手册" title="操作手册">
+            <i class="bi bi-journal-richtext"></i><span class="ms-1 d-xl-none d-xxl-inline">操作手册</span>
           </a>
           {% if session.get("user_key") and not session.get("is_admin") %}
               <button
@@ -195,7 +200,7 @@
       </div>
     </section>
   {% endif %}
-    {% if request.endpoint not in ('login', 'home', 'venue_detail') %}
+    {% if request.endpoint not in ('login', 'home', 'venue_detail', 'booking_lab_page') %}
     <div class="mb-3 d-flex gap-2 flex-wrap">
       <button type="button" class="btn btn-outline-secondary btn-sm" onclick="history.back()">
         <i class="bi bi-arrow-left"></i> 返回上一页

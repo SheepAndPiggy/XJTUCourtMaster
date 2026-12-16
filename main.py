@@ -964,7 +964,7 @@ def create_app() -> Flask:
     @app.get("/booking-lab")
     @login_required
     def booking_lab_page():
-        return render_template("booking_lab.html", parameters=booking_lab.PARAMETERS)
+        return render_template("booking_lab.html")
 
     @app.post("/api/booking-lab/<mode>")
     @login_required

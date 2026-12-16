@@ -1,79 +1,286 @@
 {% extends "layout.html" %}
-{% block title %}预约沙箱{% endblock %}
+{% block title %}提前多久，才算准时？ · 预约沙箱{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/booking-lab.css') }}">
-<section id="bookingLab" data-compare="{{ url_for('run_booking_lab', mode='compare') }}" data-race="{{ url_for('run_booking_lab', mode='race') }}">
-  <header class="lab-intro">
-    <div>
-      <h1>预约策略沙箱</h1>
-      <p>调整发单时机、等待和重试，观察同一批对手下的结果。</p>
-    </div>
-    <span><i class="bi bi-shield-check"></i> 隔离模拟 · 不占用学校场地</span>
-  </header>
-  <div class="lab-grid">
-    <form id="labForm">
-      <div class="lab-line">
-        <h2>实验参数</h2>
-        <button class="btn btn-sm btn-outline-secondary" type="reset">恢复默认</button>
+<article id="bookingLab" data-source="{{ url_for('static', filename='booking-report.json') }}">
+  <header class="paper-cover" id="paperTop">
+    <div class="paper-width cover-inner">
+      <div class="cover-copy">
+        <div class="paper-eyebrow"><span></span> 预约沙箱 &nbsp; / &nbsp; 交互研究报告 &nbsp; 01</div>
+        <div class="paper-clock" aria-label="早上八点四十分">08<b>:</b>40<b>:</b>00</div>
+        <h1>提前多久，才算准时？</h1>
+        <p>八点三十九分五十九秒，手指已经悬在屏幕上。<br>现在点，还是再等一下？答案取决于这条请求<br class="desktop-break">在路上花了多久，以及谁比你先到。</p>
+        <a class="cover-link" href="#arrival">从一条请求看起 <span aria-hidden="true">↓</span></a>
       </div>
-      <label class="lab-preset">场景
-        <select id="labPreset" class="form-select form-select-sm">
-          <option value="normal">常规竞争</option><option value="busy">拥挤开场</option>
-          <option value="slow">慢响应和丢回执</option><option value="late">服务器晚开</option>
-          <option value="custom">自定义</option>
-        </select>
-      </label>
-      {% for group, fields in parameters.items() %}
-      <details {% if loop.first %}open{% endif %}>
-        <summary>{{ group }}</summary>
-        <div class="lab-fields">
-          {% for key,label,default,low,high in fields %}
-          <label>{{ label }}
-            <input type="number" class="form-control form-control-sm" name="{{ key }}" required
-                   value="{{ default }}" min="{{ low }}" max="{{ high }}" step="1" title="{{ low }} – {{ high }}">
-          </label>
-          {% endfor %}
+      <figure class="cover-plate">
+        <svg viewBox="0 0 640 480" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="courtFloor" x1="0" y1="0" x2=".85" y2="1">
+              <stop stop-color="#406eba" stop-opacity=".28"/><stop offset="1" stop-color="#42d7d3" stop-opacity=".18"/>
+            </linearGradient>
+            <linearGradient id="courtEdge"><stop stop-color="#619dcc"/><stop offset=".5" stop-color="#b7ffff"/><stop offset="1" stop-color="#59a6a7"/></linearGradient>
+            <linearGradient id="arcColor"><stop stop-color="#d3ff6b" stop-opacity=".08"/><stop offset=".64" stop-color="#e4ff90"/><stop offset="1" stop-color="#d3ff6b"/></linearGradient>
+            <pattern id="courtGrid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="#8ac4db" stroke-opacity=".22" stroke-width=".65"/></pattern>
+            <pattern id="netPattern" width="5" height="5" patternUnits="userSpaceOnUse"><path d="M5 0H0V5" fill="none" stroke="#a1e6ee" stroke-width=".5"/></pattern>
+            <radialGradient id="lightSpot"><stop stop-color="#d9ff71" stop-opacity=".65"/><stop offset="1" stop-color="#bfff64" stop-opacity="0"/></radialGradient>
+            <path id="flight" d="M121 281 Q345 -103 526 219"/>
+          </defs>
+          <g transform="matrix(.88 -.37 .78 .46 32 289)">
+            <rect x="-60" y="-80" width="620" height="385" fill="url(#courtGrid)"/>
+            <path d="M0 228H500V0L500 13V241H0Z" fill="#326a80" opacity=".28"/>
+            <path d="M0 230H500V0M0 235H500V0M0 240H500V0" fill="none" stroke="#8ac4db" opacity=".18"/>
+            <rect width="500" height="228" fill="url(#courtFloor)" stroke="url(#courtEdge)" stroke-width="2.2"/>
+            <path d="M0 17H500M0 211H500M28 0V228M472 0V228M176 0V228M324 0V228M0 114H176M324 114H500M250 0V228" stroke="#97dcea" stroke-width="1.5" fill="none"/>
+            <path d="M0 -48V-22M500 -48V-22M0 -35H500M-32 0H-10M-32 228H-10M-22 0V228" stroke="#89b8db" stroke-width="1" opacity=".62"/>
+            <g fill="#9fc5db" font-size="13" text-anchor="middle">
+              <text x="250" y="-46">13.40 m</text><text transform="translate(-31 114) rotate(-90)">6.10 m</text>
+            </g>
+            <ellipse cx="68" cy="37" rx="30" ry="30" fill="url(#lightSpot)"/>
+            <circle cx="68" cy="37" r="8" stroke="#d7ff8e" fill="none"/>
+            <path d="M225 -35V260M275 -35V260" stroke="#99e8fd" opacity=".3" stroke-dasharray="4 6"/>
+          </g>
+          <g transform="matrix(.78 .46 0 1 252 196.5)">
+            <rect x="0" y="-56" width="228" height="31" fill="#112b3a"/>
+            <rect x="0" y="-56" width="228" height="31" fill="url(#netPattern)"/>
+            <path d="M0 -56Q114 -52 228 -56" stroke="#d5fcff" fill="none" stroke-width="2.6"/>
+            <path d="M0 -59V0M228 -59V0" stroke="#b5e6ec" stroke-width="3"/>
+          </g>
+          <g fill="none" stroke-width="1.3" stroke-dasharray="4 7" stroke="#69d2ec" opacity=".58">
+            <path d="M121 281Q303 -56 469 222"/><path d="M121 281Q340 -151 574 236"/>
+          </g>
+          <use href="#flight" fill="none" stroke="url(#arcColor)" stroke-width="3.1"/>
+          <circle cx="121" cy="281" r="4" fill="#e0ff9e"/>
+          <ellipse cx="526" cy="219" rx="66" ry="34" fill="url(#lightSpot)" opacity=".65"/>
+          <g transform="translate(526 219) scale(1 .48)" fill="none" stroke="#dfff8e">
+            <circle r="27"/><circle r="17"/><circle r="8" fill="#e2ff97"/><circle class="court-pulse" r="37"/>
+          </g>
+          <path d="M526 206V137l22 -19h53M121 292v56l-16 16H38" stroke="#9bc2cc" fill="none" stroke-width="1"/>
+          <g fill="#cbecf5" font-size="13" letter-spacing="2">
+            <text x="35" y="383">发送</text><text x="553" y="109">到达</text>
+          </g>
+          <g class="court-shuttle" transform="translate(392 79) rotate(22)">
+            <path d="M0 -7L-30 -18Q-39 0 -30 18L0 7Z" fill="#dbff83" fill-opacity=".26" stroke="#eeffcf"/>
+            <path d="M-30 -18L0 -3M-33 -9L0 -1M-34 0H0M-33 9L0 1M-30 18L0 3M-16 -13L-16 13" stroke="#d8ff8d" fill="none"/>
+            <path d="M0 -7a7 7 0 0 1 0 14h-3v-14Z" fill="#eaffb8"/>
+          </g>
+        </svg>
+        <figcaption>图示 &nbsp; / &nbsp; 同一次出手，三种可能的到达时刻</figcaption>
+      </figure>
+    </div>
+    <nav class="paper-width paper-toc" aria-label="报告目录">
+      <a href="#arrival"><b>01</b> 请求的旅程</a><a href="#solution"><b>02</b> 一个精确解</a>
+      <a href="#search"><b>03</b> 寻找最优策略</a><a href="#validation"><b>04</b> 如何验证</a>
+    </nav>
+  </header>
+
+  <section class="paper-width paper-section" id="arrival">
+    <div class="paper-kicker">01 &nbsp; / &nbsp; 从现场到变量</div>
+    <h2>点击和到达，差了多久？</h2>
+    <div class="paper-split">
+      <div>
+        <p>假设你提前 20 毫秒点击，请求在路上走了 110 毫秒。等它抵达，已经是 08:40:00.090。要是另一条请求在开场后第 75 毫秒到达，这块场地就差了 15 毫秒。</p>
+        <p>把 08:40:00 记为零点。计划提前量是 <i>d</i>，准备完成时刻是 <i>R</i>，本地调度又耽搁了 <i>J</i>。真正发出时，三个量都得算进去。</p>
+        <div class="paper-eq" aria-label="发送时刻为计划发送和准备完成两者的较晚者，加调度延迟。到达偏差等于发送时刻加上行延迟减实际开放偏移。">
+          <div><i>S</i> = max(−<i>d</i>, <i>R</i>) + <i>J</i></div>
+          <div><i>X</i> = <i>S</i> + <i>U</i> − Δ</div>
+        </div>
+        <p><i>U</i> 是上行耗时，Δ 是学校实际开场相对零点的偏移，晚开为正。若 <i>X</i> 为负，请求来早了。若为正，还得看排在前面的人选了哪片场。</p>
+      </div>
+      <figure class="paper-figure timing">
+        <div class="fig-index">图 1 &nbsp; / &nbsp; 一次请求，单位 ms</div>
+        <svg id="arrivalPlot" role="img" aria-label="相对开放时刻的请求到达图" viewBox="0 0 460 222"></svg>
+        <label class="paper-range" for="launch">提前发送 <output id="launchValue">20 ms</output></label>
+        <input id="launch" type="range" min="0" max="180" step="1" value="20">
+        <p id="arrivalStory" aria-live="polite"></p>
+        <figcaption>拖动试试。这里先让准备工作提前结束，调度延迟和开场偏移都取零。对手到达时刻固定，平局未分胜负。</figcaption>
+      </figure>
+    </div>
+    <aside class="evidence-band">
+      <div>
+        <div class="fig-index">历史记录 &nbsp; / &nbsp; 2026.12.09 — 12.16</div>
+        <strong>49 次读取超时，<em>15 次</em>后来查到了订单。</strong>
+        <div class="evidence-marks" aria-hidden="true">{% for i in range(49) %}<span{% if i < 15 %} class="confirmed"{% endif %}></span>{% endfor %}</div>
+        <small>每一格是一项任务。深色为已确认，浅色为核对结束仍未确认。</small>
+      </div>
+      <div>
+        <p>还有一种更让人着急的情况，屏幕转了半天，什么也没告诉你。这时订单可能已经写进了学校的数据库。</p>
+        <p>这八天里，我们按任务去重，取有执行结果日志的 81 个定时任务，排除测试场馆和手动执行。其中 49 个任务读取超时，后来有 15 个核对成功，另外 34 个仍然无法下结论。</p>
+        <small>这是旧策略的历史切片。以下图表都来自假设和模拟，未用这组记录反推学校开场时刻。</small>
+      </div>
+    </aside>
+  </section>
+
+  <section class="paper-width paper-section" id="solution">
+    <div class="paper-kicker">02 &nbsp; / &nbsp; 解析解</div>
+    <h2>一片场，一次机会。</h2>
+    <p class="paper-lead">如果每次都恰好走 110 毫秒，提前 110 毫秒就行。麻烦在于，你按下去之前，根本不知道这一次会走多久。</p>
+    <div class="paper-split reverse">
+      <figure class="paper-figure">
+        <div class="fig-index">图 2 &nbsp; / &nbsp; 单次请求的获场概率</div>
+        <svg id="analyticPlot" role="img" aria-label="不同提前量对应的理论获场概率" viewBox="0 0 490 288"></svg>
+        <label class="paper-range" for="lead">提前发送 <output id="leadValue">20 ms</output></label>
+        <input id="lead" type="range" min="0" max="180" value="20">
+        <div class="paper-pair"><span>此时胜算 <b id="chosenP"></b></span><button id="findPeak" type="button">移到峰值 40 ms ↗</button></div>
+        <figcaption>曲线由积分直接计算。把滑块拉过峰顶，观察过早到达的代价。</figcaption>
+      </figure>
+      <div>
+        <p>假设上行耗时均匀分布在 40 到 180 毫秒之间，准点开场，准备充分。再假设开场后第一位有效对手的到达时间 <i>T</i> 服从均值为 100 毫秒的指数分布，和我们的网络延迟相互独立。</p>
+        <p>要拿到场，条件很短。请求抵达时，门已经开了，第一位对手还没到。</p>
+        <div class="paper-eq">
+          <div>0 ≤ <i>U</i> − <i>d</i> &lt; <i>T</i></div>
+          <div class="integral"><i>P</i>(<i>d</i>) = <span class="fraction"><span>1</span><span>140</span></span>
+            <span class="int-sign">∫</span><span class="limits"><span>180</span><span>max(40, <i>d</i>)</span></span>
+            <span>e<sup>−(<i>u</i>−<i>d</i>)/100</sup> d<i>u</i></span></div>
+        </div>
+        <p>当 <i>d</i> 从 0 增到 40，请求不会早于开场，却能比原来更早抵达。再早一点，最快的那批反倒会撞上还没开的门。积分在前一段递增，在后一段递减。</p>
+        <p><strong>于是这个例子的最优提前量是 40 毫秒。</strong>它恰好是我们假设的最短上行时间。换掉延迟分布，这个答案也会变。</p>
+        <details><summary>展开分段解</summary>
+          <p>图中 0 ≤ <i>d</i> ≤ 180，所有时间都以毫秒计。令 <i>a</i> = max(40 − <i>d</i>, 0)，<i>b</i> = max(180 − <i>d</i>, 0)，则 <i>P</i> = (100/140) × (e<sup>−<i>a</i>/100</sup> − e<sup>−<i>b</i>/100</sup>)。在 <i>d</i> ≥ 180 时获场概率为零。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section id="search" class="paper-dark">
+    <div class="paper-width paper-section">
+      <div class="paper-kicker">03 &nbsp; / &nbsp; 离散事件模拟</div>
+      <h2>六个人也在等，还是提前 40 毫秒吗？</h2>
+      <p class="paper-lead">这回有三片候选场地。我们排好了顺序，六个对手各有自己的首选和出手时间。把同一局重放 50 遍，每一遍只换我们的策略。</p>
+      <div class="model-flow">
+        <div><b>准备</b><p>登录、场次和提交前准备合并为 <i>R</i>。本例准备提前 12 秒开始，耗时 3 秒，取 <i>J</i> = 0。</p></div>
+        <div><b>到达</b><p>连接可能失败。进入服务端的请求按到达顺序争夺库存，同一人或同一场地最多分配一次。</p></div>
+        <div><b>回执</b><p>队列等待 <i>Q</i>、处理 <i>H</i> 和回程 <i>D</i> 决定何时知道结果。没有回执时，转入核单。</p></div>
+        <div><b>下一步</b><p>被占用就换场，明确未开放才按设定等待。后续请求仍受轮数上限和截止时间约束。</p></div>
+      </div>
+      <details class="model-notes">
+        <summary>把流程写成递推式，查看场景参数与局限</summary>
+        <div class="two-notes">
+          <div>
+            <p>第 <i>k</i> 个到达服务端的请求在时刻 <i>A</i><sub>k</sub> = <i>S</i><sub>k</sub> + <i>U</i><sub>k</sub> 到达。令 <i>B</i> 为队列下一次空闲的时刻。队列从空闲开始，等待时间满足</p>
+            <div class="paper-eq"><div><i>Q</i><sub>k</sub> = max(0, <i>B</i><sub>k−1</sub> − <i>A</i><sub>k</sub>)</div><div><i>B</i><sub>k</sub> = <i>A</i><sub>k</sub> + <i>Q</i><sub>k</sub> + 25</div></div>
+            <p>有明确回复时，下一轮最早可在 <i>A</i><sub>k</sub> + <i>Q</i><sub>k</sub> + <i>H</i><sub>k</sub> + <i>D</i><sub>k</sub> + 等待时间发出。这里假设到达时就裁决，排队只影响回执。若学校按出队时刻裁决，早到的请求也可能有效，结论必须重算。</p>
+          </div>
+          <div>
+            <p>常规单程延迟在 40–180 ms 间均匀抽样，上下行独立。基础处理 330 ms，15% 的请求额外等待 1.8–4.5 秒。连接失败率 4%，回执丢失率 5%，订单延迟 8 秒可见。</p>
+            <p>波动场景将 Δ 设为 −300 到 300 ms 间均匀抽取的整数。拥堵场景保留开场波动，单程改为 60–420 ms，慢响应率 55%，丢回执率 20%，订单延迟 45 秒可见。</p>
+            <p>每位对手从三片中随机选一片，首发时间在 ±100 ms 内，最多 4 轮。我们单路提交，最多 6 轮，10 秒内启动。连接超时 800 ms，回执超时 4.5 秒。这里把三片场地视为独立库存。遇到共享配额、热门场偏好或临时登录失效，模型可能高估候选场地带来的好处。后台拥塞还可能让多条请求一起变慢，本次没有拟合这种相关性。</p>
+          </div>
         </div>
       </details>
-      {% endfor %}
-      <p>未开放后间隔设为 0 时按当前策略等待。设为正值时，仅在明确收到未开放回执后再等指定毫秒数。三种方案共用每局的实际开放时刻。</p>
-      <div class="lab-actions">
-        <button type="submit" data-no-loading class="btn btn-primary">批量对比</button>
-        <button type="button" class="btn btn-outline-dark" id="labRace">HTTP 实跑一局</button>
-      </div>
-      <small>参数仅用于本次实验。每天 08:38–08:40 暂停运行，为正式预约留出资源。</small>
-    </form>
-    <div class="lab-results">
-      <div id="labStatus" role="status" aria-live="polite">运行批量对比，查看三个方案在相同场景下的表现。</div>
-      <article id="labSummary" hidden>
-        <div class="lab-line"><h2>批量对比</h2><small id="labSample"></small></div>
-        <div id="labBars"></div>
-        <div class="table-responsive">
-          <table class="table align-middle text-nowrap">
-            <thead><tr><th>方案</th><th>获场率</th><th>开后到达</th><th>首次到达 / ms</th><th>直接确认</th><th>核单找回</th><th>待核实</th><th>最弱组</th><th>请求 / 局</th></tr></thead>
-            <tbody id="labRows"></tbody>
-          </table>
+      <h3>用同一批对手，挑出一个方案</h3>
+      <p class="paper-lead">只调两件事。第一次提前多少毫秒 <i>d</i>，被告知还没开放后等多久 <i>g</i>。每局平均最多尝试 2.5 次，在这个预算里选获场率最高的组合。</p>
+      <div class="objective"><span>θ<sup>∗</sup> = arg max<sub>θ</sub> <span class="frac-text">Σ W<sub>i</sub>(θ) / N</span></span><span>约束 &nbsp; Σ K<sub>i</sub>(θ) / N ≤ 2.5</span></div>
+      <p class="formula-note">θ = (<i>d</i>, <i>g</i>)。分到场地时 <i>W</i> = 1，否则为 0。<i>K</i> 记录每局尝试次数，含未连通的请求。并列时先选请求少的，再按表格从上到下、从左到右选。</p>
+      <figure class="paper-map" id="surface">
+        <div class="map-head">
+          <div class="fig-index">图 3 &nbsp; / &nbsp; 50 种策略的获场率</div>
+          <div class="map-switch" role="group" aria-label="选择模拟场景">
+            <button type="button" data-case="steady" aria-pressed="true">准点开场</button>
+            <button type="button" data-case="variable" aria-pressed="false">开场波动</button>
+            <button type="button" data-case="congested" aria-pressed="false">波动与拥堵</button>
+          </div>
         </div>
-        <small>开后到达为至少有一次请求在实际开放后到达的局数。首次到达为这些局中第一次到达相对实际开放点的延迟中位数。待核实也可能已获场。</small>
-      </article>
-      <article>
-        <div class="lab-line"><h2>单局时间线</h2><small id="labRound"></small></div>
-        <p id="labVerdict">开放时刻记为 0 ms。负值代表提前，正值代表延后。</p>
-        <div id="labTimeline" tabindex="0" aria-label="模拟请求与回执"></div>
-      </article>
-      <article>
-        <h2>如何读分</h2>
-        <p>满分 100。实际获场占 50 分、最终确认占 25 分、最弱组获场率占 15 分、直接确认占 10 分。平均每局超过 1 个请求，每多 1 个扣 2 分，最多扣 10 分。</p>
-        <p>按随机种子轮流分成 5 组，取获场率最低的一组衡量稳定性。先增大轮次，再更换种子验证，避免只适合某一组网络条件。</p>
-        <details>
-          <summary>模拟边界与策略说明</summary>
-          <p>每个脚本最多占一片场地。服务端按到达顺序分配，模拟排队、连接失败、慢响应、丢回执和订单延迟。准备耗时合并登录与提交前准备，不会读取真实账号。</p>
-          <p>批量对比使用可复现的事件时钟。当前基线使用线上默认提交参数，旧版近似使用提前 3850 ms、读取超时 2000 ms 和原分段等待。并发数与场地数在同组保持一致。场景分数不能预测学校预约成功率。</p>
-          <p>HTTP 实跑在本机临时启动隔离服务器，对手独立发起请求，模拟时间按 10 倍速推进。请求到达顺序受真实线程调度影响，回执与核单延迟按模型计算。服务结束即释放库存。</p>
-        </details>
-      </article>
+        <div id="surfaceBody" hidden>
+          <div class="map-layout">
+            <div>
+              <div class="map-axis">收到未开放回执后的等待 / ms</div>
+              <div id="mapCells" role="group" aria-label="策略网格，方向键切换"></div>
+              <div class="map-x">首次发送提前量 / ms</div>
+              <div class="map-legend"><span>0%</span><i></i><span>75%</span><span>★ 预算内最优</span><span>斜线 超预算</span></div>
+            </div>
+            <div class="map-reading" aria-live="polite">
+              <div id="selectionName"></div>
+              <strong id="sampleRate"></strong>
+              <p id="choice"></p>
+              <button id="bestCell" type="button">回到最优组合 ↗</button>
+            </div>
+          </div>
+          <div class="holdout" id="holdout"></div>
+        </div>
+        <p id="reportState" role="status">正在读取预先计算的模拟结果…</p>
+        <figcaption>点击任意格子，查看选参样本中的表现。每格 1,024 局，颜色越亮，获场率越高。自动等待沿用当前退避规则。下方检验只比较预先选中的最优组合与当前基线。</figcaption>
+      </figure>
+      <p id="interpretation" class="paper-lead"></p>
+      <details class="model-notes"><summary>比较方法、误差与复现</summary>
+        <p>每个场景使用相同的 1,024 个选参种子（20000–21023）和另一组 1,024 个留出种子（50000–51023）。每局使用相同开场时刻、对手初始条件和独立的脚本随机流。排队与竞争结果会随策略改变。当前基线使用提前 20 ms、自动等待。2.5 次是研究中设定的平均成本上限，单局仍可能超过它。</p>
+        <p>留出集获场率差来自同一批局的配对比较。每局用最优方案的获场指示量减去基线的指示量，近似 95% 区间为差的均值 ± 1.96 倍样本标准差除以 √1024。它衡量重复模拟的抽样误差，不包含模型假设错误。最优指给定场景和网格内的样本最优。自动等待模式下，若回执早于计划开场就等到零点。之后按 100 ms 起步指数退避，基准上限 1,200 ms，另加 ±20% 抖动。</p>
+        <a href="{{ url_for('static', filename='booking-report.json') }}" download>下载图表源数据 · JSON ↓</a>
+      </details>
+      <div class="robust-study" id="robust" hidden>
+        <div>
+          <h3>可我怎么知道明早堵不堵？</h3>
+          <p>如果今晚就要定下一个方案，可以换个问法。无论遇到上面哪种情况，最差的那一场能有多好？</p>
+          <div class="objective">θ<sup>∗</sup><sub>稳</sub> = arg max<sub>θ</sub> min<sub>场景 s</sub> P̂<sub>s</sub>(获场 | θ)</div>
+          <p id="robustChoice"></p>
+        </div>
+        <figure class="robust-chart">
+          <div class="fig-index">图 4 &nbsp; / &nbsp; 同一个方案，三组留出结果</div>
+          <div class="robust-legend"><span>当前基线</span><span>跨场景方案</span></div>
+          <div id="robustBars"></div>
+          <figcaption>每根条从 0 到 100% 等比例绘制，每组 1,024 局。这里的“最差”只覆盖这三种假设。三个场景共用种子，不能当成三份独立证据。</figcaption>
+        </figure>
+      </div>
+      <p class="robust-limit" id="robustLimit"></p>
     </div>
-  </div>
-</section>
-<script src="{{ url_for('static', filename='js/booking-lab.js') }}"></script>
+  </section>
+
+  <section class="paper-width paper-section" id="validation">
+    <div class="paper-kicker">04 &nbsp; / &nbsp; 检验与校准</div>
+    <h2>算得出来，就能信了吗？</h2>
+    <p class="paper-lead">有两个问题要分开回答。程序有没有解对我们写下的方程？这些方程又有多像每天早上的那场竞争？</p>
+    <div class="paper-split">
+      <div>
+        <h3>先拿有答案的题考程序</h3>
+        <p>回到第二节，分别抽取上行延迟和第一位对手的到达时刻，逐局判定胜负。每个提前量重复 10 万次，和积分值逐点对照。</p>
+        <p id="checkResult">检查标准为六个提前量上，模拟和解析概率的最大绝对偏差不超过 0.5 个百分点。</p>
+        <p>还可以故意丢掉全部回执。若模拟服务器已经分配场地，客户端应当等待核单。只要因为超时再发出第二笔，这项检验就算失败。</p>
+      </div>
+      <figure class="paper-figure verification">
+        <div class="fig-index">表 1 &nbsp; / &nbsp; 单次请求的独立数值核对</div>
+        <table>
+          <thead><tr><th>提前量</th><th>解析值</th><th>模拟值</th><th>误差 / 百分点</th></tr></thead>
+          <tbody id="checkRows"></tbody>
+        </table>
+        <figcaption>随机种子 840。六个提前量共用同一批随机数。误差按模拟值减解析值计算，先做差再舍入。</figcaption>
+      </figure>
+    </div>
+    <div class="censor-block">
+      <div>
+        <div class="fig-index">参数实验 &nbsp; / &nbsp; 右删失</div>
+        <h3>只看收到的回复，会漏掉谁？</h3>
+        <p>设想我们发了八次请求。慢的几次还没回来，计时器已经响了。把它们从记录里删掉，网络就会显得格外快。</p>
+        <p>为了把偏差算清楚，暂时假设响应时间相互独立，服从均值为 μ 的指数分布，等待上限为 τ。有 <i>m</i> 条回执按时返回，另几条只知道至少等了 τ。最大似然估计是</p>
+        <div class="paper-eq">μ̂ = (Σ min(<i>t</i><sub>i</sub>, τ)) / <i>m</i></div>
+        <p>分子把所有请求实际等过的时间都加上，分母只数收到的回执。真实丢包和慢响应可能并存，若把丢包也当成长等待，这个估计同样会偏。</p>
+      </div>
+      <figure class="paper-figure">
+        <div class="fig-index">图 5 &nbsp; / &nbsp; 八条示例请求，单位秒</div>
+        <div id="censorBars" aria-hidden="true"></div>
+        <label class="paper-range" for="timeout">等待上限 <output id="timeoutValue">1.0 s</output></label>
+        <input type="range" id="timeout" min="0.3" max="3.5" step="0.1" value="1">
+        <p id="censorResult" aria-live="polite"></p>
+        <figcaption>绿色为按时返回，橙色为等到上限，虚线补全了现实中看不到的部分。八个时长是教学示例，完整样本均值为 <span id="sampleMean"></span> 秒。对单组小样本，校正不一定更接近完整均值。</figcaption>
+      </figure>
+    </div>
+    <div class="field-plan">
+      <div class="fig-index">待验证 &nbsp; / &nbsp; 用下一批真实订单检验预测</div>
+      <h3>先把预测写下来，明早再揭晓。</h3>
+      <p>如果先看完所有订单，再挑一组能解释它们的参数，模型很容易显得聪明。更有说服力的做法，是在开场前写下预测，等核单结束再揭晓。</p>
+      <ol>
+        <li><strong>把能测到的量记准</strong><p>按场馆、时段和日期记录计划发送、实际调用、回执类型、往返耗时、超时上限与最终订单。超时只说明等待超过上限，拟合耗时分布时把它当作右删失样本。不能把它当作恰好等了 4.5 秒。</p></li>
+        <li><strong>给测不到的量留一个范围</strong><p>一次往返中混着上行、排队、处理和回程。仅凭客户端时间，无法把开场偏移与上行延迟各自拆出来。先用可控模拟服务器标定本机调度误差，再用历史未开放比例和首个有效回执时间约束两者的组合。若能取得已与客户端对时的服务端到达和开场时间戳，再分别估计两项。</p></li>
+        <li><strong>冻结参数，按日期盲测</strong><p>例如积累 21 个开放日，用前 14 天拟合，后 7 天只检验。同一天、同一订单的记录留在同一组。预测每项任务的获场概率 <i>p</i>，和按场馆、时段统计的历史频率比较。另查未开放比例、超时比例和延迟分位数，看偏差出在哪一段。</p></li>
+      </ol>
+      <div class="paper-eq score-eq">Brier = <span class="fraction"><span>1</span><span><i>n</i></span></span> Σ<sub>i</sub> (<i>p</i><sub>i</sub> − <i>y</i><sub>i</sub>)<sup>2</sup></div>
+      <p>实际获场记为 <i>y</i> = 1，确认未获场记为 0。分数越低越好。未核实的订单单独列出，对每一笔分别取两种可能误差中的小值和大值，就能得到总分的上下界。若结论随这些未知结果翻转，证据就还不够。</p>
+      <p>最后画一张校准图。比如模型给出约六成胜算的任务，长期看是否真有约六成拿到了场？按开放日整组重抽，给差值附上区间。历史日志只能检验当时实际采用的策略，没试过的策略仍需独立验证。</p>
+    </div>
+    <footer class="paper-end">
+      <p>下一次盯着 08:39:59，值得问的或许是，<br>“我的请求到的时候，门开了吗？”</p>
+      <a href="#paperTop">回到开头 ↑</a>
+    </footer>
+    <div class="paper-source">研究说明 &nbsp; / &nbsp; 历史记录仅显示汇总。交互图使用预计算结果，操作不会发出预约请求，也不会改变任何人的任务。</div>
+  </section>
+  <noscript>请开启 JavaScript 查看可拖动的时间轴、概率曲线和模拟数据。正文与推导仍可直接阅读。</noscript>
+</article>
+<script defer src="{{ url_for('static', filename='js/booking-lab.js') }}"></script>
 {% endblock %}
