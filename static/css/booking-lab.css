@@ -106,7 +106,6 @@ main:has(#bookingLab)>.admin-user-message-panel{margin:0 auto;max-width:1136px}
 #mapCells span{font:500 .78rem/1.7 var(--mono);text-align:center;color:#bfd6e2}
 #mapCells button{display:grid;place-items:center;padding:0;border:none;border-radius:3px;min-width:0;height:clamp(2.3rem,3.5vw,3.25rem);font:600 .89rem var(--mono);color:#f3faf7;background:#31536d;background:color-mix(in srgb,#253060,#bbffc6 var(--heat))}
 #mapCells button.light{color:#071f2c}
-#mapCells button.over{background-image:repeating-linear-gradient(130deg,transparent 0 6px,#080f1f38 6px 8px)}
 #mapCells button[aria-pressed=true]{outline:2px solid white;outline-offset:1px;z-index:1}
 #mapCells button:hover,#mapCells button:focus-visible{outline:3px solid #f8d580;z-index:2}
 .map-legend{margin-top:.9rem;gap:5px 12px;font-size:.76rem}
@@ -213,4 +212,27 @@ main:has(#bookingLab)>.admin-user-message-panel{margin:0 auto;max-width:1136px}
  #mapCells span{font-size:.56rem}
  .verification table{font-size:.7rem}
  .paper-clock{font-size:15.7vw}
+}
+
+.campus-equation{font-size:1.2rem}
+.campus-controls{display:grid;grid-template-columns:1fr 1fr;gap:2rem;margin:1.6rem 0 .8rem}
+.campus-controls input{width:100%;margin:.85rem 0;accent-color:var(--lime);cursor:ew-resize}
+.campus-controls output{font:600 .94rem var(--mono);color:var(--lime)}
+#bookingLab #campusResult p{font-size:.95rem;margin:1.2rem 0}
+.campus-delay{display:grid;grid-template-columns:5em minmax(0,1fr) 6.4em;align-items:center;gap:.8rem;margin:.6rem 0;font-size:.86rem}
+.campus-delay div{height:.72rem;background:#263e50;border-radius:3px}
+.campus-delay i{height:100%;display:block;background:#80cbca;border-radius:3px}
+.campus-delay #serverBar{background:#c9f584}
+.campus-delay b{font:500 .9rem var(--mono);text-align:right}
+#campusResult small{color:#a7c0ce;font-size:.8rem}
+#campusResult table{font:500 1rem var(--mono);margin:1.5rem 0;width:100%}
+#campusResult :is(td,th){padding:.6rem .15rem;border-bottom:1px solid #365063;text-align:right}
+#campusResult :is(td,th):first-child{text-align:left}
+#campusResult th{font-size:.84rem;color:#a7c0ce}
+#campusResult tr:last-child td{color:var(--lime)}
+@media(max-width:760px){
+ .campus-controls{grid-template-columns:1fr;gap:.35rem}
+ #campusResult table,.campus-delay b{font-size:.81rem}
+ #campusResult th{font-size:.72rem}
+ .campus-delay{font-size:.79rem;gap:.5rem}
 }

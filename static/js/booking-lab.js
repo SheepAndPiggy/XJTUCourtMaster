@@ -106,10 +106,51 @@
       return el;
     };
 
+    const traffic = [0, 100, 260, 450];
+    const clock = byId("clockShift");
+    const load = byId("campusLoad");
+    const rules = paper.querySelectorAll("[data-judge]");
+    let judge = 0;
+    function drawCampus() {
+      const shift = Number(clock.value);
+      const background = traffic[Number(load.value)];
+      const c = data.campus.find(row =>
+        row.clock === shift && row.background === background && row.judge === judge);
+      const clockText = shift === 0 ? "两边一致" : (shift < 0 ? "慢 " : "快 ") + Math.abs(shift) + " ms";
+      const loadText = background + " 次 / 800 ms";
+      byId("clockLabel").value = clockText;
+      byId("loadLabel").value = loadText;
+      clock.setAttribute("aria-valuetext",clockText);
+      load.setAttribute("aria-valuetext",loadText);
+      rules.forEach(btn => btn.setAttribute("aria-pressed",String(Number(btn.dataset.judge) === judge)));
+      const gate = shift === 0 ? "08:40:00.000" : shift < 0
+        ? "08:40:00." + (-shift) : "08:39:59." + (1000-shift);
+      byId("gateNote").textContent = `预约机显示 ${gate} 时开场。模拟服务在${judge ? "排到队首" : "到达入口"}时判定。`;
+      for (const [name, ms] of [["access", c.access], ["server", c.queue]]) {
+        byId(name+"Bar").style.width = Math.min(100,ms/30) + "%";
+        byId(name+"Time").textContent = ms.toFixed(1) + " ms";
+      }
+      const table = byId("campusRows");
+      table.replaceChildren();
+      for (const [text, prefix] of [["前版", "previous_"], ["新版", ""]]) {
+        const tr = node("tr","");
+        [text, pct(c[prefix+"wins"]/n), c[prefix+"unknown"], (c[prefix+"calls"]/n).toFixed(2)]
+          .forEach(v => tr.append(node("td",v)));
+        table.append(tr);
+      }
+      const delta = c.wins - c.previous_wins;
+      const diff = delta ? `新版${delta > 0 ? "多" : "少"}拿到 ${Math.abs(delta)} 场` : "两版拿到的场次一样多";
+      byId("campusNote").textContent = `${diff}。新版有 ${c.reached} 局在开场后抵达判定点，首次有效抵达的延迟中位数为 ${c.valid} ms。`;
+    }
+    rules.forEach(btn => { btn.onclick = () => { judge = Number(btn.dataset.judge); drawCampus(); }; });
+    clock.oninput = load.oninput = drawCampus;
+    drawCampus();
+    byId("campusFigure").hidden = false;
+
     function drawMap(key) {
       const cells = data.cases[key];
       const base = cells.find(c => c.lead === 20 && c.gap === 0);
-      const best = cells.filter(c => c.calls <= n * 2.5)
+      const best = cells.slice()
         .sort((a, b) => b.wins - a.wins || a.calls - b.calls)[0];
       switches.forEach(btn => btn.setAttribute("aria-pressed", String(btn.dataset.case === key)));
       grid.replaceChildren();
@@ -123,7 +164,7 @@
           btn.setAttribute("aria-pressed", String(j === i));
         });
         if (focus) buttons[i].focus({preventScroll: true});
-        byId("selectionName").textContent = c === best ? "★ 选参集最优" : c.calls > n * 2.5 ? "超出请求预算" : "所选组合";
+        byId("selectionName").textContent = c === best ? "★ 选参集最优" : "所选组合";
         byId("sampleRate").textContent = pct(c.wins/n);
         byId("choice").textContent = label(c) + `。平均每局尝试 ${(c.calls/n).toFixed(2)} 次，${n} 局中拿到 ${c.wins} 场。`;
         byId("bestCell").disabled = c === best;
@@ -134,9 +175,8 @@
         button.type = "button";
         button.style.setProperty("--heat", Math.min(100, (c.wins/n)*100/.75) + "%");
         button.classList.toggle("light", c.wins/n > .36);
-        button.classList.toggle("over", c.calls > n*2.5);
-        button.title = label(c) + "，获场率 " + pct(c.wins/n) + (c === best ? "，预算内最优" : "");
-        button.setAttribute("aria-label", button.title + (c.calls > n*2.5 ? "，超预算" : ""));
+        button.title = label(c) + "，获场率 " + pct(c.wins/n) + (c === best ? "，获场率最高" : "");
+        button.setAttribute("aria-label", button.title);
         button.onclick = () => select(i);
         buttons.push(button);
         grid.append(button);
@@ -171,15 +211,14 @@
     byId("surfaceBody").hidden = false;
     byId("reportState").hidden = true;
 
-    // Choose one feasible policy across scenarios using ONLY selection-set outcomes.
+    // Choose one policy across scenarios using ONLY selection-set outcomes.
     const cases = switches.map(btn => data.cases[btn.dataset.case]);
     const worst = group => Math.min(...group.map(c => c.wins));
     const cost = group => group.reduce((sum, c) => sum + c.calls, 0);
     const robust = cases[0].map((_, i) => cases.map(cells => cells[i]))
-      .filter(group => group.every(c => c.calls <= 2.5*n))
       .sort((a,b) => worst(b) - worst(a) || cost(a) - cost(b))[0];
     const baseline = cases.map(cells => cells.find(c => c.lead === 20 && c.gap === 0));
-    byId("robustChoice").textContent = `要求每种场景的选参集都满足平均 2.5 次的预算，再选最低获场率最高的组合。并列时优先选总请求少的。这次选中${label(robust[0])}，选参集最低获场率为 ${pct(worst(robust)/n)}。`;
+    byId("robustChoice").textContent = `先找出每个组合表现最差的场景，再选其中获场率最高的组合。并列时优先选总请求少的。这次选中${label(robust[0])}，选参集最低获场率为 ${pct(worst(robust)/n)}。`;
     robust.forEach((trial, i) => {
       const group = node("div", "");
       group.append(node("b", switches[i].textContent));
@@ -193,7 +232,7 @@
       byId("robustBars").append(group);
     });
     const floor = group => pct(Math.min(...group.map(c => c.held))/n);
-    byId("robustLimit").textContent = `留出样本里，最低获场率从 ${floor(baseline)} 到了 ${floor(robust)}。代价也很清楚。准点开场时，本来能拿到 ${baseline[0].held} 场，现在只拿到 ${robust[0].held} 场。仅凭这一次比较，还没有理由更换正式策略。`;
+    byId("robustLimit").textContent = `留出样本里，最低获场率从 ${floor(baseline)} 到了 ${floor(robust)}。准点开场时，基线拿到 ${baseline[0].held} 场，跨场景方案拿到 ${robust[0].held} 场。这个比较只覆盖三种假设，不能直接推算真实开场的最优提前量。`;
     byId("robust").hidden = false;
 
     let maxError = 0;

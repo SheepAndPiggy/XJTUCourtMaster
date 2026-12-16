@@ -84,3 +84,37 @@ def test_early_retry_only_follows_explicit_refusal_and_reports_unreached():
     assert [r['at'] for r in result['trace'] if r['event'] == 'send'] == [-500, -350]
     assert result['first_valid_ms'] is None
     assert race(dict(c, loss_pct=100), 1)['attempts'] == 1
+
+
+def test_shared_link_and_queue_distinguish_clock_from_gate():
+    # School 100 ms ahead, release delayed 30 ms: local opening is -70 ms.
+    c = settings(dict(clock_ms=100, skew_ms=30, access_ms=4, queue_ms=12))
+    edge = Inventory(c)
+    head = Inventory(dict(c, judge_after_queue=1))
+    assert edge.open_ms == -70
+    for server in (edge, head):
+        assert server.accept(1, 0, -84) == ("early", 4)
+    # Second arrival leaves the link at -76 but reaches the queue head at -68.
+    assert edge.accept(2, 0, -84) == ("early", 16)
+    assert head.accept(2, 0, -84) == ("won", 16)
+    assert head.trace[-1]["access_ms"] == 8 and head.trace[-1]["queue_ms"] == 8
+
+
+def test_other_venues_add_delay_without_booking_target_courts():
+    c = settings(dict(background=5, burst_ms=100, access_ms=5, queue_ms=80))
+    stock = Inventory(c, seed=1)
+    outcome, wait = stock.accept(0, 1, 100)
+    assert outcome == "won" and stock.owners == {1:0}
+    assert wait >= 255
+    assert stock.trace[0]["queue_ms"] > 0
+
+
+def test_round_limit_only_optional_in_sandbox_and_score_is_win_rate():
+    from app.service.booking_lab import summarize
+    config = settings(dict(connect_pct=100, rivals=0))
+    r = race(config, 8)
+    assert r["attempts"] > 6
+    assert all(t["at"] < config["window_ms"] for t in r["trace"] if t["event"]=="send")
+    samples = [dict(won=i<3, status='confirmed' if i<3 else 'miss',
+                    attempts=9,first_valid_ms=34) for i in range(10)]
+    assert summarize(samples)["score"] == 30

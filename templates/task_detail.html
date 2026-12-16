@@ -213,19 +213,25 @@
             <span class="log-level-tag {{ (item.level or 'info')|lower }}">{{ item.level or 'info' }}</span>
           </div>
           <div class="log-message">{{ item.message }}</div>
+          {% if item.stage == 'booking' and '2 分钟后自动核对' in (item.message or '') %}
+          <small class="text-secondary">这是当次执行时的历史提示。最终结果请看任务总状态和同步订单。</small>
+          {% endif %}
           {% if item.stage == 'booking' and item.detail and item.detail.submission_trace %}
           {% set results = {'SUCCESS':'成功', 'AWAITING_ORDER':'待核单', 'FINISHED':'明确拒绝',
                             'early':'未开放', 'login':'需登录', 'connect':'连接超时', 'not_sent':'未发送'} %}
           <details class="small mt-2">
             <summary>提交时间线 · {{ item.detail.rounds }} 轮</summary>
             <p class="text-secondary mb-1">相对本机计划开放点，负值表示提前。记录的是调用提交接口的时刻，学校实际收到的时间未知。</p>
+            {% if item.detail.http_clock %}
+            <p class="text-secondary">HTTP 响应时钟相对预约机约为 [{{ item.detail.http_clock.lower_ms }}, {{ item.detail.http_clock.upper_ms }}] ms，共 {{ item.detail.http_clock.samples }} 次观测。正值表示对方较快，不能据此确定放号时间。</p>
+            {% endif %}
             <div class="table-responsive">
               <table class="table table-sm text-nowrap">
-                <thead><tr><th>轮次</th><th>通道</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th></tr></thead>
+                <thead><tr><th>轮次</th><th>通道</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th><th>额外等待 (ms)</th></tr></thead>
                 <tbody>
                   {% for event in item.detail.submission_trace %}
                   <tr><td>{{ event.round }}</td><td>{{ event.lane }}</td><td>{{ event.dispatch_ms }}</td>
-                      <td>{{ event.duration_ms }}</td><td>{{ results.get(event.response, '待核实') }}</td></tr>
+                      <td>{{ event.duration_ms }}</td><td>{{ results.get(event.response, '待核实') }}</td><td>{{ event.retry_wait_ms|default('—') }}</td></tr>
                   {% endfor %}
                 </tbody>
               </table>

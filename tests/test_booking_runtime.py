@@ -301,16 +301,22 @@ def test_lost_receipt_is_never_replayed_even_when_transport_raises():
         assert result['submission_trace'][0]['response'] == 'AWAITING_ORDER'
 
 
-def test_connect_retries_have_one_budget_and_stop_at_deadline():
+def test_connect_retries_continue_past_six_and_stop_at_deadline():
     from requests.exceptions import ConnectTimeout
     from app.service.booking_runtime import LIVE_POLICY
-    for duration, expected in [(0, LIVE_POLICY.max_rounds), (11, 1)]:
+    for duration in (0, 11):
         clock = [datetime(2026, 12, 9, 8, 39, 50, tzinfo=ZoneInfo('Asia/Shanghai'))]
         def pay(*args, **kwargs):
             clock[0] += timedelta(seconds=duration)
             raise ConnectTimeout()
         result = run_loop(pay=pay, clock=clock)
-        assert result['attempts'] == result['rounds'] == expected
+        assert result['attempts'] == result['rounds']
+        if duration:
+            assert result['rounds'] == 1
+        else:
+            assert result['rounds'] > 6
+        assert all(-LIVE_POLICY.lead_ms <= r['dispatch_ms'] < LIVE_POLICY.window_ms
+                   for r in result['submission_trace'])
         assert all(r['response'] == 'connect' for r in result['submission_trace'])
         assert result['status'] == 'FAILED'
 
@@ -334,3 +340,94 @@ def test_exact_cas_login_can_return_to_supported_flow_only_over_https():
             session.jump_to_app('demo', store)
         assert session.get.call_count == expected
         session.close()
+
+
+def test_late_open_success_after_seven_explicit_rejections():
+    from app.data.data import BookingResult
+    clock = [datetime(2026, 12, 9, 8, 39, 50, tzinfo=ZoneInfo("Asia/Shanghai"))]
+    sends = []
+
+    def pay(*args, **kwargs):
+        sends.append(clock[0])
+        clock[0] += timedelta(milliseconds=350)
+        if len(sends) <= 7:
+            return BookingResult.from_dict({"result":"0", "message":"请到08：40-21：40再来预订！"})
+        return BookingResult.from_dict({"result":"1", "message":"成功"})
+
+    result = run_loop(pay=pay, clock=clock)
+    assert result["status"] == "SUCCESS" and result["rounds"] == 8
+    assert result["attempt_counters"]["before_open_rejected"] == 7
+    assert sends[1] - sends[0] == timedelta(milliseconds=350)
+    assert result["submission_trace"][0]["retry_wait_ms"] == 0
+    assert result["submission_trace"][-1]["dispatch_ms"] < 10000
+
+
+def test_open_window_spacing_includes_time_in_flight():
+    from app.service.booking_runtime import LIVE_POLICY as p
+    middle = lambda low, high: (low + high) / 2
+    assert p.retry_delay(-8, 1, middle, last_dispatch_ms=-20) == 8
+    assert p.retry_delay(55, 1, middle, last_dispatch_ms=0) == 45
+    assert p.retry_delay(355, 1, middle, last_dispatch_ms=0) == 0
+    assert p.retry_delay(9997, 20, middle, last_dispatch_ms=9800) == 3
+    assert not p.can_send(10000)
+
+
+def test_clock_interval_excludes_stale_and_inconsistent_samples():
+    from collections import deque
+    from email.utils import formatdate
+    from types import SimpleNamespace
+    from threading import Lock
+    from unittest.mock import patch
+    from app.service.crawler import UserSessionManager
+    manager = object.__new__(UserSessionManager)
+    manager._clock_offset_samples = deque(maxlen=24)
+    manager._lock = Lock()
+    base = 1760000000
+
+    def add(start, latency=.04, offset=.27, age="0"):
+        response = SimpleNamespace(
+            _xjt_recorded_before_ts=base+start, history=[], status_code=200,
+            headers={"Date": formatdate(base+start+latency/2+offset, usegmt=True), "Age":age})
+        with patch("app.service.crawler.time.time", return_value=base+start+latency):
+            manager._record_clock_offset_sample(response)
+
+    for start in (.09, .69, .74, .86):
+        add(start)
+    add(1.3, latency=.95, offset=5)
+    add(2.3, offset=5, age="1")
+    with patch("app.service.crawler.time.time", return_value=base+3):
+        obs = manager.clock_observation()
+        assert obs["samples"] == 4
+        assert obs["lower_ms"] <= 270 <= obs["upper_ms"]
+    with patch("app.service.crawler.time.time", return_value=base+40):
+        assert manager.clock_observation() is None
+    add(3.5, offset=-2)
+    with patch("app.service.crawler.time.time", return_value=base+4):
+        assert manager.clock_observation() is None
+
+
+def test_receipt_recovery_is_read_only_and_uses_consistent_offsets():
+    from services import _order_check_offsets, BackgroundJobManager
+    from app.service.booking_runtime import ORDER_CHECK_SECONDS
+    assert _order_check_offsets({}) == ORDER_CHECK_SECONDS == (3, 15, 60, 180, 600)
+    manager = object.__new__(BackgroundJobManager)
+    manager.config = {}
+    before = datetime.now(ZoneInfo("Asia/Shanghai"))
+    due = manager._compute_order_sync_run_at({"status_raw":"AWAITING_ORDER"})
+    assert 3 <= (due - before).total_seconds() < 4
+    assert _order_check_offsets({"ORDER_SYNC_DELAY_SECONDS":4, "ORDER_SYNC_RETRY_INTERVALS":"3,6,12"}) == (4,6,12)
+    assert _order_check_offsets({"ORDER_SYNC_RETRY_INTERVALS":"bad"}) == ORDER_CHECK_SECONDS
+
+
+def test_failed_order_association_never_counts_as_verified_check():
+    from unittest.mock import Mock
+    from services import BackgroundJobManager
+    manager = object.__new__(BackgroundJobManager)
+    db = Mock()
+    db.get_booking_job.return_value = dict(status_raw="AWAITING_ORDER", user_key="demo")
+    manager._db = lambda: db
+    manager.bridge = Mock()
+    manager.bridge.sync_user_orders.return_value = dict(ok=True, reconciliation_ok=False)
+    manager.run_order_sync_job(42)
+    assert not any(call.args[1] == "order_check_done" for call in db.add_job_log.call_args_list)
+    manager.bridge.book_payload.assert_not_called()

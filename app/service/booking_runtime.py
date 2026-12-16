@@ -17,23 +17,29 @@ class WindowPolicy:
     """Shared by scheduled bookings and the isolated race simulator. Units: ms."""
     lead_ms: int = 20
     connect_ms: int = 800
-    read_ms: int = 4500
+    read_ms: int = 6500
     retry_ms: int = 100
-    max_rounds: int = 6
     window_ms: int = 10000
 
-    def retry_delay(self, elapsed_ms, failures, uniform=random.uniform):
+    def retry_delay(self, elapsed_ms, failures, uniform=random.uniform, *, last_dispatch_ms=None):
         # Only for explicit rejection or a known pre-send failure. Never replay a lost receipt.
         if elapsed_ms < 0:
             return -elapsed_ms
         base = min(1200, self.retry_ms * 2 ** min(max(failures - 1, 0), 4))
-        return min(max(0, self.window_ms - elapsed_ms), uniform(base * .8, base * 1.2))
+        spacing = uniform(base * .8, base * 1.2)
+        # The previous request was already in flight for part of this interval.
+        # With multiple lanes use the latest dispatch, after all replies are known.
+        if last_dispatch_ms is not None:
+            spacing -= max(0, elapsed_ms - last_dispatch_ms)
+        return min(max(0, self.window_ms - elapsed_ms), max(0, spacing))
 
-    def can_send(self, elapsed_ms, rounds):
-        return -self.lead_ms <= elapsed_ms < self.window_ms and rounds < self.max_rounds
+    def can_send(self, elapsed_ms):
+        return -self.lead_ms <= elapsed_ms < self.window_ms
 
 
 LIVE_POLICY = WindowPolicy()
+# Seconds since submission finished, not intervals between checks.
+ORDER_CHECK_SECONDS = (3, 15, 60, 180, 600)
 
 
 @dataclass(frozen=True)

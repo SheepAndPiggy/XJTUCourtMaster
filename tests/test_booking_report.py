@@ -54,10 +54,24 @@ def test_strategy_grid_and_disjoint_validation():
             assert 0 <= c["wins"] <= N and 0 <= c["held"] <= N
             assert c["held"] - base["held"] == c["gain"] - c["loss"]
             assert 0 <= c["gain"] + c["loss"] <= N
-        winner = max((c for c in cells if c["calls"] <= 2.5*N), key=lambda c: (c["wins"], -c["calls"]))
+        winner = max(cells, key=lambda c: (c["wins"], -c["calls"]))
         for c in (base, winner):
             config = settings({**CASES[name], "lead_ms":c["lead"], "early_gap_ms":c["gap"]})
             wins, calls, _ = sample(config, TRAIN, N)
             assert (sum(wins), calls) == (c["wins"], c["calls"])
             wins, calls, unknown = sample(config, HOLDOUT, N)
             assert (sum(wins), calls, unknown) == (c["held"], c["cost"], c["uncertain"])
+
+
+def test_campus_profiles_share_valid_data_with_the_report():
+    from scripts.build_booking_report import campus_experiment
+    cases = DATA["campus"]
+    assert len(cases) == 40
+    assert {(c['clock'], c['background'], c['judge']) for c in cases} == {
+        (clock, load, rule) for clock in (-300,-150,0,150,300)
+        for load in (0,100,260,450) for rule in (0,1)}
+    for c in cases:
+        assert c["direct"] <= c["wins"] <= c["reached"] <= N
+        assert c["access"] >= 4 and c["queue"] >= 0
+        assert c["calls"] >= N
+    assert campus_experiment(-300, 260, 0) in cases

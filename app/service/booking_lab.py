@@ -11,7 +11,7 @@ from statistics import mean, median
 from threading import BoundedSemaphore, Thread
 from time import monotonic, sleep
 
-from .booking_runtime import BookingTiming, LIVE_POLICY, WindowPolicy
+from .booking_runtime import BookingTiming, LIVE_POLICY, ORDER_CHECK_SECONDS, WindowPolicy
 
 
 RUN_SLOT = BoundedSemaphore(1)
@@ -23,19 +23,24 @@ PARAMETERS = {
         ("warm_ms", "准备提前量 · ms", 12000, 0, 60000),
         ("lanes", "每轮并发数", 1, 1, 3),
         ("early_gap_ms", "未开放后间隔 · ms（0 自动）", 0, 0, 2000),
-        ("max_rounds", "最多轮数", LIVE_POLICY.max_rounds, 1, 12),
+        ("max_rounds", "对照实验轮数上限（0 只按时间）", 0, 0, 12),
         ("retry_ms", "重试基准 · ms", LIVE_POLICY.retry_ms, 30, 1500),
         ("connect_ms", "连接超时 · ms", LIVE_POLICY.connect_ms, 100, 3000),
         ("read_ms", "回执超时 · ms", LIVE_POLICY.read_ms, 200, 8000),
         ("window_ms", "开放后窗口 · ms", LIVE_POLICY.window_ms, 500, 10000),
-        ("confirm_ms", "首次核单等待 · ms", 15000, 1000, 120000),
+        ("confirm_ms", "首次核单等待 · ms", ORDER_CHECK_SECONDS[0] * 1000, 1000, 120000),
     ],
     "模拟环境": [
         ("rivals", "竞争脚本数", 6, 0, 24),
         ("courts", "顺序候选场地数", 3, 1, 8),
         ("rival_ms", "对手首发偏移 · ms", 0, -500, 1000),
         ("spread_ms", "对手时间波动 ± ms", 100, 0, 1000),
-        ("skew_ms", "开放偏移 · ms（负值早开）", 0, -500, 500),
+        ("clock_ms", "学校时钟领先 · ms", 0, -1500, 1500),
+        ("skew_ms", "业务开门偏移 · ms（负值早开）", 0, -500, 500),
+        ("background", "同期其他场馆请求数", 0, 0, 600),
+        ("burst_ms", "集中到达持续时间 · ms", 800, 100, 3000),
+        ("access_ms", "校园网瓶颈每请求占用 · ms", 0, 0, 20),
+        ("judge_after_queue", "排到队首再判断开放", 0, 0, 1),
         ("skew_range_ms", "开放波动 ± ms", 0, 0, 500),
         ("prepare_ms", "准备耗时 · ms", 3000, 0, 30000),
         ("transit_ms", "单程网络延迟 · ms", 110, 1, 1500),
@@ -68,16 +73,32 @@ def settings(data):
 
 class Inventory:
     """Serialize arrivals in server order, with one reservation per actor and court."""
-    def __init__(self, config):
+    def __init__(self, config, seed=0):
         self.config = config
         self.owners = {}
         self.visible = {}
-        self.busy_until = -10000
+        self.access_free = self.busy_until = float("-inf")
         self.trace = []
+        self.open_ms = config["skew_ms"] - config["clock_ms"]
+        # Arrivals at the shared bottleneck, in the local scheduler's clock.
+        # Other venues add traffic but cannot take any of the target courts.
+        rand = Random(seed * 1009 + 101)
+        half = config["burst_ms"] / 2
+        self.background = sorted((rand.uniform(-half, half) for _ in range(config["background"])),
+                                 reverse=True)
+
+    def _enqueue(self, at):
+        self.access_free = max(at, self.access_free) + self.config["access_ms"]
+        service_start = max(self.access_free, self.busy_until)
+        self.busy_until = service_start + self.config["queue_ms"]
+        return self.access_free, service_start
 
     def accept(self, actor, court, at):
-        c = self.config
-        if at < c["skew_ms"]:
+        while self.background and self.background[-1] <= at:
+            self._enqueue(self.background.pop())
+        arrived, start = self._enqueue(at)
+        judged = start if self.config["judge_after_queue"] else arrived
+        if judged < self.open_ms:
             reply = "early"
         elif actor in self.visible:
             reply = "duplicate"
@@ -86,20 +107,19 @@ class Inventory:
         else:
             reply = "won"
             self.owners[court] = actor
-            self.visible[actor] = at + c["visible_ms"]
-        wait = max(0, self.busy_until - at)
-        self.busy_until = at + wait + c["queue_ms"]
-        self.trace.append(dict(at=round(at, 1), actor=actor, court=court + 1, event=reply))
-        return reply, wait
+            self.visible[actor] = judged + self.config["visible_ms"]
+        self.trace.append(dict(at=round(judged, 1), actor=actor, court=court + 1, event=reply,
+                               access_ms=round(arrived-at, 1), queue_ms=round(start-arrived, 1)))
+        return reply, start - at
 
 
-def race(c, seed, *, legacy=False, http=False):
+def race(c, seed, *, legacy=False, http=False, wait_after_reply=False):
     """One race. The same client scripts run on an event clock or local HTTP."""
     policy = WindowPolicy(**{key: c[key] for key in asdict(LIVE_POLICY)})
     old_clock = BookingTiming(datetime(2000, 1, 1), 3.85)
-    # Independent opening jitter, identical for all policies with the same seed.
+    # Independent release jitter, identical for all policies with the same seed.
     offset = c["skew_ms"] + Random(seed * 1009 + 100).randint(-c["skew_range_ms"], c["skew_range_ms"])
-    stock = Inventory({**c, "skew_ms": offset})
+    stock = Inventory({**c, "skew_ms": offset}, seed)
     attempts = 0
     receipts = []
     status = "miss"
@@ -120,17 +140,20 @@ def race(c, seed, *, legacy=False, http=False):
         else:
             at = max(-lead, c["prepare_ms"] - c["warm_ms"])
             court = 0
-        for turn in range(12 if legacy and not actor else 4 if actor else policy.max_rounds):
+        # Only the simulated opponents and explicit historical controls cap rounds.
+        limit = 4 if actor else 12 if legacy else c["max_rounds"]
+        for turn in (range(limit) if limit else count()):
             deadline = 10000 if actor else policy.window_ms
             if at >= deadline or court >= c["courts"]:
                 return
-            if not actor and not legacy and not policy.can_send(at, turn):
+            if not actor and not legacy and not policy.can_send(at):
                 return
             if http:
                 sleep(max(0, (at - now()) / scale))
                 at = max(now(), at)
                 if at >= deadline:
                     return
+            sent_at = at
             replies = []
             # Wait for all lanes before moving on to another court.
             for lane in range(1 if actor else c["lanes"]):
@@ -169,7 +192,7 @@ def race(c, seed, *, legacy=False, http=False):
             if "unknown" in kinds or "duplicate" in kinds:
                 if not actor:
                     status = "uncertain"
-                    for delay in (c["confirm_ms"], 60000, 120000, 300000, 600000):
+                    for delay in (c["confirm_ms"], *(t * 1000 for t in ORDER_CHECK_SECONDS[1:])):
                         if delay < c["confirm_ms"]:
                             continue
                         if stock.visible.get(0, float("inf")) <= at + delay:
@@ -189,7 +212,8 @@ def race(c, seed, *, legacy=False, http=False):
                 # Simulation only. Never overlap waves or retry an ambiguous receipt.
                 at += c["early_gap_ms"]
             else:
-                at += policy.retry_delay(at, turn + 1, rand.uniform)
+                at += policy.retry_delay(at, turn + 1, rand.uniform,
+                                         last_dispatch_ms=None if wait_after_reply else sent_at)
 
     clients = [client(i) for i in range(c["rivals"] + 1)]
     if not http:
@@ -215,7 +239,7 @@ def race(c, seed, *, legacy=False, http=False):
     trace = sorted(stock.trace + receipts, key=lambda row: row["at"])
     first = next((r["at"] for r in stock.trace if r["actor"] == 0 and r["event"] != "early"), None)
     return dict(status=status, won=0 in stock.visible, attempts=attempts, trace=trace,
-                open_ms=offset, first_valid_ms=None if first is None else round(first - offset, 1))
+                open_ms=stock.open_ms, first_valid_ms=None if first is None else round(first - stock.open_ms, 1))
 
 
 def _run_http(clients, stock, now, scale, c):
@@ -278,8 +302,7 @@ def summarize(results):
     worst = min(mean(r["won"] for r in results[i::5]) for i in range(5))
     requests = mean(r["attempts"] for r in results)
     valid = [r["first_valid_ms"] for r in results if r["first_valid_ms"] is not None]
-    score = 50 * wins/n + 25 * (direct + recovered)/n + 15 * worst + 10 * direct/n
-    score -= min(10, 2 * max(0, requests - 1))
+    score = 100 * wins / n
     return dict(score=round(max(0, score), 1), wins=wins, direct=direct, recovered=recovered,
                 reached=len(valid), first_valid_ms=round(median(valid), 1) if valid else None,
                 uncertain=uncertain, worst=round(100 * worst, 1), requests=round(requests, 2))
@@ -288,7 +311,7 @@ def summarize(results):
 def compare(c):
     outputs = {}
     for label, config in (("trial", c), ("live", {**c, **asdict(LIVE_POLICY),
-                                               "warm_ms": 12000, "confirm_ms": 15000, "early_gap_ms": 0}),
+                                               "warm_ms": 12000, "confirm_ms": ORDER_CHECK_SECONDS[0]*1000, "early_gap_ms": 0, "max_rounds": 0}),
                           ("legacy", {**c, "window_ms": 10000, "confirm_ms": 120000, "warm_ms": 12000})):
         rows = [race(config, c["seed"] + i, legacy=label == "legacy") for i in range(c["runs"])]
         outputs[label] = summarize(rows)

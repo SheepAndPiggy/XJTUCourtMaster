@@ -81,7 +81,7 @@ from app.service.crawler import (  # noqa: F401
     UserSessionManager,  # type: ignore  # noqa: E402
 )
 
-from app.service.booking_runtime import BookingLaneSessions, LIVE_POLICY
+from app.service.booking_runtime import BookingLaneSessions, LIVE_POLICY, ORDER_CHECK_SECONDS
 
 logger = logger_set_up(__name__)
 
@@ -4141,6 +4141,17 @@ BOOKING_COORDINATOR = UserBookingCoordinator()
 # ---------------------------------------------------------------------------
 
 
+def _order_check_offsets(config):
+    """首次调度和重启恢复使用同一组相对结束时刻的偏移。"""
+    raw = _cfg(config, "ORDER_SYNC_RETRY_INTERVALS", "")
+    try:
+        seconds = tuple(int(v.strip()) for v in str(raw).split(",") if v.strip()) or ORDER_CHECK_SECONDS
+        first = max(1, int(_cfg(config, "ORDER_SYNC_DELAY_SECONDS", seconds[0])))
+        return (first,) + tuple(sorted({s for s in seconds[1:] if s > first}))
+    except (TypeError, ValueError):
+        return ORDER_CHECK_SECONDS
+
+
 class LegacyBookingBridge:
     TERMINAL_MESSAGES = {
         "未支付",
@@ -4388,7 +4399,11 @@ class LegacyBookingBridge:
         self, result: Optional[BookingResult]
     ) -> bool:
         msg = self._result_message(result)
-        return bool(msg and "请到8:40-21:40再来预定" in msg)
+        if not msg or self._is_success_result(result):
+            return False
+        normalized = re.sub(r"\s+", "", msg.replace("：", ":"))
+        return bool(re.fullmatch(r"请到0?8:40[-~至—]21:40再来预[定约][！!。]?", normalized)
+                    or normalized.rstrip("！!。") in {"未到可预定时间", "未到可预约时间"})
 
     def _is_success_result(self, result: Optional[BookingResult]) -> bool:
         """
@@ -4460,7 +4475,10 @@ class LegacyBookingBridge:
         msg = self._result_message(result) or "无返回消息"
 
         if self._submission_needs_confirmation(result):
-            return "AWAITING_ORDER", "回执不完整，已停止提交，约 15 秒后开始核对本人订单。请勿重复预约。"
+            delay = _order_check_offsets(getattr(self, "config", {}))[0]
+            return "AWAITING_ORDER", (
+                f"学校可能已经收到请求，约 {delay} 秒后首次自动核单。如未确认会继续核对，请勿重复预约。"
+            )
         if self._is_success_result(result):
             return "SUCCESS", msg
 
@@ -5010,6 +5028,7 @@ class LegacyBookingBridge:
 
         db = Database(self.config)
         reconciled: List[Dict[str, Any]] = []
+        reconciliation_ok = True
         try:
             saved = db.upsert_user_order_sync_rows(user_key, flat_rows)
             # 幽灵成功校正：订单里存在的场次，若对应任务被判过失败，纠正为 SUCCESS。
@@ -5018,6 +5037,7 @@ class LegacyBookingBridge:
                     user_key, window_days=5
                 )
             except Exception as exc:
+                reconciliation_ok = False
                 logger.warning(
                     f"⚠️订单同步后任务状态校正异常（不影响入库）：user={user_key}, error={exc}"
                 )
@@ -5025,6 +5045,8 @@ class LegacyBookingBridge:
             db.close()
 
         message = f"订单同步完成：读取 {len(all_orders)} 条订单、解析 {len(flat_rows)} 条场次明细"
+        if not reconciliation_ok:
+            message += "，订单已保存，预约任务关联仍待核对"
         if reconciled:
             message += f"；校正 {len(reconciled)} 个误判任务为成功"
         return {
@@ -5032,6 +5054,7 @@ class LegacyBookingBridge:
             "orders": len(all_orders),
             "details": len(flat_rows),
             "saved": int(saved or 0),
+            "reconciliation_ok": reconciliation_ok,
             "reconciled": len(reconciled),
             "reconciled_jobs": reconciled,
             "message": message,
@@ -5583,6 +5606,9 @@ class LegacyBookingBridge:
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
             start_dt = open_dt - timedelta(seconds=loop_lead_seconds)
         end_dt = open_dt + timedelta(milliseconds=LIVE_POLICY.window_ms)
+        # Wall time determines the scheduled opening. A backward clock step must not
+        # extend the submission window indefinitely.
+        deadline = pytime.monotonic() + max(0, (end_dt - now_local).total_seconds())
 
         self._set_runtime_snapshot(
             booking_job_id,
@@ -5658,8 +5684,7 @@ class LegacyBookingBridge:
                 )
                 return final
 
-            # 提前发送点只是本机调度参数，不是学校已开放或学校时钟已校准的证据。
-            # 重试阶段始终以名义开放时刻判定；保留现有首次发送提前量。
+            # 开放点使用预约机本地时钟。网关时差仅作为诊断信息保留。
             time_sep = 0.0
             time_sync_ok = None
             school_clock_offset = None
@@ -5677,7 +5702,14 @@ class LegacyBookingBridge:
 
             def _next_submit_retry_wait(now_dt: datetime) -> float:
                 elapsed = (now_dt - nominal_open_dt).total_seconds() * 1000
-                return LIVE_POLICY.retry_delay(elapsed, rounds, random.uniform) / 1000
+                # 等待所有通道返回后，从最后一个发出的通道起算间隔。
+                batch = submission_trace[attempts_before_batch:]
+                latest = max(batch, key=lambda entry: entry["dispatch_ms"], default=None)
+                wait_ms = LIVE_POLICY.retry_delay(elapsed, rounds, random.uniform,
+                                                 last_dispatch_ms=latest["dispatch_ms"] if latest else None)
+                if latest and now_dt < end_dt:
+                    latest["retry_wait_ms"] = round(wait_ms, 1)
+                return wait_ms / 1000
 
             def _update_runtime_snapshot(**extra: Any) -> None:
                 snapshot = {
@@ -6000,6 +6032,13 @@ class LegacyBookingBridge:
             def _finish_booking(final: Dict[str, Any]) -> Dict[str, Any]:
                 final["submission_trace"] = sorted(submission_trace, key=lambda item: item["attempt"])
                 final["rounds"] = rounds
+                # 不在提交临界路径采样或等待网络。诊断不可用不能覆盖预约结果。
+                try:
+                    evidence = rt.manager.clock_observation()
+                    if isinstance(evidence, dict):
+                        final["http_clock"] = evidence
+                except Exception:
+                    logger.warning("无可用的 HTTP 时钟观测")
                 _stop_realtime_captcha_refill()
                 nonlocal heartbeat_db
                 if heartbeat_db is not None:
@@ -6163,7 +6202,7 @@ class LegacyBookingBridge:
                         )
                         return _finish_booking(final)
 
-                    if now_dt < start_dt:
+                    if now_dt < start_dt and pytime.monotonic() < deadline:
                         import time as _time
     
                         _update_runtime_snapshot(
@@ -6209,11 +6248,9 @@ class LegacyBookingBridge:
                             _start_realtime_captcha_refill()
     
                     now_dt = _server_now()
-                    if now_dt >= end_dt or rounds >= LIVE_POLICY.max_rounds:
+                    if now_dt >= end_dt or pytime.monotonic() >= deadline:
                         status, message = self._booking_status_from_result(last_result)
-                        if rounds >= LIVE_POLICY.max_rounds:
-                            message = f"已达到 {rounds} 轮提交上限，最后结果：{message}"
-                        elif last_result is None:
+                        if last_result is None:
                             status, message = "FAILED", "抢场窗口结束，未获得有效结果"
     
                         final = {
@@ -6380,7 +6417,8 @@ class LegacyBookingBridge:
                         submit_now_dt = _server_now()
                         delta_ms = (submit_now_dt - nominal_open_dt).total_seconds() * 1000
                         if (submit_stop_event.is_set() or coordinator_stop.is_set()
-                                or submit_now_dt < submit_start_dt or not LIVE_POLICY.can_send(delta_ms, rounds)):
+                                or submit_now_dt < submit_start_dt or pytime.monotonic() >= deadline
+                                or not LIVE_POLICY.can_send(delta_ms)):
                             rt.manager.release_captcha_bundle(user_key, bundle)
                             return
                         with attempt_lock:
@@ -6641,11 +6679,11 @@ class LegacyBookingBridge:
                         )
                         import time as _time
     
-                        if rounds < LIVE_POLICY.max_rounds:
+                        if wait_seconds > 0:
                             _time.sleep(wait_seconds)
                         continue
     
-                    if self._is_occupied_result(result) and not specified_field:
+                    if self._is_occupied_result(result) and not specified_field and not self._is_success_result(result):
                         result_counters["occupied"] += 1
                         # 2026-10-30 修复：只排除"这个场地的这个池"，
                         # 不能只记 stock_id —— 同一时段多个场地共享一个
@@ -6721,8 +6759,9 @@ class LegacyBookingBridge:
                     result_counters[counter] = result_counters.get(counter, 0) + 1
                     _update_runtime_snapshot(stage="retry_current_candidate", attempt=attempt,
                                              last_result_message=result_message)
-                    if rounds < LIVE_POLICY.max_rounds:
-                        pytime.sleep(_next_submit_retry_wait(_server_now()))
+                    wait_seconds = _next_submit_retry_wait(_server_now())
+                    if wait_seconds > 0:
+                        pytime.sleep(wait_seconds)
 
             finally:
                 # 无论循环正常结束还是抛出异常，都确保实时补码线程被停止、
@@ -6920,7 +6959,7 @@ class BackgroundJobManager:
         now = datetime.now(tz)
         if (row or {}).get("status_raw") == "AWAITING_ORDER":
             # Use configurable delay to allow upstream order creation latency
-            delay_seconds = max(10, int(_cfg(self.config, "ORDER_SYNC_DELAY_SECONDS", 15)))
+            delay_seconds = _order_check_offsets(self.config)[0]
             return now + timedelta(seconds=delay_seconds)
         booking_dt = _parse_dt((row or {}).get("booking_run_at")) or now
         if booking_dt.tzinfo is None:
@@ -6994,6 +7033,8 @@ class BackgroundJobManager:
             if not result.get("ok"):
                 raise RuntimeError(str(result.get("message") or "订单同步未完成"))
             if row.get("status_raw") == "AWAITING_ORDER":
+                if not result.get("reconciliation_ok", True):
+                    raise RuntimeError("订单已同步，但关联任务失败，等待下次核对")
                 db.add_job_log(booking_job_id, "order_check_done", "INFO", "本人订单核对完成")
             db.add_job_log(
                 booking_job_id,
@@ -7034,14 +7075,9 @@ class BackgroundJobManager:
             # Recover read-only confirmations after restart, including delayed upstream orders.
             # Use configurable retry strategy
             max_retries = max(1, int(_cfg(self.config, "ORDER_SYNC_MAX_RETRIES", 5)))
-            retry_intervals_config = str(_cfg(self.config, "ORDER_SYNC_RETRY_INTERVALS", "15,60,120,300,600"))
-            try:
-                retry_intervals = [int(x.strip()) for x in retry_intervals_config.split(",") if x.strip()]
-                if not retry_intervals:
-                    retry_intervals = [15, 60, 120, 300, 600]
-            except (ValueError, AttributeError):
-                retry_intervals = [15, 60, 120, 300, 600]
-            
+            retry_intervals = _order_check_offsets(self.config)
+            max_retries = min(max_retries, len(retry_intervals))
+
             for pending in db._fetchall(
                 """SELECT j.job_id, j.last_booking_at,
                           (SELECT COUNT(*) FROM booking_job_log l WHERE l.job_id=j.job_id
@@ -7070,9 +7106,7 @@ class BackgroundJobManager:
                     continue
                 
                 if self.scheduler.get_job(sync_id) is None:
-                    # Use exponentially increasing intervals with configurable delays
-                    delay_index = min(checks, len(retry_intervals) - 1)
-                    delay_seconds = retry_intervals[delay_index]
+                    delay_seconds = retry_intervals[checks]
                     due = max(now_local, finished + timedelta(seconds=delay_seconds))
                     self.scheduler.add_job(self.run_order_sync_job, trigger="date", run_date=due.replace(tzinfo=tz),
                                            args=[job_id], id=sync_id, replace_existing=True)

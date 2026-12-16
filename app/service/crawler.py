@@ -1681,40 +1681,44 @@ class UserSessionManager:
             return None
 
     def _record_clock_offset_sample(self, response: "requests.Response") -> None:
-        """从响应 Date 头测学校时钟偏移并去抖记录（S2）。
-
-        偏移 = school_utc - local_utc（秒），用请求往返中点近似减少 RTT 影响，
-        取中位数去抖。仅用于诊断/日志，不直接改写提交窗口，避免引入振荡。
-        """
+        """复用已有请求的整秒 Date，只记录可能的 HTTP 时差范围。"""
         try:
-            date_header = response.headers.get("Date")
-            if not date_header:
+            end = time.time()
+            start = response._xjt_recorded_before_ts
+            if (response.status_code != 200 or response.history
+                    or not 0 <= end - start <= 0.5 or response.headers.get("Age", "0") != "0"):
                 return
-            server_dt = parsedate_to_datetime(date_header)
-            if server_dt.tzinfo is None:
-                server_dt = server_dt.replace(tzinfo=timezone.utc)
-            # 用本地发请求前一刻近似往返中点，进一步消除单向时延偏差。
-            before_ts = getattr(response, "_xjt_recorded_before_ts", None)
-            if before_ts is None:
-                before_ts = time.time()
-            sep = server_dt.timestamp() - before_ts
-            if abs(sep) <= 120:
-                with self._lock:
-                    self._clock_offset_samples.append(sep)
-        except Exception:
+            stamp = parsedate_to_datetime(response.headers["Date"])
+            if stamp.tzinfo is None:
+                return
+            second = stamp.timestamp()
+            if abs(second - end) > 120:
+                return
+            # 生成响应的时刻位于 [start,end]，Date 的秒内小数未知。
+            with self._lock:
+                self._clock_offset_samples.append((end, second - end, second + 1 - start))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
             return
 
-    def get_clock_offset_seconds(self) -> Optional[float]:
-        """学校时钟偏移（秒）的中位数（偶数取中间两值平均）；未测量时 None。"""
+    def clock_observation(self):
+        """HTTP 网关可能与放号系统不同步；不把响应头当作业务时钟。"""
+        now = time.time()
         with self._lock:
-            samples = list(self._clock_offset_samples)
-        if not samples:
+            recent = [(lo, hi) for end, lo, hi in self._clock_offset_samples if 0 <= now - end <= 30]
+        if len(recent) < 4:
             return None
-        samples.sort()
-        n = len(samples)
-        if n % 2 == 1:
-            return float(samples[n // 2])
-        return float((samples[n // 2 - 1] + samples[n // 2]) / 2.0)
+        lower = max(lo for lo, _ in recent)
+        upper = min(hi for _, hi in recent)
+        if lower >= upper:
+            return None
+        return {"lower_ms": round(lower * 1000, 1), "upper_ms": round(upper * 1000, 1),
+                "samples": len(recent)}
+
+    def get_clock_offset_seconds(self) -> Optional[float]:
+        observation = self.clock_observation()
+        if observation is None:
+            return None
+        return (observation["lower_ms"] + observation["upper_ms"]) / 2000
 
     def get_captcha_result(self, user_key, *, session_override: Optional[UserSession] = None):
         """

@@ -149,7 +149,7 @@
         <div><b>准备</b><p>登录、场次和提交前准备合并为 <i>R</i>。本例准备提前 12 秒开始，耗时 3 秒，取 <i>J</i> = 0。</p></div>
         <div><b>到达</b><p>连接可能失败。进入服务端的请求按到达顺序争夺库存，同一人或同一场地最多分配一次。</p></div>
         <div><b>回执</b><p>队列等待 <i>Q</i>、处理 <i>H</i> 和回程 <i>D</i> 决定何时知道结果。没有回执时，转入核单。</p></div>
-        <div><b>下一步</b><p>被占用就换场，明确未开放才按设定等待。后续请求仍受轮数上限和截止时间约束。</p></div>
+        <div><b>下一步</b><p>被占用就换场，明确未开放才按设定等待。过了开放后 10 秒，就不再发起下一轮。</p></div>
       </div>
       <details class="model-notes">
         <summary>把流程写成递推式，查看场景参数与局限</summary>
@@ -162,17 +162,59 @@
           <div>
             <p>常规单程延迟在 40–180 ms 间均匀抽样，上下行独立。基础处理 330 ms，15% 的请求额外等待 1.8–4.5 秒。连接失败率 4%，回执丢失率 5%，订单延迟 8 秒可见。</p>
             <p>波动场景将 Δ 设为 −300 到 300 ms 间均匀抽取的整数。拥堵场景保留开场波动，单程改为 60–420 ms，慢响应率 55%，丢回执率 20%，订单延迟 45 秒可见。</p>
-            <p>每位对手从三片中随机选一片，首发时间在 ±100 ms 内，最多 4 轮。我们单路提交，最多 6 轮，10 秒内启动。连接超时 800 ms，回执超时 4.5 秒。这里把三片场地视为独立库存。遇到共享配额、热门场偏好或临时登录失效，模型可能高估候选场地带来的好处。后台拥塞还可能让多条请求一起变慢，本次没有拟合这种相关性。</p>
+            <p>每位对手从三片中随机选一片，首发时间在 ±100 ms 内，最多 4 轮。我们单路提交，按时间停止，不限总轮数。连接超时 800 ms，回执超时 6.5 秒。这里把三片场地视为独立库存。遇到共享配额、热门场偏好或临时登录失效，模型可能高估候选场地带来的好处。后台拥塞还可能让多条请求一起变慢，本次没有拟合这种相关性。</p>
           </div>
         </div>
       </details>
+      <h3>八点四十，整座校园都在点。</h3>
+      <p class="paper-lead">隔壁球馆有人订篮球场。他不抢你看中的那片羽毛球场，却可能和你挤在同一个出口，或者排在同一个业务队列里。还有一件事，两边的钟未必走在一起。</p>
+      <div class="objective campus-equation">实际开放点 = 业务延迟 − 学校时钟领先量</div>
+      <p class="formula-note">以预约机的 08:40:00 为零点。学校的钟如果慢 300 ms，就算学校准时放号，预约机也得等到 08:40:00.300。下面固定业务延迟为零，单独看时钟和拥堵。</p>
+      <figure class="paper-map" id="campusFigure" hidden>
+        <div class="map-head">
+          <div class="fig-index">图 3A &nbsp; / &nbsp; 同一波流量，两种判定时刻</div>
+          <div class="map-switch" role="group" aria-label="学校在哪里检查是否开放">
+            <button type="button" data-judge="0" aria-pressed="true">到达入口时</button>
+            <button type="button" data-judge="1" aria-pressed="false">排到队首时</button>
+          </div>
+        </div>
+        <div class="campus-controls">
+          <div>
+            <label class="paper-range" for="clockShift">学校时钟 <output id="clockLabel"></output></label>
+            <input id="clockShift" type="range" min="-300" max="300" step="150" value="-300">
+          </div>
+          <div>
+            <label class="paper-range" for="campusLoad">其他场馆请求 <output id="loadLabel"></output></label>
+            <input id="campusLoad" type="range" min="0" max="3" step="1" value="2">
+          </div>
+        </div>
+        <div id="campusResult" aria-live="polite">
+          <p id="gateNote"></p>
+          <div class="campus-delay"><span>校园出口</span><div><i id="accessBar"></i></div><b id="accessTime"></b></div>
+          <div class="campus-delay"><span>业务排队</span><div><i id="serverBar"></i></div><b id="serverTime"></b></div>
+          <small>首次进入公共链路的本方请求，两个阶段分别取中位数。横轴均为 0–3,000 ms。</small>
+          <table>
+            <thead><tr><th>方案</th><th>实际获场率</th><th>未确认局数</th><th>尝试 / 局</th></tr></thead>
+            <tbody id="campusRows"></tbody>
+          </table>
+          <p id="campusNote"></p>
+        </div>
+        <figcaption>每种组合模拟 1,024 局。前版最多 6 轮，收到明确拒绝后再退避，读取超时 4.5 秒。新版按截止时间停止，已等待的时间计入退避，读取超时 6.5 秒。两组都提前 20 ms 首发，回执不明就核单。这是整套策略的对照，无法单独归因于取消轮数上限。</figcaption>
+      </figure>
+      <details class="model-notes">
+        <summary>两个队列怎样算？为什么看到的延迟可能不一样？</summary>
+        <p>假设其他场馆的请求集中在零点前后各 400 ms 内，独立均匀地到达校园出口。它们和六个对手、本方共享两段先进先出队列。每个请求依次占用出口 4 ms、业务队列的服务位 12 ms。这里用一个等效服务位近似后台吞吐能力。参数是压力测试假设，尚未测得校园网带宽或学校处理能力。</p>
+        <div class="paper-eq"><div>出口离开时刻 &nbsp; L<sub>k</sub> = max(A<sub>k</sub>, L<sub>k−1</sub>) + 4</div><div>业务处理开始 &nbsp; B<sub>k</sub> = max(L<sub>k</sub>, B<sub>k−1</sub> + 12)</div></div>
+        <p>这里 A 是抵达校园出口的时间。前一种规则在 L 判断能否下单，后一种在 B 判断。回执还要等处理与回程。排队有时会把一笔早到的请求推过开场线，这解释了为什么更堵未必每次都更难订。若校方实际采用不同的排序、限流或放号规则，结果也会变。</p>
+        <p>这组实验只改公共队列和时钟，沿用常规链路的独立波动。前后版本复用种子 100000–101023。下方策略热图另做单队列对照，不受此处滑块影响。学校入口的 HTTP 时钟只提供参考范围，单凭响应头不能知道库存实际放出的时刻。</p>
+      </details>
       <h3>用同一批对手，挑出一个方案</h3>
-      <p class="paper-lead">只调两件事。第一次提前多少毫秒 <i>d</i>，被告知还没开放后等多久 <i>g</i>。每局平均最多尝试 2.5 次，在这个预算里选获场率最高的组合。</p>
-      <div class="objective"><span>θ<sup>∗</sup> = arg max<sub>θ</sub> <span class="frac-text">Σ W<sub>i</sub>(θ) / N</span></span><span>约束 &nbsp; Σ K<sub>i</sub>(θ) / N ≤ 2.5</span></div>
-      <p class="formula-note">θ = (<i>d</i>, <i>g</i>)。分到场地时 <i>W</i> = 1，否则为 0。<i>K</i> 记录每局尝试次数，含未连通的请求。并列时先选请求少的，再按表格从上到下、从左到右选。</p>
+      <p class="paper-lead">只调两件事。第一次提前多少毫秒 <i>d</i>，被告知还没开放后等多久 <i>g</i>。在全部组合里选获场率最高的一个。</p>
+      <div class="objective"><span>θ<sup>∗</sup> = arg max<sub>θ</sub> <span class="frac-text">Σ W<sub>i</sub>(θ) / N</span></span></div>
+      <p class="formula-note">θ = (<i>d</i>, <i>g</i>)。分到场地时 <i>W</i> = 1，否则为 0。尝试次数含未连通的请求。只有获场率并列时才优先选请求少的，再按表格从上到下、从左到右选。</p>
       <figure class="paper-map" id="surface">
         <div class="map-head">
-          <div class="fig-index">图 3 &nbsp; / &nbsp; 50 种策略的获场率</div>
+          <div class="fig-index">图 3B &nbsp; / &nbsp; 50 种策略的获场率</div>
           <div class="map-switch" role="group" aria-label="选择模拟场景">
             <button type="button" data-case="steady" aria-pressed="true">准点开场</button>
             <button type="button" data-case="variable" aria-pressed="false">开场波动</button>
@@ -185,7 +227,7 @@
               <div class="map-axis">收到未开放回执后的等待 / ms</div>
               <div id="mapCells" role="group" aria-label="策略网格，方向键切换"></div>
               <div class="map-x">首次发送提前量 / ms</div>
-              <div class="map-legend"><span>0%</span><i></i><span>75%</span><span>★ 预算内最优</span><span>斜线 超预算</span></div>
+              <div class="map-legend"><span>0%</span><i></i><span>75%</span><span>★ 获场率最高</span></div>
             </div>
             <div class="map-reading" aria-live="polite">
               <div id="selectionName"></div>
@@ -201,8 +243,8 @@
       </figure>
       <p id="interpretation" class="paper-lead"></p>
       <details class="model-notes"><summary>比较方法、误差与复现</summary>
-        <p>每个场景使用相同的 1,024 个选参种子（20000–21023）和另一组 1,024 个留出种子（50000–51023）。每局使用相同开场时刻、对手初始条件和独立的脚本随机流。排队与竞争结果会随策略改变。当前基线使用提前 20 ms、自动等待。2.5 次是研究中设定的平均成本上限，单局仍可能超过它。</p>
-        <p>留出集获场率差来自同一批局的配对比较。每局用最优方案的获场指示量减去基线的指示量，近似 95% 区间为差的均值 ± 1.96 倍样本标准差除以 √1024。它衡量重复模拟的抽样误差，不包含模型假设错误。最优指给定场景和网格内的样本最优。自动等待模式下，若回执早于计划开场就等到零点。之后按 100 ms 起步指数退避，基准上限 1,200 ms，另加 ±20% 抖动。</p>
+        <p>每个场景使用相同的 1,024 个选参种子（20000–21023）和另一组 1,024 个留出种子（50000–51023）。每局使用相同开场时刻、对手初始条件和独立的脚本随机流。排队与竞争结果会随策略改变。当前基线使用提前 20 ms、自动等待。每局尝试次数仅作参考，不从获场率中扣分。</p>
+        <p>留出集获场率差来自同一批局的配对比较。每局用最优方案的获场指示量减去基线的指示量，近似 95% 区间为差的均值 ± 1.96 倍样本标准差除以 √1024。它衡量重复模拟的抽样误差，不包含模型假设错误。最优指给定场景和网格内的样本最优。自动等待模式下，若回执早于计划开场就等到零点。之后按 100 ms 起步指数退避，基准上限 1,200 ms，另加 ±20% 抖动。从上一次发出时起算，等待回执的时间也算在内。</p>
         <a href="{{ url_for('static', filename='booking-report.json') }}" download>下载图表源数据 · JSON ↓</a>
       </details>
       <div class="robust-study" id="robust" hidden>
@@ -266,7 +308,7 @@
       <h3>先把预测写下来，明早再揭晓。</h3>
       <p>如果先看完所有订单，再挑一组能解释它们的参数，模型很容易显得聪明。更有说服力的做法，是在开场前写下预测，等核单结束再揭晓。</p>
       <ol>
-        <li><strong>把能测到的量记准</strong><p>按场馆、时段和日期记录计划发送、实际调用、回执类型、往返耗时、超时上限与最终订单。超时只说明等待超过上限，拟合耗时分布时把它当作右删失样本。不能把它当作恰好等了 4.5 秒。</p></li>
+        <li><strong>把能测到的量记准</strong><p>按场馆、时段和日期记录计划发送、实际调用、回执类型、往返耗时、超时上限与最终订单。超时只说明等待超过上限，拟合耗时分布时把它当作右删失样本。不能把它当作恰好等到超时上限。</p></li>
         <li><strong>给测不到的量留一个范围</strong><p>一次往返中混着上行、排队、处理和回程。仅凭客户端时间，无法把开场偏移与上行延迟各自拆出来。先用可控模拟服务器标定本机调度误差，再用历史未开放比例和首个有效回执时间约束两者的组合。若能取得已与客户端对时的服务端到达和开场时间戳，再分别估计两项。</p></li>
         <li><strong>冻结参数，按日期盲测</strong><p>例如积累 21 个开放日，用前 14 天拟合，后 7 天只检验。同一天、同一订单的记录留在同一组。预测每项任务的获场概率 <i>p</i>，和按场馆、时段统计的历史频率比较。另查未开放比例、超时比例和延迟分位数，看偏差出在哪一段。</p></li>
       </ol>

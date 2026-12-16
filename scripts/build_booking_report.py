@@ -3,6 +3,7 @@ import json
 import math
 from pathlib import Path
 from random import Random
+from statistics import median
 
 from app.service.booking_lab import race, settings
 
@@ -60,8 +61,41 @@ def check_single_shot():
     return dict(n=n, checks=checks)
 
 
+def campus_experiment(clock, background, judge, n=N):
+    """Paired comparison, with separate diagnostics for each leg of the first attempt."""
+    config = settings(dict(clock_ms=clock, background=background, access_ms=4,
+                           queue_ms=12, judge_after_queue=judge))
+    previous = dict(config, read_ms=4500, confirm_ms=15000, max_rounds=6)
+    stats = dict(clock=clock, background=background, judge=judge, wins=0, direct=0,
+                 unknown=0, calls=0, previous_wins=0, previous_unknown=0, previous_calls=0)
+    access, queue, valid = [], [], []
+    for seed in range(100000, 100000 + n):
+        before = race(previous, seed, wait_after_reply=True)
+        after = race(config, seed)
+        stats["previous_wins"] += before["won"]
+        stats["previous_unknown"] += before["status"] == "uncertain"
+        stats["previous_calls"] += before["attempts"]
+        stats["wins"] += after["won"]
+        stats["direct"] += after["status"] == "confirmed"
+        stats["unknown"] += after["status"] == "uncertain"
+        stats["calls"] += after["attempts"]
+        if after["first_valid_ms"] is not None:
+            valid.append(after["first_valid_ms"])
+        first = next((event for event in after["trace"] if not event["actor"] and "queue_ms" in event), None)
+        if first:
+            access.append(first["access_ms"])
+            queue.append(first["queue_ms"])
+    stats.update(access=round(median(access), 1) if access else None,
+                 queue=round(median(queue), 1) if queue else None, observed=len(queue),
+                 valid=round(median(valid), 1) if valid else None, reached=len(valid))
+    return stats
+
+
 def build():
-    return dict(n=N, train=TRAIN, holdout=HOLDOUT, leads=LEADS, gaps=GAPS,
+    campus = [campus_experiment(clock, background, judge)
+              for judge in (0, 1) for clock in (-300, -150, 0, 150, 300)
+              for background in (0, 100, 260, 450)]
+    return dict(n=N, train=TRAIN, holdout=HOLDOUT, leads=LEADS, gaps=GAPS, campus=campus,
                 check=check_single_shot(), cases={
                     key: sweep(settings(changes)) for key, changes in CASES.items()
                 })
