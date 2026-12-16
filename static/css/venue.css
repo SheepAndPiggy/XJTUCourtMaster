@@ -1,0 +1,84 @@
+.court-header,.court-tools,.matrix-wrap{
+  background:white;border:1px solid #dfe7ee;border-radius:18px;
+}
+.court-header{padding:1.25rem 1.5rem;}
+.court-heading,.court-meta,.court-key,#courtDateForm,.court-days,.court-modes{
+  display:flex;align-items:center;gap:.55rem;
+}
+.court-heading{justify-content:space-between;}
+.court-meta,.court-key,#courtDateForm{flex-wrap:wrap;}
+.court-meta,.court-key{font-size:.8rem;color:#475569;}
+.court-meta{margin:.75rem 0;gap:.35rem 1rem;}
+.court-meta span+span{border-left:1px solid #dbe3ed;padding-left:1rem;}
+#courtDateForm{border-top:1px solid #edf2f7;padding-top:1rem;}
+#dayPicker{width:11rem;min-width:0;}
+#courtDateForm .btn,.court-tools .btn{white-space:nowrap;}
+.court-days{overflow:auto;padding:.7rem 0 .15rem;scrollbar-width:thin;}
+.court-days a{
+  white-space:nowrap;text-decoration:none;color:#42556b;background:#f3f6fa;
+  font-size:.85rem;padding:.4rem .85rem;border-radius:9px;font-weight:600;
+}
+.court-days a:hover{background:#e2e8f0;}
+.court-days [aria-current]{background:#173552;color:#fff;}
+.court-key{margin:1rem .25rem;gap:.5rem 1.25rem;}
+.court-key span{display:flex;align-items:center;gap:.35rem;}
+.court-key .yellow{background:#94a3b8;}
+.court-history{margin-left:auto;color:#16634f;}
+.court-tools{top:4.4rem;padding:.7rem 1rem;margin-bottom:.75rem;gap:1rem;}
+.court-tools form{flex-direction:row;flex-wrap:nowrap;}
+.court-tools .btn{padding:.5rem .8rem;border-radius:9px;width:auto;}
+.court-tools .btn-link{color:#53647a;text-decoration:none;}
+.court-modes{padding:4px;border-radius:12px;gap:2px;background:#edf2f7;}
+.court-modes button{
+  background:transparent;border:0;color:#52647b;white-space:nowrap;
+  padding:.45rem .85rem;border-radius:9px;font-weight:650;font-size:.9rem;
+}
+.court-modes span{font-variant-numeric:tabular-nums;}
+.court-modes [aria-pressed=true]{background:#fff;color:#92400e;box-shadow:0 1px 5px #1127441c;}
+#candidateMode[aria-pressed=true]{color:#6d28d9;}
+#submitCandidateGroup{background:#6d28d9;border-color:#6d28d9;}
+.court-hint{flex:1;font-size:.83rem;}
+.court-hint span{display:block;color:#54647b;font-size:.78rem;}
+.matrix-wrap{max-height:68vh;overflow:auto;isolation:isolate;}
+.slot-matrix thead th{z-index:8;padding:.75rem .25rem;font-size:.84rem;}
+.slot-matrix .sticky-col{z-index:7;border-right:1px solid #e5edf4;}
+.slot-matrix thead .sticky-col{z-index:9;}
+.slot-matrix .slot-box{aspect-ratio:auto;min-height:68px;border-radius:10px;}
+.slot-matrix .slot-pick:not(.is-candidate,.is-single){color:#10634a;}
+.slot-matrix .slot-pick:disabled{color:#435a76;background:#edf2f7;cursor:default;}
+.slot-matrix .slot-label{font-size:.85rem;line-height:1.4;}
+.slot-matrix .slot-remain{font-size:.73rem;}
+.slot-matrix .slot-order{top:.2rem;right:.2rem;min-width:1.15rem;height:1.15rem;font-size:.7rem;}
+.slot-matrix .slot-queue-open{border-radius:7px;}
+.slot-modal-hint{overflow-wrap:anywhere;}
+.slot-toast{width:max-content;}
+main:has(.court-header) :is(.market-launch,.ai-assistant-launch){
+  position:static;margin-top:1rem;margin-right:.4rem;animation:none;
+}
+@media(max-width:768px){
+  main:has(.court-header){padding-top:.75rem!important;}
+  .court-header{padding:1rem;}
+  .court-meta{gap:.25rem .7rem;font-size:.73rem;}
+  .court-meta span+span{border:0;padding:0;}
+  #courtDateForm{gap:.35rem;}
+  #dayPicker{flex:1;width:0;padding:.35rem;font-size:.85rem;}
+  #courtDateForm .btn{font-size:.8rem;padding:.45rem;}
+  #courtDateForm span{width:100%;font-size:.72rem;}
+  .court-days a{padding:.35rem .7rem;}
+  .court-key{gap:.35rem .7rem;font-size:.72rem;margin:.8rem .1rem;}
+  .court-history{margin-left:0;}
+  .court-tools{display:grid;grid-template-columns:auto 1fr;gap:.4rem;padding:.55rem;top:3.75rem;}
+  .court-modes button,.court-tools .btn{font-size:.82rem;padding:.45rem .55rem;}
+  .court-tools form{gap:.25rem;justify-content:flex-end;}
+  .court-hint{grid-column:1/-1;grid-row:2;padding-left:.25rem;}
+  .court-hint strong,.court-hint span{font-size:.73rem;}
+  .matrix-wrap{max-height:calc(100dvh - 12rem);}
+  .slot-modal-actions{flex-direction:row;}
+  .slot-modal-item{grid-template-columns:auto 1fr auto;}
+  .slot-modal-item-actions{grid-column:auto;}
+  .slot-modal-item-parallel{grid-column:2/-1;}
+  .slot-modal-head,.slot-modal-foot{padding:.75rem;}
+}
+@media(max-width:365px){
+  .court-tools .btn,.court-modes button,#courtDateForm .btn{padding:.4rem .25rem;font-size:.75rem;}
+}

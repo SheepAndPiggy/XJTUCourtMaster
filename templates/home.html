@@ -4,7 +4,7 @@
 <div class="hero-panel mb-4">
   <div>
     <div class="small text-uppercase text-secondary mb-2">Venue Explorer</div>
-    <h1 class="h3 fw-bold mb-2">场馆瀑布流</h1>
+    <h1 class="h3 fw-bold mb-2">场馆广场</h1>
     <p class="text-secondary mb-0">选择你想预约的场馆，查看可用场次并创建预约任务</p>
   </div>
   <form method="get" class="search-bar">
@@ -63,7 +63,7 @@
               action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}"
               class="flex-shrink-0">
           <button class="favorite-btn {% if venue.is_favorite %}is-on{% endif %}" 
-                  type="submit"
+                  type="submit" data-no-loading
                   aria-label="{{ '取消收藏' if venue.is_favorite else '收藏' }} {{ venue.name }}"
                   title="{{ '取消收藏' if venue.is_favorite else '收藏' }}">
             <i class="bi {% if venue.is_favorite %}bi-heart-fill{% else %}bi-heart{% endif %}" 
@@ -130,7 +130,7 @@
 {% endif %}
 
 <script>
-(function() {
+document.addEventListener('DOMContentLoaded', () => {
   // 搜索输入实时提示
   const searchInput = document.querySelector('.search-bar input[name="keyword"]');
   if (searchInput) {
@@ -173,7 +173,8 @@
       form.addEventListener('submit', function(e) {
         e.preventDefault();
         
-        const isFavorited = btn.classList.contains('is-on');
+        if (btn.disabled) return;
+        btn.disabled = true;
         const icon = btn.querySelector('i');
         
         // 乐观更新UI
@@ -185,14 +186,19 @@
         fetch(form.action, {
           method: 'POST',
           headers: {
-            'X-Requested-With': 'XMLHttpRequest'
+            'X-Requested-With': 'fetch'
           }
         })
         .then(response => response.json())
         .then(data => {
           if (data.ok) {
+            btn.classList.toggle('is-on', data.is_favorite);
+            icon.classList.toggle('bi-heart-fill', data.is_favorite);
+            icon.classList.toggle('bi-heart', !data.is_favorite);
+            btn.title = data.is_favorite ? '取消收藏' : '收藏';
+            btn.setAttribute('aria-label', btn.title);
             AppUI.toast(
-              isFavorited ? '已取消收藏' : '已添加到收藏', 
+              data.is_favorite ? '已添加到收藏' : '已取消收藏',
               'success', 
               2000
             );
@@ -210,7 +216,8 @@
           icon.classList.toggle('bi-heart');
           icon.classList.toggle('bi-heart-fill');
           AppUI.toast('网络错误，请重试', 'error');
-        });
+        })
+        .finally(() => { btn.disabled = false; });
       });
     }
   });
@@ -234,6 +241,6 @@
       });
     });
   }
-})();
+});
 </script>
 {% endblock %}

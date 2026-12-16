@@ -3,97 +3,65 @@
 {% block content %}
 {% set recommendation_data = matrix.recommendations|default({}) %}
 {% set recommendation_slots = recommendation_data.get('slots', {}) %}
-<div class="detail-hero shadow-sm">
-  <img src="{{ venue.cover_url }}" alt="{{ venue.name }}" class="detail-cover">
-  <div class="detail-body">
-    <div class="d-flex justify-content-between align-items-start gap-3 flex-wrap">
-      <div>
-        <div class="small text-uppercase text-secondary mb-2">Venue Detail</div>
-        <h1 class="h3 fw-bold mb-2">{{ venue.name }}</h1>
-        <div class="text-secondary mb-2"><i class="bi bi-geo-alt me-1"></i>{{ venue.address }}</div>
-        <p class="mb-3">{{ venue.memo }}</p>
-      </div>
-      <form method="post" action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}">
-        <button class="favorite-btn big {% if venue.is_favorite %}is-on{% endif %}">
-          <i class="bi {% if venue.is_favorite %}bi-heart-fill{% else %}bi-heart{% endif %}"></i>
-        </button>
-      </form>
+<section class="court-header shadow-sm">
+  <div class="court-heading">
+    <div>
+      <h1 class="h4 fw-bold mb-1">{{ venue.name }}</h1>
+      {% if venue.address %}<div class="small text-secondary"><i class="bi bi-geo-alt"></i> {{ venue.address }}</div>{% endif %}
     </div>
-
-    <div class="tag-list mb-3">
-      <span class="tag">场馆 ID {{ venue.venue_id }}</span>
-      <span class="tag">提前 {{ venue.advanceday if venue.advanceday is not none else '-' }} 天开放</span>
-      <span class="tag">单日最多 {{ venue.advancenum if venue.advancenum is not none else '-' }} 场</span>
-      <span class="tag">场地数 {{ venue.court_count }}</span>
-      {% if open_day %}
-      <span class="tag">当前所选日期开放日 {{ open_day }}</span>
-      {% endif %}
-    </div>
-
-    <div class="alert alert-info border-0 shadow-sm mb-3">
-      <strong>场次来源提示：</strong>
-      点击日期或切换日期只读取数据库缓存，不会访问学校网络接口；只有点击“获取当前日期”才会实时联网拉取并写入数据库。创建任务会校验缓存，抢场阶段不会联网刷新场次。
-    </div>
-
-    <div class="day-switcher d-flex flex-column gap-3">
-      <div class="d-flex flex-wrap align-items-end gap-2">
-      <form method="get" action="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="d-flex flex-wrap align-items-end gap-2">
-        <label for="dayPicker" class="small text-secondary">切换目标日期（仅读取数据库缓存）</label>
-        <input id="dayPicker" type="date" name="day" value="{{ selected_day }}" class="form-control" style="max-width: 220px;">
-        <button type="submit" class="btn btn-outline-secondary btn-sm">查看缓存</button>
-        <button type="submit" name="fetch" value="1" class="btn btn-primary btn-sm">获取当前日期</button>
-      </form>
-      </div>
-
-      {% if available_days %}
-      <div class="d-flex flex-wrap gap-2">
-        {% for day in available_days %}
-        <a class="day-pill {% if day == selected_day %}active{% endif %}" href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=day) }}">{{ day }}</a>
-        {% endfor %}
-      </div>
-      {% else %}
-      <span class="text-secondary">
-        当前数据库中还没有该场馆的历史场次数据。你可以选择目标日期后点击“获取当前日期”联网拉取；如果当前不在允许获取窗口内，实时获取可能失败，且没有候选缓存时无法创建抢场任务。
-      </span>
-      {% endif %}
-    </div>
+    <form method="post" action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}">
+      <button class="favorite-btn {% if venue.is_favorite %}is-on{% endif %}" aria-label="{{ '取消收藏' if venue.is_favorite else '收藏场馆' }}">
+        <i class="bi {{ 'bi-heart-fill' if venue.is_favorite else 'bi-heart' }}"></i>
+      </button>
+    </form>
   </div>
-</div>
-
-<div class="legend-bar mt-4 mb-3">
-  {% for item in state_legend %}
-  <div class="legend-item"><span class="legend-dot {{ item.color }}"></span>{{ item.label }}</div>
-  {% endfor %}
-</div>
+  <div class="court-meta">
+    {% if venue.court_count %}<span>{{ venue.court_count }} 片场地</span>{% endif %}
+    {% if venue.advanceday is not none %}<span>提前 {{ venue.advanceday }} 天开放</span>{% endif %}
+    {% if venue.advancenum %}<span>每日限 {{ venue.advancenum }} 场</span>{% endif %}
+    {% if open_day %}<span>开放日 {{ open_day }}</span>{% endif %}
+    <span>场馆 #{{ venue.venue_id }}</span>
+  </div>
+  {% if venue.memo %}<details class="small mb-2"><summary>场馆说明</summary>{{ venue.memo }}</details>{% endif %}
+  <form id="courtDateForm" method="get" action="{{ url_for('venue_detail', venue_id=venue.venue_id) }}">
+    <input id="dayPicker" aria-label="目标日期" type="date" name="day" required value="{{ selected_day }}" class="form-control">
+    <button type="submit" data-no-loading class="btn btn-outline-secondary">查看缓存</button>
+    <button type="submit" data-no-loading name="fetch" value="1" class="btn btn-primary">实时获取</button>
+    <span class="small text-secondary">切换日期只读缓存，实时获取会连接学校系统。</span>
+  </form>
+  {% if available_days %}
+  <nav class="court-days" aria-label="已缓存日期">
+    {% for day in available_days %}
+    <a {% if day == selected_day %}aria-current="date"{% endif %} href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=day) }}">{{ day[5:] }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+</section>
 
 {% if matrix.has_data %}
-{% if recommendation_data.get('available') %}
-<div class="recommendation-guide" aria-label="历史预约推荐说明">
-  <span class="recommendation-guide-mark" aria-hidden="true"><i class="bi bi-stars"></i></span>
-  <div><strong>历史数据，帮你多一分把握</strong><span>参考全站近 {{ recommendation_data.get('lookback_days', 90) }} 天已确认结果；微光绿色表示本场馆内相对表现较好、且订单样本充足的时段。</span></div>
-  <span class="recommendation-guide-note">按时段统计 · 不保证本次成功</span>
+<div class="court-key">
+  {% for item in state_legend %}
+  <span><i class="legend-dot {{ item.color }}"></i>{{ item.label }}</span>
+  {% endfor %}
+  {% if recommendation_data.get('available') %}
+  <span class="court-history"><i class="bi bi-stars"></i> 近 {{ recommendation_data.get('lookback_days', 90) }} 天全站记录 · 推荐仅供参考</span>
+  {% endif %}
 </div>
-{% endif %}
-<div class="slot-selection-bar shadow-sm" aria-live="polite">
-  <div>
-    <div class="fw-semibold" id="slotSelectionTitle">多选候选场地</div>
-    <div class="small text-secondary" id="slotSelectionHint">
-      第一次点击：金色 = 单独任务。第二次点击：紫金 = 加入候选。第三次点击取消。
-    </div>
+<div class="slot-selection-bar court-tools shadow-sm">
+  <div class="court-modes" role="group" aria-label="选择任务类型">
+    <button type="button" id="singleMode" aria-pressed="true">单场 <span>0</span></button>
+    <button type="button" id="candidateMode" aria-pressed="false">候选 <span>0</span></button>
+  </div>
+  <div class="court-hint" aria-live="polite">
+    <strong id="slotSelectionTitle">{{ selected_day }}</strong>
+    <span id="slotSelectionHint"></span>
   </div>
   <form id="slotMultiForm" method="post" action="{{ url_for('create_booking_job', venue_id=venue.venue_id) }}">
     <input type="hidden" name="target_day" value="{{ selected_day }}">
-    <button type="button" id="createSingleTasks" class="btn btn-warning btn-sm" disabled>
-      创建金色任务
-    </button>
-    <button type="button" id="submitCandidateGroup" class="btn btn-primary btn-sm" disabled>
-      结束候选任务
-    </button>
-    <button type="button" id="clearSelection" class="btn btn-outline-secondary btn-sm" disabled>
-      清空选择
-    </button>
+    <button type="button" id="clearSelection" class="btn btn-link btn-sm" disabled>清空</button>
+    <button type="button" id="createSingleTasks" class="btn btn-dark btn-sm" disabled>确认单场</button>
+    <button type="button" id="submitCandidateGroup" class="btn btn-primary btn-sm" hidden disabled>确认候选</button>
   </form>
-  <div class="small text-secondary" id="slotSelectionStatus"></div>
 </div>
 
 <div id="slotToast" class="slot-toast" role="status" aria-live="polite"></div>
@@ -130,7 +98,7 @@
           <span class="visually-hidden" id="slot-history-description-{{ loop.index }}">{% if recommendation.get('recommended') %}推荐。{% endif %}全站近 {{ recommendation_data.get('lookback_days', 90) }} 天，该场馆此时段历史成功 {{ recommendation.get('success_count', 0) }} / {{ recommendation.get('sample_count', 0) }}，确认订单 {{ recommendation.get('order_count', 0) }}。仅作参考，不保证本次成功。</span>
           {% endif %}
           <button type="button" class="btn btn-sm btn-outline-primary slot-queue-open" data-time="{{ t }}">
-            创建候选队列
+            整行候选
           </button>
           {% set cclaims = matrix.candidate_claimers_by_time.get(t, []) %}
           {% if cclaims %}
@@ -165,11 +133,13 @@
                       data-field-id="{{ cell.field_id }}"
                       data-display-name="{{ cell.display_name }}"
                       data-num="{{ cell.num }}"
+                      data-remain="{{ cell.remain }}"
+                      aria-label="{{ t }} {{ cell.display_name }} 剩余 {{ cell.remain }}"
                       {% if recommendation %}data-recommendation-time="{{ t }}" aria-describedby="slot-history-description-{{ row_index + 1 }}"{% endif %}
                       aria-pressed="false">
                 <span class="slot-order" data-state="none" aria-hidden="true"></span>
-                <div class="slot-label">选择此场地</div>
-                <div class="slot-remain">当前时段剩余 {{ cell.remain }}</div>
+                <div class="slot-label">可选</div>
+                <div class="slot-remain">余量 {{ cell.remain }}</div>
               </button>
               {% elif cell.state == 'blue' %}
               <div class="slot-box blue">
@@ -279,7 +249,10 @@
   const singleButton = document.getElementById("createSingleTasks");
   const candidateButton = document.getElementById("submitCandidateGroup");
   const clearButton = document.getElementById("clearSelection");
-  const statusText = document.getElementById("slotSelectionStatus");
+  const singleMode = document.getElementById("singleMode");
+  const candidateMode = document.getElementById("candidateMode");
+  let pickMode = "single";
+  let returnFocus = null;
   const toast = document.getElementById("slotToast");
   let toastTimer = null;
   const modal = document.getElementById("slotTaskModal");
@@ -295,10 +268,8 @@
   const singlePicks = new Map();
   const candidatePicks = [];
   const modalParallelStates = new Map();
-  let candidateTime = null;
   let submitting = false;
   let modalMode = "candidate";
-  let modalSourceTime = "";
   let modalButtons = [];
   let dragSource = null;
 
@@ -308,6 +279,14 @@
 
   function targetDay() {
     return form.querySelector('input[name="target_day"]').value;
+  }
+
+  const datePicker = document.getElementById("dayPicker");
+  function dateMatchesMatrix() {
+    if (datePicker.value === targetDay()) return true;
+    showToast("日期已修改，请先点“查看缓存”或“实时获取”更新场次。", "warning");
+    datePicker.focus();
+    return false;
   }
 
   function currentUserJobs() {
@@ -344,9 +323,9 @@
       .map((task) => Number(task.priority || 0))
       .filter((priority) => priority > 0);
     if (!existingPriorities.length) return null;
-    const minExistingPriority = Math.min(...existingPriorities);
-    if (proposedPriority <= minExistingPriority) {
-      return minExistingPriority;
+    const maxExistingPriority = Math.max(...existingPriorities);
+    if (proposedPriority <= maxExistingPriority) {
+      return maxExistingPriority;
     }
     return null;
   }
@@ -385,39 +364,29 @@
     }, 3600);
   }
 
-  const confettiColors = ["#f59e0b", "#a855f7", "#facc15", "#c084fc", "#38bdf8"];
-  const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  function celebrate(button) {
-    if (prefersReducedMotion) return;
-    const rect = button.getBoundingClientRect();
-    const originX = rect.left + rect.width / 2;
-    const originY = rect.top + rect.height / 2;
-    for (let index = 0; index < 18; index += 1) {
-      const piece = document.createElement("span");
-      piece.className = "slot-confetti";
-      piece.style.left = `${originX}px`;
-      piece.style.top = `${originY}px`;
-      piece.style.background = confettiColors[index % confettiColors.length];
-      piece.style.setProperty("--dx", `${(Math.random() - 0.5) * 180}px`);
-      piece.style.setProperty("--dy", `${-50 - Math.random() * 130}px`);
-      piece.style.setProperty("--rotate", `${(Math.random() - 0.5) * 720}deg`);
-      piece.style.animationDelay = `${Math.random() * 60}ms`;
-      document.body.appendChild(piece);
-      window.setTimeout(() => piece.remove(), 900);
-    }
-  }
-
   function refreshSelection() {
-    singleButton.disabled = submitting || singlePicks.size === 0;
-    candidateButton.disabled = submitting || candidatePicks.length === 0;
-    clearButton.disabled = submitting || (singlePicks.size === 0 && candidatePicks.length === 0);
+    const queue = pickMode === "candidate";
+    singleMode.setAttribute("aria-pressed", String(!queue));
+    candidateMode.setAttribute("aria-pressed", String(queue));
+    singleMode.querySelector("span").textContent = singlePicks.size;
+    candidateMode.querySelector("span").textContent = candidatePicks.length;
+    singleButton.hidden = queue;
+    candidateButton.hidden = !queue;
+    singleButton.disabled = submitting || !singlePicks.size;
+    candidateButton.disabled = submitting || !candidatePicks.length;
+    clearButton.disabled = submitting || !(queue ? candidatePicks.length : singlePicks.size);
+    title.textContent = targetDay() + (dailyLimit ? ` · 已建 ${currentUserJobs().length}/${dailyLimit} 个任务` : "");
+    hint.textContent = queue ? "按点击顺序排队，可跨时段，成功一场即停止。" : "每个时段选一片场地，再点取消。";
 
     buttons.forEach((button) => {
       const mode = button.dataset.state || "none";
       button.classList.toggle("is-single", mode === "single");
       button.classList.toggle("is-candidate", mode === "candidate");
       button.setAttribute("aria-pressed", mode === "none" ? "false" : "true");
+      if (!button.disabled) {
+        button.querySelector(".slot-label").textContent =
+          mode === "none" ? "可选" : mode === "single" ? "已选单场" : "候选";
+      }
       const badge = button.querySelector(".slot-order");
       const candidateIndex = candidatePicks.indexOf(button);
       if (badge) {
@@ -425,19 +394,10 @@
         badge.textContent = candidateIndex >= 0 ? String(candidateIndex + 1) : "";
       }
     });
-
-    const singleCount = singlePicks.size;
-    const candidateCount = candidatePicks.length;
-    if (!singleCount && !candidateCount) {
-      title.textContent = "场次任务选择";
-      hint.textContent = "点击格子创建金色单场任务，或点击行首候选队列。";
-      return;
-    }
-    title.textContent = `金色 ${singleCount} 个 · 紫金候选 ${candidateCount} 个`;
-    hint.textContent = candidateCount
-      ? `候选顺序：${candidatePicks.map(displayName).join(" → ")}`
-      : "金色任务将在确认弹窗中逐个设置并发。";
   }
+
+  singleMode.onclick = () => { pickMode = "single"; refreshSelection(); };
+  candidateMode.onclick = () => { pickMode = "candidate"; refreshSelection(); };
 
   async function postTask(payload) {
     const response = await fetch(form.action, {
@@ -445,6 +405,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
+    if (response.redirected) throw new Error("登录状态已变化，请刷新页面并检查我的任务。");
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok !== true) {
       throw new Error(data.message || `创建失败（HTTP ${response.status}）`);
@@ -453,6 +414,7 @@
   }
 
   function closeModal() {
+    returnFocus?.focus({ preventScroll: true });
     modal.classList.remove("open");
     modal.setAttribute("aria-hidden", "true");
     document.body.classList.remove("slot-modal-open");
@@ -460,9 +422,10 @@
     modalParallelStates.clear();
   }
 
-  function openModal(mode, items, time) {
+  function openModal(mode, items) {
+    if (!dateMatchesMatrix()) return;
     modalMode = mode;
-    modalSourceTime = time || items[0]?.dataset.time || "";
+    returnFocus = document.activeElement;
     modalButtons = items.slice();
     modalParallelStates.clear();
     modal.dataset.mode = mode;
@@ -472,25 +435,26 @@
 
     if (mode === "candidate") {
       modalKicker.textContent = "候选队列";
-      modalTitle.textContent = "候选队列任务";
-      modalSubtitle.textContent = targetDay();
+      modalTitle.textContent = "确认候选顺序";
       modalHint.textContent = "拖动或使用箭头调整顺序；系统会按此顺序提交候选。";
       modalSubmit.textContent = "创建候选任务";
       modalParallelWrap.classList.remove("hidden");
       modalParallel.checked = false;
     } else {
       modalKicker.textContent = "单独任务";
-      modalTitle.textContent = "创建金色任务";
-      modalSubtitle.textContent = `${items.length} 个场次`;
-      modalHint.textContent = "每个金色场次都是一个独立任务，可分别选择三路并发。";
+      modalTitle.textContent = "确认单场任务";
+      modalHint.textContent = "每个场次单独创建任务，预约结果以学校订单为准。";
       modalSubmit.textContent = "创建全部任务";
       modalParallelWrap.classList.add("hidden");
     }
 
     renderModalItems();
+    modal.querySelector(".slot-modal-close").focus();
   }
 
   function renderModalItems() {
+    modalSubtitle.textContent = `${document.querySelector(".court-heading h1").textContent} · ${targetDay()} · ${modalButtons.length} 个场次`;
+    modalSubmit.disabled = submitting || !modalButtons.length;
     modalItems.innerHTML = "";
     modalButtons.forEach((button, index) => {
       const item = document.createElement("div");
@@ -519,12 +483,14 @@
         up.type = "button";
         up.className = "slot-modal-mini";
         up.textContent = "↑";
+        up.setAttribute("aria-label", "上移候选");
         up.disabled = index === 0;
         up.addEventListener("click", () => moveModalItem(index, index - 1));
         const down = document.createElement("button");
         down.type = "button";
         down.className = "slot-modal-mini";
         down.textContent = "↓";
+        down.setAttribute("aria-label", "下移候选");
         down.disabled = index === modalButtons.length - 1;
         down.addEventListener("click", () => moveModalItem(index, index + 1));
         actions.append(up, down);
@@ -534,7 +500,13 @@
       remove.className = "slot-modal-mini danger";
       remove.textContent = "移除";
       remove.addEventListener("click", () => {
+        if (submitting) return;
         modalButtons.splice(index, 1);
+        if (modalMode === "single") singlePicks.delete(slotKey(button));
+        const rank = candidatePicks.indexOf(button);
+        if (rank >= 0) candidatePicks.splice(rank, 1);
+        button.dataset.state = "none";
+        refreshSelection();
         renderModalItems();
       });
       actions.append(remove);
@@ -555,19 +527,17 @@
       }
 
       if (modalMode === "candidate") {
-        item.addEventListener("dragstart", () => { dragSource = item; item.classList.add("dragging"); });
+        item.addEventListener("dragstart", () => { dragSource = button; item.classList.add("dragging"); });
         item.addEventListener("dragend", () => { item.classList.remove("dragging"); dragSource = null; });
         item.addEventListener("dragover", (event) => { event.preventDefault(); item.classList.add("drag-over"); });
         item.addEventListener("dragleave", () => item.classList.remove("drag-over"));
         item.addEventListener("drop", (event) => {
           event.preventDefault();
           item.classList.remove("drag-over");
-          if (!dragSource || dragSource === item) return;
+          if (submitting || !dragSource || dragSource === button) return;
           const from = modalButtons.indexOf(dragSource);
           const to = modalButtons.indexOf(button);
-          if (from < 0 || to < 0) return;
-          modalButtons.splice(to, 0, modalButtons.splice(from, 1)[0]);
-          renderModalItems();
+          moveModalItem(from, to);
         });
       }
 
@@ -582,127 +552,56 @@
   }
 
   function moveModalItem(from, to) {
-    if (from < 0 || to < 0 || from >= modalButtons.length || to >= modalButtons.length) return;
+    if (submitting || from < 0 || to < 0 || from >= modalButtons.length || to >= modalButtons.length) return;
     const [item] = modalButtons.splice(from, 1);
     modalButtons.splice(to, 0, item);
     renderModalItems();
   }
 
-  function openCandidateModal(time, preferred = []) {
+  function openCandidateModal(time) {
+    if (candidatePicks.length || Array.from(singlePicks.values()).some(b => b.dataset.time === time)) {
+      return showToast("请先确认或清空已有候选和该时段的选择。", "warning");
+    }
+    if (!checkDailyLimit(singlePicks.size + 1)) return;
     const rowButtons = buttons.filter((button) => button.dataset.time === time);
     if (userHasActiveTaskInRow(time)) {
-      showToast("该时段你已有金色或紫色任务，不能再创建候选队列。", "warning");
+      showToast("该时段你已有金色或候选任务，不能再整行候选。", "warning");
       return;
     }
     if (!rowButtons.length) {
-      showToast("该时段暂无可创建候选队列的场次。", "warning");
+      showToast("该时段暂无可整行候选的场次。", "warning");
       return;
     }
-    const selected = preferred.filter((button) => button.dataset.time === time);
-    const rest = rowButtons.filter((button) => !selected.includes(button));
-    openModal("candidate", [...selected, ...rest], time);
-  }
-
-  function sameRowCandidate(button) {
-    return candidatePicks.find(
-      (candidate) => candidate.dataset.time === button.dataset.time
-    );
-  }
-
-  function sameRowSingle(button) {
-    return Array.from(singlePicks.values()).find(
-      (single) => single.dataset.time === button.dataset.time && single !== button
-    );
+    openModal("candidate", rowButtons);
   }
 
   buttons.forEach((button) => {
     button.addEventListener("click", () => {
-      const mode = button.dataset.state || "none";
-      if (mode === "none") {
-        if (userHasActiveTaskInRow(button.dataset.time)) {
-          showToast("该时段你已有金色或紫色任务。", "warning");
-          return;
-        }
-        const pendingTaskCount = candidatePicks.length ? 0 : singlePicks.size;
-        if (dailyLimit > 0 && !candidatePicks.length) {
-          const currentCount = currentUserJobs().length;
-          if (currentCount + pendingTaskCount + 1 > dailyLimit) {
-            showToast(
-              `超过场馆当日任务上限：最多 ${dailyLimit} 个，当前已有 ${currentCount} 个。`,
-              "warning"
-            );
-            return;
-          }
-        }
-        const candidate = sameRowCandidate(button);
-        if (candidate) {
-          const conflictPriority = candidatePriorityConflict(
-            button,
-            candidatePicks.length + 1
-          );
-          if (conflictPriority) {
-            showToast(
-              `该场次已被优先级 ${conflictPriority} 的候选任务占用，当前序号必须大于它。`,
-              "warning"
-            );
-            return;
-          }
-          button.dataset.state = "candidate";
-          candidatePicks.push(button);
-          celebrate(button);
-          refreshSelection();
-          return;
-        }
-        if (sameRowSingle(button)) {
-          showToast("同一时段最多只能创建一个金色或紫色任务。", "warning");
-          return;
-        }
-        if (candidatePicks.length) {
-          const conflictPriority = candidatePriorityConflict(
-            button,
-            candidatePicks.length + 1
-          );
-          if (conflictPriority) {
-            showToast(
-              `该场次已被优先级 ${conflictPriority} 的候选任务占用，当前序号必须大于它。`,
-              "warning"
-            );
-            return;
-          }
-          button.dataset.state = "candidate";
-          candidatePicks.push(button);
-          celebrate(button);
-          refreshSelection();
-          return;
-        }
-        if (firstPriorityGoldConflict(button)) {
-          showToast("该场次是其他用户紫色任务的第 1 优先级候选，不能创建金色任务。", "warning");
-          return;
-        }
-        button.dataset.state = "single";
-        singlePicks.set(slotKey(button), button);
-      } else if (mode === "single") {
-        const conflictPriority = candidatePriorityConflict(
-          button,
-          candidatePicks.length + 1
-        );
-        if (conflictPriority) {
-          showToast(
-            `该场次已被优先级 ${conflictPriority} 的候选任务占用，当前序号必须大于它。`,
-            "warning"
-          );
-          return;
-        }
-        button.dataset.state = "candidate";
+      if (submitting) return;
+      const time = button.dataset.time;
+      if (button.dataset.state === "single") {
         singlePicks.delete(slotKey(button));
-        candidatePicks.push(button);
-        candidateTime = button.dataset.time;
-        celebrate(button);
-      } else {
         button.dataset.state = "none";
-        const index = candidatePicks.indexOf(button);
-        if (index >= 0) candidatePicks.splice(index, 1);
-        candidateTime = candidatePicks[0]?.dataset.time || null;
+      } else if (button.dataset.state === "candidate") {
+        candidatePicks.splice(candidatePicks.indexOf(button), 1);
+        button.dataset.state = "none";
+      } else {
+        if (userHasActiveTaskInRow(time)) return showToast("该时段已有任务。", "warning");
+        const queue = pickMode === "candidate";
+        if (Array.from(singlePicks.values()).some(b => b.dataset.time === time)
+            || (!queue && candidatePicks.some(b => b.dataset.time === time))) {
+          return showToast("该时段已有选择，请先取消，或使用候选模式选择多片场地。", "warning");
+        }
+        const singleCount = singlePicks.size + (queue ? 0 : 1);
+        const queueCount = queue || candidatePicks.length ? 1 : 0;
+        if (!checkDailyLimit(singleCount + queueCount)) return;
+        if (queue) {
+          candidatePicks.push(button);
+        } else {
+          if (firstPriorityGoldConflict(button)) return showToast("该场次已是其他任务的第一候选。", "warning");
+          singlePicks.set(slotKey(button), button);
+        }
+        button.dataset.state = pickMode;
       }
       refreshSelection();
     });
@@ -727,20 +626,33 @@
       return;
     }
     if (!checkDailyLimit(1)) return;
-    openModal("candidate", candidatePicks, candidatePicks[0].dataset.time);
+    openModal("candidate", candidatePicks);
   });
 
   clearButton.addEventListener("click", () => {
-    singlePicks.clear();
-    candidatePicks.splice(0, candidatePicks.length);
-    candidateTime = null;
-    buttons.forEach((button) => { button.dataset.state = "none"; });
+    if (pickMode === "single") singlePicks.clear();
+    else candidatePicks.length = 0;
+    buttons.forEach((button) => {
+      if (button.dataset.state === pickMode) button.dataset.state = "none";
+    });
     refreshSelection();
   });
 
   modalSubmit.addEventListener("click", async () => {
-    if (submitting || !modalButtons.length) return;
+    if (submitting || !modalButtons.length || !dateMatchesMatrix()) return;
+    if (modalMode === "candidate") {
+      const blocked = modalButtons.findIndex((button, i) => candidatePriorityConflict(button, i + 1));
+      if (blocked >= 0) {
+        const button = modalButtons[blocked];
+        const rank = candidatePriorityConflict(button, blocked + 1);
+        modalHint.textContent = `${button.dataset.time} ${displayName(button)} 已有候选，请排到第 ${rank} 位之后或移除。`;
+        return;
+      }
+    }
     submitting = true;
+    modal.querySelector(".slot-modal-body").inert = true;
+    modalParallel.disabled = true;
+    modal.querySelectorAll("[data-close-modal]").forEach(el => { el.disabled = true; });
     modalSubmit.disabled = true;
     modalSubmit.textContent = "创建中...";
     try {
@@ -752,7 +664,6 @@
           if (!rowGroups.has(time)) rowGroups.set(time, []);
           rowGroups.get(time).push(button);
         });
-        const failures = [];
         if (!checkDailyLimit(1)) {
           submitting = false;
           modalSubmit.disabled = false;
@@ -788,11 +699,11 @@
           if (index >= 0) candidatePicks.splice(index, 1);
         });
         appendActiveTask(result, modalButtons);
-        candidateTime = candidatePicks[0]?.dataset.time || null;
+
         showToast(
           candidateTimeGroups.length > 1
-            ? `紫色任务已创建（覆盖 ${candidateTimeGroups.length} 个时段）。`
-            : "紫色任务已创建。",
+            ? `候选任务已创建（覆盖 ${candidateTimeGroups.length} 个时段）。`
+            : "候选任务已创建。",
           "success"
         );
       } else {
@@ -803,7 +714,9 @@
           modalSubmit.textContent = "创建全部任务";
           return;
         }
-        for (const button of modalButtons) {
+        const pending = [];
+        for (const [index, button] of modalButtons.entries()) {
+          modalSubmit.textContent = `正在创建 ${index + 1}/${modalButtons.length}`;
           try {
             const result = await postTask({
               target_day: targetDay(),
@@ -818,14 +731,20 @@
             });
             singlePicks.delete(slotKey(button));
             button.dataset.state = "none";
-            showToast(`金色任务 #${result.job_id} 已创建。`, "success");
+            showToast(`单场任务 #${result.job_id} 已创建。`, "success");
             appendActiveTask(result, [button]);
           } catch (error) {
-            failures.push(`${displayName(button)}：${error.message}`);
+            pending.push(button);
+            failures.push(`${button.dataset.time} ${displayName(button)}：${error.message}`);
           }
         }
-        if (failures.length) throw new Error(failures.join("；"));
-        showToast("全部金色任务已创建。", "success");
+        if (pending.length) {
+          const created = modalButtons.length - pending.length;
+          modalButtons = pending;
+          renderModalItems();
+          throw new Error(`已创建 ${created} 个，仅保留未完成场次。${failures.join("；")}`);
+        }
+        showToast("全部单场任务已创建。", "success");
       }
       closeModal();
     } catch (error) {
@@ -833,6 +752,9 @@
       showToast(error.message, "error");
     } finally {
       submitting = false;
+      modal.querySelector(".slot-modal-body").inert = false;
+      modalParallel.disabled = false;
+      modal.querySelectorAll("[data-close-modal]").forEach(el => { el.disabled = false; });
       modalSubmit.disabled = false;
       modalSubmit.textContent = modalMode === "candidate" ? "创建候选任务" : "创建全部任务";
       refreshSelection();
@@ -840,10 +762,20 @@
   });
 
   modal.addEventListener("click", (event) => {
-    if (event.target.closest("[data-close-modal]")) closeModal();
+    if (!submitting && event.target.closest("[data-close-modal]")) closeModal();
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && modal.classList.contains("open")) closeModal();
+    if (!modal.classList.contains("open")) return;
+    if (!submitting && event.key === "Escape") closeModal();
+    if (event.key !== "Tab") return;
+    const enabled = Array.from(modal.querySelectorAll("button:enabled, input:enabled"))
+      .filter(el => el.getClientRects().length && !el.closest("[inert]"));
+    if (!enabled.length) return event.preventDefault();
+    const edge = event.shiftKey ? enabled[0] : enabled.at(-1);
+    if (document.activeElement === edge || !modal.contains(document.activeElement)) {
+      event.preventDefault();
+      (event.shiftKey ? enabled.at(-1) : enabled[0]).focus();
+    }
   });
 
   refreshSelection();
@@ -861,9 +793,9 @@
       ? firstRow.querySelectorAll("td[data-cell-time]").length
       : 0;
     if (!fieldCount) return;
-    const targetWidth = (matrixWrap.clientWidth * 0.72 - 136) / fieldCount;
-    const cellWidth = Math.max(96, Math.min(280, targetWidth));
-    matrixTable.style.setProperty("--slot-cell-width", `${Math.round(cellWidth)}px`);
+    const targetWidth = (matrixWrap.clientWidth - 113) / fieldCount;
+    const cellWidth = Math.max(82, Math.min(240, targetWidth));
+    matrixTable.style.setProperty("--slot-cell-width", `${Math.floor(cellWidth)}px`);
   }
 
   function cellRect(cell) {
@@ -1129,6 +1061,10 @@
         status: "SCHEDULED",
       };
       allActiveTaskCells.push(task);
+      button.disabled = true;
+      button.querySelector(".slot-label").textContent = "已建任务";
+      button.querySelector(".slot-remain").textContent = `#${result.job_id}`;
+      button.setAttribute("aria-label", `${task.time_no} ${task.field_name} 已建任务 #${result.job_id}`);
       if (result.task_type !== "candidate") return;
       candidateTaskCells.push(task);
     });
@@ -1156,7 +1092,7 @@
     });
     matrixLayoutObserver.observe(matrixWrap);
   }
-  matrixWrap?.addEventListener("scroll", buildMatrixOverlays, { passive: true });
+
 
   document.addEventListener("mousemove", (event) => {
     if (!overlayGroupHits.length) return;
@@ -1189,7 +1125,7 @@
 </script>
 {% else %}
 <div class="empty-panel">
-  当前日期没有可展示的场次矩阵。切换日期只会读取数据库缓存；如果需要联网更新，请点击上方“获取当前日期”。
+  {{ selected_day }} 暂无场次缓存。请在 08:40–21:40 点击上方“实时获取”，或切换日期。
 </div>
 {% endif %}
 {% endblock %}

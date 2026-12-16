@@ -9,6 +9,9 @@
   <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
   <link href="{{ url_for('static', filename='css/responsive-enhancements.css') }}" rel="stylesheet">
   <link href="{{ url_for('static', filename='css/ai-chat.css') }}" rel="stylesheet">
+  {% if request.endpoint == 'venue_detail' %}
+  <link href="{{ url_for('static', filename='css/venue.css') }}" rel="stylesheet">
+  {% endif %}
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   {% if current_user_key %}
@@ -197,7 +200,7 @@
       </div>
     </section>
   {% endif %}
-    {% if request.endpoint != 'login' %}
+    {% if request.endpoint not in ('login', 'home', 'venue_detail') %}
     <div class="mb-3 d-flex gap-2 flex-wrap">
       <button type="button" class="btn btn-outline-secondary btn-sm" onclick="history.back()">
         <i class="bi bi-arrow-left"></i> 返回上一页

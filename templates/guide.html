@@ -72,11 +72,11 @@
           </div>
           <div class="guide-mini-item">
             <i class="bi bi-clock-history"></i>
-            <div>“获取该日场次”属于<strong>实时拉取动作</strong>，不在允许时段内时，页面会提示无法实时获取。</div>
+            <div>“实时获取”属于<strong>实时拉取动作</strong>，不在允许时段内时，页面会提示无法实时获取。</div>
           </div>
           <div class="guide-mini-item">
             <i class="bi bi-bug"></i>
-            <div>创建任务时先确认是否锁定具体场地：锁定字段全部为空才会启用候选场地队列；看到异常时优先去任务详情看日志。</div>
+            <div>创建任务时先确认是否锁定具体场地：在“单场”和“候选”中选择任务类型；看到异常时优先去任务详情看日志。</div>
           </div>
         </div>
       </aside>
@@ -123,7 +123,7 @@
           <article class="guide-card">
             <div class="guide-card-icon"><i class="bi bi-grid-3x3-gap"></i></div>
             <h3>场馆详情 / 场次矩阵</h3>
-            <p>查看指定日期、指定场馆的场地与时间段矩阵。你能在这里判断有没有可约场次，也能触发“获取该日场次”的实时网络拉取。</p>
+            <p>查看指定日期、指定场馆的场地与时间段矩阵。你能在这里判断有没有可约场次，也能触发“实时获取”的实时网络拉取。</p>
           </article>
 
           <article class="guide-card">
@@ -204,8 +204,8 @@
 
           <article class="guide-card">
             <div class="guide-card-icon"><i class="bi bi-cloud-download"></i></div>
-            <h3>获取该日场次</h3>
-            <p>这是一个实时网络拉取动作，用于更新指定日期的场次矩阵。当前页展示的数据和数据库缓存不是一回事，别混淆。</p>
+            <h3>实时获取</h3>
+            <p>切换日期时页面读取已缓存的场次。点击“实时获取”可从学校系统更新所选日期的缓存。</p>
             <ul>
               <li>仅在允许的时间窗口内可以实时拉取。</li>
               <li>若当前时段不能获取，页面会直接提示无法实时获取。</li>
@@ -218,9 +218,10 @@
             <h3>任务创建与场地策略</h3>
             <p>创建任务时，目标日期、场馆和时段必须准确。场地部分分为两种策略：锁定具体场地，或启用候选场地队列。</p>
             <ul>
-              <li>点击矩阵中的某个绿色格子，会默认锁定这一片场地。</li>
-              <li>如果该时段任意场地都可以，应使用“本时段任意场地”入口，或在创建任务页清空所有锁定字段。</li>
-              <li>锁定字段包括 field_id、display_name、code_name、num；任意一个不为空，就视为锁定具体场地。</li>
+              <li>选择“单场”，每个时段选一片场地。点击“确认单场”，每个场次分别创建任务。</li>
+              <li>选择“候选”，按优先顺序选多个场次，可跨时段。也可以直接点“整行候选”，选择某时段所有可选场地。</li>
+              <li>在确认窗中拖动或用箭头调整候选顺序。整个队列只创建一个任务，成功一场后停止。</li>
+              <li>单场和候选分别保留选择。“清空”只清空当前模式。批量创建部分成功时，只需重试未完成的场次。</li>
               <li>创建后应进入任务详情复核目标日期、时段、场地策略和执行时间。</li>
             </ul>
           </article>
@@ -268,7 +269,7 @@
               <i class="bi bi-check-circle-fill"></i>
               <div>
                 <strong>区分“锁定具体场地”和“候选场地队列”</strong>
-                <span>如果锁定字段全部为空，系统会在目标时段内尝试候选场地；如果任意锁定字段不为空，系统只会尝试匹配到的具体场地。</span>
+                <span>单场任务只尝试一片场地。候选任务按确认窗中的顺序尝试，优先级越高的场次应排得越靠前。</span>
               </div>
             </div>
             <div class="guide-check-row">
@@ -294,7 +295,7 @@
                 <i class="bi bi-x-octagon-fill"></i>
                 <div>
                   <strong>误区一：点击绿色格子就等于抢该时段任意场地</strong>
-                  <span>不对。点击绿色格子会锁定这片具体场地；如果想让系统自动尝试同一时段的多个候选场地，应使用“本时段任意场地”入口或清空锁定字段。</span>
+                  <span>单场模式只选择点击的场地。想尝试同一时段的多个场地，可点“整行候选”，再移除不需要的场地。</span>
                 </div>
               </div>
               <div class="guide-warning-item">
@@ -356,7 +357,7 @@
           <div class="accordion-item">
             <h2 class="accordion-header">
               <button class="accordion-button" type="button" data-bs-toggle="collapse" data-bs-target="#faqOne">
-                为什么我点了“获取该日场次”，却提示当前时段无法实时获取？
+                为什么我点了“实时获取”，却提示当前时段无法实时获取？
               </button>
             </h2>
             <div id="faqOne" class="accordion-collapse collapse show" data-bs-parent="#guideFaq">
