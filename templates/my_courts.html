@@ -55,9 +55,12 @@
           <td>{{ '%.2f'|format(row.detail_price if row.detail_price is not none else (row.price or 0)) }}</td>
           <td>{{ row.synced_at or row.created_at or '-' }}</td>
           <td>
-            <a class="btn btn-sm btn-outline-dark" href="{{ url_for('my_court_detail', sync_id=row.sync_id) }}">
+            <button type="button" class="btn btn-sm btn-outline-dark text-nowrap" aria-haspopup="dialog"
+                    data-title="{{ row.service_name }} · {{ row.target_day }} {{ row.time_no }}"
+                    data-proof-page="{{ url_for('download_my_court_screenshot', sync_id=row.sync_id, view='page') }}"
+                    data-proof-qr="{{ url_for('download_my_court_screenshot', sync_id=row.sync_id, view='qr') }}">
               <i class="bi bi-phone me-1"></i>查看凭据
-            </a>
+            </button>
           </td>
         </tr>
         {% endfor %}
@@ -77,5 +80,75 @@
     </button>
   </form>
 </div>
+{% endif %}
+{% if rows %}
+<dialog class="border-0 rounded-4 shadow p-3" id="orderProof" aria-labelledby="proofTitle">
+  <div class="d-flex align-items-center justify-content-between gap-3 mb-3">
+    <h2 class="h5 mb-0" id="proofTitle">场次凭据</h2>
+    <form method="dialog"><button class="btn-close" aria-label="关闭"></button></form>
+  </div>
+  <div class="row g-3">
+    {% for label in ('订单页截图', '二维码截图') %}
+    <figure class="col-12 col-md-6 mb-0">
+      <figcaption class="d-flex justify-content-between mb-2">
+        <strong>{{ label }}</strong><a download hidden>保存图片</a>
+      </figcaption>
+      <span class="small text-secondary" role="status"></span>
+      <button class="btn btn-outline-primary btn-sm" hidden>重新加载</button>
+      <img class="img-fluid rounded border" alt="{{ label }}" hidden>
+    </figure>
+    {% endfor %}
+  </div>
+</dialog>
+<style>
+  #orderProof { width:min(94vw,760px); max-height:90dvh; }
+  #orderProof::backdrop { background:rgba(15,23,42,.62); }
+  #orderProof img { display:block; margin:auto; max-height:65dvh; object-fit:contain; }
+</style>
+<script>
+(() => {
+  const dialog = document.getElementById("orderProof");
+  const figures = [...dialog.querySelectorAll("figure")];
+  function load(figure, url) {
+    const status = figure.querySelector("span");
+    const retry = figure.querySelector("button");
+    const link = figure.querySelector("a");
+    const img = new Image();
+    const old = figure.querySelector("img");
+    img.className = old.className;
+    img.alt = old.alt;
+    old.replaceWith(img);
+    status.textContent = "正在生成截图…";
+    img.hidden = retry.hidden = link.hidden = true;
+    retry.onclick = () => load(figure, url);
+    img.onload = () => {
+      if (!img.isConnected || !dialog.open) return;
+      status.textContent = "";
+      link.href = url;
+      link.hidden = img.hidden = false;
+    };
+    img.onerror = () => {
+      if (!img.isConnected || !dialog.open) return;
+      status.textContent = "截图加载失败，请重试或重新登录。";
+      retry.hidden = false;
+    };
+    img.src = url;
+  }
+  document.querySelectorAll("[data-proof-page]").forEach(button => {
+    button.onclick = () => {
+      document.getElementById("proofTitle").textContent = button.dataset.title;
+      dialog.showModal();
+      dialog.scrollTop = 0;
+      load(figures[0], button.dataset.proofPage);
+      load(figures[1], button.dataset.proofQr);
+    };
+  });
+  dialog.onclose = () => figures.forEach(figure => {
+    figure.querySelector("img").removeAttribute("src");
+    figure.querySelector("a").removeAttribute("href");
+    figure.querySelector("button").onclick = null;
+  });
+})();
+</script>
 {% endif %}
 {% endblock %}

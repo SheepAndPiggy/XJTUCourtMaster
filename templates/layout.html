@@ -114,15 +114,9 @@
       </ul>
       <div class="nav-actions d-flex align-items-center gap-2 gap-xl-3 flex-nowrap ms-lg-3">
         <span class="user-pill"><i class="bi bi-person-circle me-1"></i>{{ current_user_key }}</span>
-          {% if session.get("user_key") and not session.get("is_admin") %}
-          <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('daily_challenge') }}">
-            <i class="bi bi-trophy me-1"></i>今日挑战
-          </a>
-          {% else %}
           <a class="btn btn-sm btn-outline-light nav-guide-btn" href="{{ url_for('guide') }}">
             <i class="bi bi-journal-richtext me-1"></i>操作手册
           </a>
-          {% endif %}
           {% if session.get("user_key") and not session.get("is_admin") %}
               <button
                 class="btn btn-sm btn-outline-warning nav-refresh-btn"

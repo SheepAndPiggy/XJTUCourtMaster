@@ -70,13 +70,6 @@ from services import (
 
 BASE_DIR = Path(__file__).resolve().parent
 
-from daily_challenge import (
-    ChallengeError,
-    ensure_question_set,
-    grade_all,
-)
-
-
 def _json_loads_safe(payload):
     if not payload:
         return {}
@@ -448,62 +441,6 @@ def create_app() -> Flask:
         app.extensions["ai_disabled_reason"] = str(exc)
         app.logger.warning(f"DeepSeek AI assistant disabled: {exc}")
 
-    # ------------------------------------------------------------------
-    # 每日思维挑战：定时预生成题包（不依赖用户访问）。
-    # 只在调度主进程注册（拥有 scheduler 的进程），每天固定时间生成当天题包，
-    # 用户访问时直接读库秒进，绝不阻塞在请求里等 LLM。
-    # ------------------------------------------------------------------
-    try:
-        if job_manager.scheduler_enabled and job_manager.scheduler is not None:
-            daily_challenge_hour = int(app.config.get("CHALLENGE_GEN_HOUR", 0))
-            daily_challenge_minute = int(app.config.get("CHALLENGE_GEN_MINUTE", 5))
-
-            def _generate_today_question_set() -> None:
-                db = None
-                try:
-                    from daily_challenge import ensure_question_set
-                    db = Database(app.config)
-                    client = app.extensions.get("ai_client")
-                    if not client:
-                        app.logger.warning("每日挑战定时出题：ai_client 不可用，跳过")
-                        return
-                    today = datetime.now(
-                        ZoneInfo(str(app.config.get("TZ_NAME", "Asia/Shanghai")))
-                    ).strftime("%Y-%m-%d")
-                    tz = str(app.config.get("TZ_NAME", "Asia/Shanghai"))
-                    app.logger.info(f"每日挑战定时出题开始 date={today}")
-                    qs = ensure_question_set(
-                        db, client, date_str=today, tz_name=tz
-                    )
-                    app.logger.info(
-                        f"每日挑战定时出题完成 date={today} id={qs.get('id')} model={qs.get('model')}"
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    app.logger.error(f"每日挑战定时出题异常: {exc}", exc_info=True)
-                finally:
-                    try:
-                        if db is not None:
-                            db.close()
-                    except Exception:
-                        pass
-
-            job_manager.scheduler.add_job(
-                _generate_today_question_set,
-                trigger="cron",
-                hour=daily_challenge_hour,
-                minute=daily_challenge_minute,
-                id="daily_challenge_generate",
-                replace_existing=True,
-                coalesce=True,
-                max_instances=1,
-                misfire_grace_time=3600,
-            )
-            app.logger.info(
-                f"每日挑战定时出题已注册：每天 {daily_challenge_hour:02d}:{daily_challenge_minute:02d}"
-            )
-    except Exception as exc:
-        app.logger.warning(f"注册每日挑战定时出题失败（不影响网站）: {exc}")
-
     def _ensure_venue_catalog(user_key: str, *, force: bool = False) -> None:
         if not user_key:
             return
@@ -536,27 +473,6 @@ def create_app() -> Flask:
 
     def _is_ajax_request() -> bool:
         return request.headers.get("X-Requested-With") == "XMLHttpRequest"
-
-    def _today_local_str() -> str:
-        tz_name = str(app.config.get("TZ_NAME", "Asia/Shanghai"))
-        return datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
-
-    def _get_or_fallback_question_set():
-        """用户请求路径取当天题包：查库优先，绝不阻塞在请求里等 LLM。
-
-        定时任务（每天 00:05，主进程）会提前生成题包；正常情况下直接读库。
-        极端情况（定时任务失败/未跑）下，立即降级到内置题包让用户能进，
-        生成只由定时任务负责，请求路径从不调用 LLM（绝不卡用户）。
-        """
-        from daily_challenge import _fallback_question_set
-        today = _today_local_str()
-        qs = g.db.get_question_set_by_date(today)
-        if qs:
-            return qs
-        app.logger.warning(
-            f"今日({today})题包尚未生成，请求路径使用内置兜底题包（不阻塞用户）"
-        )
-        return _fallback_question_set(g.db, date_str=today)
 
     # ------------------------------------------------------------------
     # CSRF 防护：服务端签名 cookie 存 token + 请求头校验（无状态、无 DB 依赖）
@@ -769,82 +685,6 @@ def create_app() -> Flask:
     def _open_db():
         g.db = Database(app.config)
         g.request_start = time.monotonic()
-
-    # ------------------------------------------------------------------
-    # Daily Challenge 强制门（服务端权限控制）
-    # 必须在 _open_db 之后注册，否则 g.db 不可用（之前 g.db 为 None，
-    # _today_challenge_status 抛异常被吞 → gate 静默放行 = 绕过漏洞）。
-    # 登录用户当天未完成挑战时，除白名单接口外一律拦截：
-    #   - 页面/HTML 请求 → 302 跳转挑战页
-    #   - API (X-Requested-With=XMLHttpRequest) → 403 DAILY_CHALLENGE_REQUIRED
-    # ------------------------------------------------------------------
-    CHALLENGE_EXEMPT_ENDPOINTS = {
-        "login",
-        "logout",
-        "static",
-        "health",
-        "daily_challenge",
-        "daily_challenge_status",
-        "daily_challenge_answer",
-        "daily_challenge_submit",
-        "daily_challenge_skip",
-        "daily_challenge_result",
-        "daily_challenge_leaderboard",
-        "guide",
-    }
-
-    def _today_challenge_status():
-        """返回 (needs_challenge, question_set_id, attempt_status)。
-
-        attempt_status: completed=已完成, skipped=已跳过, in_progress=答题中, none=未开始。
-        completed / skipped 都视为"当天已处理"，门控放行。
-        """
-        try:
-            today = _today_local_str()
-            qs = g.db.get_question_set_by_date(today)
-            if not qs:
-                return True, None, "none"
-            qsid = int(qs["id"])
-            attempt = g.db.get_attempt(session.get("user_key"), qsid)
-            st = str(attempt.get("status") or "") if attempt else ""
-            if st in {"completed", "skipped"}:
-                return False, qsid, st
-            return True, qsid, (
-                "in_progress" if attempt else "none"
-            )
-        except Exception:
-            # 防御：查询失败时不拦截（避免因异常把用户挡在门外），
-            # 但确保 g.db 已由 _open_db 初始化（本函数在其后注册）。
-            return False, None, "none"
-
-    @app.before_request
-    def _protect_daily_challenge():
-        if request.endpoint in CHALLENGE_EXEMPT_ENDPOINTS:
-            return None
-        user_key = session.get("user_key")
-        if not user_key:
-            return None
-        if session.get("is_admin"):
-            # 管理员默认不强制挑战（避免影响管理操作）
-            return None
-        if _is_ajax_request():
-            needs, _qsid, _ast = _today_challenge_status()
-            if needs:
-                return (
-                    jsonify(
-                        {
-                            "ok": False,
-                            "error": "DAILY_CHALLENGE_REQUIRED",
-                            "message": "请先完成今日思维挑战。",
-                        }
-                    ),
-                    403,
-                )
-            return None
-        needs, _qsid, _ast = _today_challenge_status()
-        if needs:
-            return redirect(url_for("daily_challenge"))
-        return None
 
     @app.after_request
     def _log_request(resp):
@@ -1101,252 +941,6 @@ def create_app() -> Flask:
     def health():
         return {"ok": True, "time": datetime.now().isoformat(timespec="seconds")}
 
-    # ------------------------------------------------------------------
-    # Daily Challenge 路由
-    # ------------------------------------------------------------------
-    @app.get("/daily-challenge")
-    @login_required
-    def daily_challenge():
-        """挑战主页面（全屏）。若今天已完成则跳回主页。"""
-        if session.get("is_admin"):
-            return redirect(url_for("home"))
-        today = _today_local_str()
-        qs = _get_or_fallback_question_set()
-        attempt = g.db.get_attempt(session["user_key"], int(qs["id"]))
-        st = str(attempt.get("status") or "") if attempt else ""
-        if st == "completed":
-            return redirect(url_for("daily_challenge_result"))
-        if st == "skipped":
-            # 已跳过：渲染只读挑战页（不可作答，展示题目/答案/排行榜 + 已跳过提示）
-            return render_template(
-                "daily_challenge.html",
-                date_str=today,
-                question_set=qs,
-                attempt=attempt,
-                title=qs.get("title") or f"{today} 每日思维挑战",
-                skipped_view=True,
-            )
-        return render_template(
-            "daily_challenge.html",
-            date_str=today,
-            question_set=qs,
-            attempt=attempt,
-            title=qs.get("title") or f"{today} 每日思维挑战",
-            skipped_view=False,
-        )
-
-    @app.get("/api/daily-challenge/status")
-    @login_required
-    def daily_challenge_status():
-        today = _today_local_str()
-        qs = g.db.get_question_set_by_date(today)
-        qsid = int(qs["id"]) if qs else None
-        attempt = g.db.get_attempt(session["user_key"], qsid) if qsid else None
-        status = "completed" if attempt and str(attempt.get("status") or "") == "completed" else (
-            "in_progress" if attempt else "none"
-        )
-        return jsonify(
-            {
-                "ok": True,
-                "date": today,
-                "needs_challenge": status != "completed",
-                "question_set_id": qsid,
-                "attempt_status": status,
-            }
-        )
-
-    @app.post("/api/daily-challenge/answer")
-    @login_required
-    def daily_challenge_answer():
-        """保存答题进度（草稿），供刷新恢复。幂等。"""
-        payload = request.get_json(silent=True) or {}
-        today = _today_local_str()
-        qs = _get_or_fallback_question_set()
-        qsid = int(qs["id"])
-        attempt = g.db.get_attempt(session["user_key"], qsid)
-        if not attempt:
-            attempt_id = g.db.create_attempt(user_key=session["user_key"], question_set_id=qsid)
-        else:
-            attempt_id = int(attempt["id"])
-        if attempt and str(attempt.get("status") or "") == "completed":
-            return jsonify({"ok": False, "message": "今日挑战已完成，不能修改答案。"}), 400
-
-        answers = payload.get("answers") or {}
-        current_question = int(payload.get("current_question") or 0)
-        # 只保存字符串/数组等可序列化数据
-        sanitized: Dict[str, Any] = {}
-        for k, v in answers.items():
-            if isinstance(v, (str, int, float, list)):
-                sanitized[str(k)] = v
-        g.db.save_attempt_answers(attempt_id, sanitized, current_question)
-        return jsonify({"ok": True, "attempt_id": attempt_id})
-
-    @app.post("/api/daily-challenge/submit")
-    @login_required
-    def daily_challenge_submit():
-        """正式提交 4 题答案并评分。幂等：重复提交返回已有结果。"""
-        payload = request.get_json(silent=True) or {}
-        today = _today_local_str()
-        qs = _get_or_fallback_question_set()
-        qsid = int(qs["id"])
-        attempt = g.db.get_attempt(session["user_key"], qsid)
-        if not attempt:
-            attempt_id = g.db.create_attempt(user_key=session["user_key"], question_set_id=qsid)
-            attempt = g.db.get_attempt(session["user_key"], qsid)
-        else:
-            attempt_id = int(attempt["id"])
-
-        # 幂等：已完成直接返回结果
-        if str(attempt.get("status") or "") == "completed":
-            return jsonify(
-                {
-                    "ok": True,
-                    "already_submitted": True,
-                    "total_score": attempt.get("total_score"),
-                    "attempt_id": attempt_id,
-                }
-            )
-
-        answers = payload.get("answers") or {}
-        # 从草稿合并（提交时以请求为准，缺失的从草稿补）
-        saved = attempt.get("answers") or {}
-        saved_inner = saved.get("answers") if isinstance(saved, dict) else {}
-        merged: Dict[str, Any] = {}
-        if isinstance(saved_inner, dict):
-            merged.update(saved_inner)
-        for k, v in (answers or {}).items():
-            if isinstance(v, (str, int, float, list)):
-                merged[str(k)] = v
-
-        # 校验 4 题都有答案
-        questions = qs.get("questions") or []
-        missing = [str(q.get("id")) for q in questions if str(merged.get(str(q.get("id"))) or "").strip() == ""]
-        if missing:
-            return jsonify({"ok": False, "message": f"还有未作答的题目: {missing}"}), 400
-
-        # 开始评分（状态置 grading）
-        g.db._execute(
-            "UPDATE daily_challenge_attempt SET status='grading' WHERE id=%s",
-            (attempt_id,),
-        )
-        try:
-            grading, total = grade_all(
-                current_app.extensions["ai_client"],
-                question_set=qs,
-                answers=merged,
-            )
-        except ChallengeError as exc:
-            g.db._execute(
-                "UPDATE daily_challenge_attempt SET status='in_progress' WHERE id=%s",
-                (attempt_id,),
-            )
-            return jsonify({"ok": False, "message": f"评分失败，请重试: {exc}"}), 502
-
-        # 计算时长
-        started_at = attempt.get("started_at")
-        duration_seconds = 0
-        try:
-            from datetime import datetime as _dt
-            if started_at:
-                started_dt = _dt.fromisoformat(str(started_at).replace("Z", "+00:00"))
-                now_dt = _dt.now()
-                duration_seconds = max(0, int((now_dt - started_dt).total_seconds()))
-        except Exception:
-            duration_seconds = 0
-
-        g.db.complete_attempt(
-            attempt_id=attempt_id,
-            grading=grading,
-            total_score=int(total),
-            duration_seconds=duration_seconds,
-            grading_model="ds4.1f-1017",
-            grading_raw_json=grading,
-        )
-        return jsonify(
-            {
-                "ok": True,
-                "attempt_id": attempt_id,
-                "total_score": int(total),
-                "duration_seconds": duration_seconds,
-            }
-        )
-
-    @app.get("/api/daily-challenge/result")
-    @login_required
-    def daily_challenge_result_api():
-        today = _today_local_str()
-        qs = g.db.get_question_set_by_date(today)
-        if not qs:
-            return jsonify({"ok": False, "message": "今日挑战尚未生成"}), 404
-        attempt = g.db.get_attempt(session["user_key"], int(qs["id"]))
-        if not attempt or str(attempt.get("status") or "") != "completed":
-            return jsonify({"ok": False, "message": "尚未完成挑战"}), 400
-        return jsonify(
-            {
-                "ok": True,
-                "attempt": {
-                    "total_score": attempt.get("total_score"),
-                    "duration_seconds": attempt.get("duration_seconds"),
-                    "submitted_at": str(attempt.get("submitted_at") or ""),
-                },
-                "grading": attempt.get("grading"),
-            }
-        )
-
-    @app.post("/api/daily-challenge/skip")
-    @login_required
-    def daily_challenge_skip():
-        """跳过当天挑战。计 0 分入榜，门控放行。"""
-        today = _today_local_str()
-        qs = g.db.get_question_set_by_date(today)
-        if not qs:
-            # 题包都没有时无需跳过，直接放行（返回 skipped 语义）
-            return jsonify({"ok": True, "skipped": True, "question_set_id": None})
-        qsid = int(qs["id"])
-        attempt_id = g.db.skip_attempt(session["user_key"], qsid)
-        return jsonify(
-            {
-                "ok": True,
-                "skipped": True,
-                "attempt_id": attempt_id,
-                "question_set_id": qsid,
-            }
-        )
-
-    @app.get("/api/daily-challenge/leaderboard")
-    @login_required
-    def daily_challenge_leaderboard():
-        today = _today_local_str()
-        qs = g.db.get_question_set_by_date(today)
-        if not qs:
-            return jsonify({"ok": True, "rows": []})
-        rows = g.db.get_leaderboard(int(qs["id"]), limit=50)
-        # 计算当前用户排名
-        user_key = session.get("user_key")
-        rank = None
-        for i, r in enumerate(rows):
-            if r.get("user_key") == user_key:
-                rank = i + 1
-                break
-        return jsonify({"ok": True, "rows": rows, "current_user_rank": rank})
-
-    @app.get("/daily-challenge/result")
-    @login_required
-    def daily_challenge_result():
-        today = _today_local_str()
-        qs = g.db.get_question_set_by_date(today)
-        if not qs:
-            return redirect(url_for("daily_challenge"))
-        attempt = g.db.get_attempt(session["user_key"], int(qs["id"]))
-        if not attempt or str(attempt.get("status") or "") != "completed":
-            return redirect(url_for("daily_challenge"))
-        return render_template(
-            "daily_challenge_result.html",
-            date_str=today,
-            attempt=attempt,
-            question_set=qs,
-        )
-
     @app.get("/guide")
     def guide():
         return render_template("guide.html")
@@ -1500,14 +1094,6 @@ def create_app() -> Flask:
                     pass
 
                 flash("登录成功。", "success")
-                # 每日挑战：登录后若今天未完成则先进入挑战
-                if not session.get("is_admin"):
-                    try:
-                        needs, _qsid, _ast = _today_challenge_status()
-                        if needs:
-                            return redirect(url_for("daily_challenge"))
-                    except Exception:
-                        pass
                 return redirect(next_url or url_for("home"))
 
             # 不存在 user_cred：首次网页登录建档
@@ -1537,14 +1123,6 @@ def create_app() -> Flask:
                     pass
 
                 flash("首次登录成功，已保存登录凭证。", "success")
-                # 每日挑战：登录后先进入挑战
-                if not session.get("is_admin"):
-                    try:
-                        needs, _qsid, _ast = _today_challenge_status()
-                        if needs:
-                            return redirect(url_for("daily_challenge"))
-                    except Exception:
-                        pass
                 return redirect(next_url or url_for("home"))
 
             except MFARequiredError as e:
