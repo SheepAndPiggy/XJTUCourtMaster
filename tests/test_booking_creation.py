@@ -129,3 +129,27 @@ def test_post_commit_failure_does_not_prompt_another_submission(booking):
     assert response.status_code == 200 and response.json["job_id"] == 1
     manager.schedule_booking_pair.assert_called_once_with(1)
     assert len(db.conn.payloads) == 1
+
+
+def test_can_schedule_five_days_ahead_when_venue_opens_three_days_ahead(booking):
+    post, db, manager, rows, tomorrow = booking
+    db.get_venue.return_value = dict(advanceday=3, advancenum=2)
+    today = datetime.fromisoformat(tomorrow).date() - timedelta(days=1)
+    target = today + timedelta(days=5)
+    for row in rows:
+        row["raw_json"]["stock"]["s_date"] = target.isoformat()
+    response = post(target_day=target.isoformat())
+    assert response.status_code == 200, response.get_json()
+    created = db.create_booking_job.call_args.kwargs
+    assert created["target_day"] == target.isoformat()
+    assert created["open_day"] == (today + timedelta(days=2)).isoformat()
+    assert created["booking_run_at"].startswith(created["open_day"])
+    manager.schedule_booking_pair.assert_called_once_with(1)
+
+
+def test_past_date_is_still_rejected(booking):
+    post, db, manager, _, tomorrow = booking
+    yesterday = datetime.fromisoformat(tomorrow).date() - timedelta(days=2)
+    assert post(target_day=yesterday.isoformat()).status_code == 400
+    db.create_booking_job.assert_not_called()
+    manager.schedule_booking_pair.assert_not_called()

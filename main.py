@@ -1821,10 +1821,7 @@ def create_app() -> Flask:
         advanceday = venue.get("advanceday")
         if advanceday is None:
             return invalid("该场馆暂未设置提前开放天数。")
-        last_day = today + timedelta(days=int(advanceday) + 1)
-        if target_date > last_day:
-            return invalid(f"目标日期超出预约范围，最晚可选 {last_day}。")
-
+        # 提前开放天数只决定执行日期，不限制用户提前创建任务。
         open_day = compute_booking_open_day(target_day, int(advanceday))
         prepare_at = compute_nearest_prepare_datetime(app.config["TZ_NAME"])
         booking_at = compute_booking_run_datetime(
