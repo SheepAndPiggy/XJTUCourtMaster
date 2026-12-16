@@ -70,7 +70,6 @@
         button.disabled = true;
         
         const textSpan = button.querySelector('.btn-text');
-        const spinnerSpan = button.querySelector('.btn-spinner');
         
         if (!textSpan) {
           const originalHTML = button.innerHTML;
@@ -262,28 +261,26 @@
     // 拦截所有表单提交，显示加载状态
     document.querySelectorAll('form').forEach(form => {
       form.addEventListener('submit', function(e) {
-        const submitBtn = form.querySelector('button[type="submit"]');
-        if (submitBtn && !submitBtn.hasAttribute('data-no-loading')) {
-          AppUI.buttonLoading.start(submitBtn);
-        }
+        const button = e.submitter;
+        // Respect cancelled confirmations, AJAX handlers and named submitters.
+        if (e.defaultPrevented || !button || button.name || form.method === 'dialog'
+            || button.hasAttribute('data-no-loading') || !button.matches('button.btn')) return;
+        window.setTimeout(() => {
+          if (!e.defaultPrevented) AppUI.buttonLoading.start(button);
+        }, 0);
       });
     });
 
-    // Flash消息自动转换为toast
-    const alerts = document.querySelectorAll('.alert:not(.admin-user-message)');
-    alerts.forEach(alert => {
-      const message = alert.textContent.trim();
-      let type = 'info';
-      
-      if (alert.classList.contains('alert-success')) type = 'success';
-      else if (alert.classList.contains('alert-warning')) type = 'warning';
-      else if (alert.classList.contains('alert-danger')) type = 'error';
-      
-      if (message) {
-        AppUI.toast(message, type);
-        alert.style.display = 'none';
-      }
+    window.addEventListener('pageshow', () => {
+      document.querySelectorAll('button[data-loading="true"]').forEach(AppUI.buttonLoading.stop);
     });
+
+    // Only transient success messages become toasts. Keep errors and task details readable.
+    const alerts = document.querySelectorAll('[data-flash].alert-success');
+    if (alerts.length === 1) {
+      AppUI.toast(alerts[0].textContent.trim(), 'success');
+      alerts[0].hidden = true;
+    }
   });
 
   // 暴露到全局

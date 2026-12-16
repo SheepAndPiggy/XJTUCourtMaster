@@ -12,9 +12,9 @@
   {% if request.endpoint == 'venue_detail' %}
   <link href="{{ url_for('static', filename='css/venue.css') }}" rel="stylesheet">
   {% endif %}
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   {% if current_user_key %}
+  <script defer src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   <meta name="csrf-token" content="{{ csrf_token }}">
   <script>
   (function () {
@@ -140,7 +140,7 @@
     {% if messages %}
       <div class="mb-3">
         {% for category, message in messages %}
-          <div class="alert alert-{{ category }} shadow-sm">{{ message }}</div>
+          <div class="alert alert-{{ category }} shadow-sm" data-flash role="status">{{ message }}</div>
         {% endfor %}
       </div>
     {% endif %}
@@ -257,7 +257,7 @@
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
 <script src="{{ url_for('static', filename='js/app-ui.js') }}"></script>
-<script src="{{ url_for('static', filename='js/ai-chat.js') }}"></script>
+{% if current_user_key %}<script defer src="{{ url_for('static', filename='js/ai-chat.js') }}"></script>{% endif %}
 <script>
 (function () {
   const btn = document.getElementById("forceRefreshLoginBtn");

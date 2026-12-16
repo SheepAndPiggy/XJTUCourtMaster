@@ -2190,11 +2190,6 @@ class Database:
             """,
             (job_id,),
         )
-        if row and row.get("payload_json"):
-            try:
-                row["payload"] = json.loads(row["payload_json"])
-            except Exception:
-                row["payload"] = {}
         return self._normalize_booking_job_row(row) if row else None
 
     def save_user_booked_slot_from_job(
@@ -2477,9 +2472,14 @@ class Database:
         """用实际提交记录和订单明细作一对一核对；证据不足的任务留待确认。"""
         since = (date.today() - timedelta(days=max(0, int(window_days)))).isoformat()
         jobs = self._fetchall(
-            """SELECT job_id, venue_id, target_day, time_no, status, payload_json, last_booking_at
-               FROM booking_job WHERE user_key=%s AND target_day >= %s
-               AND status IN ('AWAITING_ORDER', 'ORDER_UNCONFIRMED', 'FAILED', 'FINISHED')""", (user_key, since),
+            """SELECT j.job_id, j.venue_id, j.target_day, j.time_no, j.status, j.payload_json, j.last_booking_at,
+                      CASE WHEN j.status <> 'AWAITING_ORDER' THEN
+                        (SELECT l.detail_json FROM booking_job_log l
+                         WHERE l.job_id=j.job_id AND l.stage='booking' AND l.detail_json IS NOT NULL
+                         ORDER BY l.log_id DESC LIMIT 1)
+                      END AS last_receipt
+               FROM booking_job j WHERE j.user_key=%s AND j.target_day >= %s
+               AND j.status IN ('AWAITING_ORDER', 'ORDER_UNCONFIRMED', 'FAILED', 'FINISHED')""", (user_key, since),
         )
         attempts = {}
         for job in jobs:
@@ -2488,11 +2488,7 @@ class Database:
                 field = payload.get("_submitted_field") or {}
                 # Earlier releases saved the selected field only in the final booking log.
                 if not field and job["status"] != "AWAITING_ORDER":
-                    logs = self._fetchall(
-                        "SELECT detail_json FROM booking_job_log WHERE job_id=%s AND stage='booking' "
-                        "AND detail_json IS NOT NULL ORDER BY log_id DESC LIMIT 1", (job["job_id"],),
-                    )
-                    final = json.loads(logs[0]["detail_json"]) if logs else {}
+                    final = json.loads(job.get("last_receipt") or "{}")
                     if not final.get("attempts"):
                         continue
                     field = final.get("selected_field") or {}
@@ -2580,7 +2576,7 @@ class Database:
         if status == "PREPARE_FAILED":
             guard = " AND status = 'PREPARING'"
         elif status == "CANCELLED":
-            guard = " AND status IN ('SCHEDULED', 'PREPARING', 'PREPARED', 'PREPARE_FAILED', 'BOOKING')"
+            guard = " AND status IN ('SCHEDULED', 'PREPARING', 'PREPARED', 'PREPARE_FAILED')"
         return bool(self._execute(
             "UPDATE booking_job SET status = %s, last_message = %s, updated_at = CURRENT_TIMESTAMP "
             "WHERE job_id = %s" + guard, (status, message, job_id),
@@ -2664,74 +2660,62 @@ class Database:
         return rows
 
     def delete_booking_job(
-        self, job_id: int, delete_logs: bool = True, *, archive: bool = True
-    ) -> None:
-        """删除任务。
-
-        默认（archive=True）会把任务连同日志归档到 booking_job_archive /
-        booking_job_log_archive，再从主表删除——即"软删除"，删除的数据仍可被分析。
-        仅在调用方显式 archive=False 时才真正物理删除。
-        """
-        try:
-            if archive:
-                self.archive_booking_job(job_id)
-            with self.conn.cursor() as cur:
-                if delete_logs:
-                    cur.execute(
-                        "DELETE FROM booking_job_log WHERE job_id = %s", (job_id,)
-                    )
-                cur.execute("DELETE FROM booking_job WHERE job_id = %s", (job_id,))
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
+        self, job_id: int, delete_logs: bool = True, *, archive: bool = True,
+        deleted_by: str | None = None,
+    ) -> bool:
+        return self._move_booking_job(job_id, archive=archive, remove=True,
+                                      delete_logs=delete_logs, deleted_by=deleted_by)
 
     def archive_booking_job(
         self, job_id: int, *, deleted_by: str | None = None
     ) -> bool:
-        """把 booking_job + booking_job_log 归档到分析库（软删除核心）。"""
-        row = self._fetchone(
-            "SELECT * FROM booking_job WHERE job_id = %s LIMIT 1", (job_id,)
-        )
-        if not row:
-            return False
+        return self._move_booking_job(job_id, archive=True, remove=False,
+                                      delete_logs=False, deleted_by=deleted_by)
+
+    def _move_booking_job(self, job_id, *, archive, remove, delete_logs, deleted_by):
+        # 领取执行与归档争用同一行。锁定后再判断，避免删除正在提交或核单的任务。
+        self._ensure_conn()
+        self.conn.begin()
         try:
             with self.conn.cursor() as cur:
-                # 幂等：已归档过的任务跳过
-                cur.execute(
-                    "SELECT 1 FROM booking_job_archive WHERE job_id = %s LIMIT 1",
-                    (job_id,),
-                )
-                if cur.fetchone():
-                    return True
-                cur.execute(
-                    """
-                    INSERT INTO booking_job_archive (
-                        job_id, user_key, venue_id, target_day, open_day, time_no,
-                        field_id, display_name, payload_json, prepare_run_at, booking_run_at,
-                        status, last_message, note, last_prepare_at, last_booking_at,
-                        created_at, updated_at, deleted_by, archived_at
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                              CURRENT_TIMESTAMP)
-                    """,
-                    (
-                        row["job_id"], row["user_key"], row["venue_id"], row["target_day"],
-                        row["open_day"], row["time_no"], row["field_id"], row["display_name"],
-                        row["payload_json"], row["prepare_run_at"], row["booking_run_at"],
-                        row["status"], row["last_message"], row["note"],
-                        row["last_prepare_at"], row["last_booking_at"],
-                        row["created_at"], row["updated_at"], deleted_by,
-                    ),
-                )
-                # 归档日志
-                cur.execute(
-                    """
-                    INSERT INTO booking_job_log_archive (job_id, stage, level, message, detail_json, created_at, archived_at)
-                    SELECT job_id, stage, level, message, detail_json, created_at, CURRENT_TIMESTAMP
-                    FROM booking_job_log WHERE job_id = %s
-                    """,
-                    (job_id,),
-                )
+                cur.execute("SELECT status FROM booking_job WHERE job_id=%s FOR UPDATE", (job_id,))
+                row = cur.fetchone()
+                if not row or row["status"] in {"BOOKING", "AWAITING_ORDER"}:
+                    self.conn.rollback()
+                    return False
+                if archive:
+                    cur.execute("SELECT 1 FROM booking_job_archive WHERE job_id=%s", (job_id,))
+                    if cur.fetchone():
+                        # 历史归档可能早于当前状态，不能据此删除现有任务或新日志。
+                        self.conn.rollback()
+                        return not remove
+                    cur.execute(
+                        """
+                        INSERT INTO booking_job_archive (
+                            job_id, user_key, venue_id, target_day, open_day, time_no,
+                            field_id, display_name, payload_json, prepare_run_at, booking_run_at,
+                            status, last_message, note, last_prepare_at, last_booking_at,
+                            created_at, updated_at, deleted_by, archived_at
+                        )
+                        SELECT job_id, user_key, venue_id, target_day, open_day, time_no,
+                               field_id, display_name, payload_json, prepare_run_at, booking_run_at,
+                               status, last_message, note, last_prepare_at, last_booking_at,
+                               created_at, updated_at, %s, CURRENT_TIMESTAMP
+                        FROM booking_job WHERE job_id=%s
+                        """, (deleted_by, job_id),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO booking_job_log_archive
+                            (job_id, stage, level, message, detail_json, created_at, archived_at)
+                        SELECT job_id, stage, level, message, detail_json, created_at, CURRENT_TIMESTAMP
+                        FROM booking_job_log WHERE job_id=%s
+                        """, (job_id,),
+                    )
+                if remove:
+                    if delete_logs:
+                        cur.execute("DELETE FROM booking_job_log WHERE job_id=%s", (job_id,))
+                    cur.execute("DELETE FROM booking_job WHERE job_id=%s", (job_id,))
             self.conn.commit()
             return True
         except Exception:
@@ -2835,35 +2819,20 @@ class Database:
                 "skipped_admin_ids": skipped_admin_ids,
             }
 
-        # 先归档再物理删除（软删除语义：归档数据保留供分析）
-        archived_count = 0
+        # 每条任务独立提交，归档失败或状态改变时原记录保留。
+        archived_ids = []
         for job_id in delete_ids:
             try:
-                if self.archive_booking_job(job_id, deleted_by=user_key):
-                    archived_count += 1
-            except Exception as exc:
-                logger.exception(f"归档过期任务失败 job_id={job_id}: {exc}")
-
-        placeholders = ",".join(["%s"] * len(delete_ids))
-        try:
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    f"DELETE FROM booking_job_log WHERE job_id IN ({placeholders})",
-                    tuple(delete_ids),
-                )
-                cur.execute(
-                    f"DELETE FROM booking_job WHERE job_id IN ({placeholders})",
-                    tuple(delete_ids),
-                )
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
+                if self.delete_booking_job(job_id, deleted_by=user_key):
+                    archived_ids.append(job_id)
+            except Exception:
+                logger.exception(f"归档过期任务失败 job_id={job_id}")
 
         return {
-            "deleted": len(delete_ids),
-            "archived": archived_count,
-            "deleted_ids": delete_ids,
+            "deleted": len(archived_ids),
+            "archived": len(archived_ids),
+            "deleted_ids": archived_ids,
+            "retained": len(delete_ids) - len(archived_ids),
             "skipped_admin": len(skipped_admin_ids),
             "skipped_admin_ids": skipped_admin_ids,
         }
@@ -3636,8 +3605,9 @@ def slot_visual_state(row: Dict[str, Any]) -> Tuple[str, str]:
     return SlotState.RED, "不可预约"
 
 
-def get_slot_matrix(db: Database, venue_id: int, day: str) -> Dict[str, Any]:
-    rows = db.list_field_rows_for_venue_day(venue_id, day)
+def get_slot_matrix(db: Database, venue_id: int, day: str, *, rows=None) -> Dict[str, Any]:
+    if rows is None:
+        rows = db.list_field_rows_for_venue_day(venue_id, day)
     active_claims = db.list_active_booking_claims(venue_id, day)
     row_by_field = {
         (str(row.get("time_no") or ""), str(row.get("field_id") or "")): row
@@ -6871,6 +6841,12 @@ class BackgroundJobManager:
     def _order_sync_job_id(self, booking_job_id: int) -> str:
         return f"order_sync_{booking_job_id}"
 
+    def _auth_warm_leads(self):
+        return {
+            max(1.0, float(_cfg(self.config, "BOOKING_AUTH_PREWARM_LEAD_SECONDS", 600.0))),
+            max(1.0, float(_cfg(self.config, "BOOKING_AUTH_CONFIRM_LEAD_SECONDS", 120.0))),
+        }
+
     def _auth_warm_schedule(
         self, row: Dict[str, Any]
     ) -> List[Tuple[str, datetime, float]]:
@@ -6881,28 +6857,7 @@ class BackgroundJobManager:
         if booking_run_at.tzinfo is None:
             booking_run_at = booking_run_at.replace(tzinfo=tz)
         open_dt = datetime.combine(booking_run_at.date(), time(8, 40, 0), tzinfo=tz)
-        leads = {
-            max(
-                1.0,
-                float(
-                    _cfg(
-                        self.config,
-                        "BOOKING_AUTH_PREWARM_LEAD_SECONDS",
-                        600.0,
-                    )
-                ),
-            ),
-            max(
-                1.0,
-                float(
-                    _cfg(
-                        self.config,
-                        "BOOKING_AUTH_CONFIRM_LEAD_SECONDS",
-                        120.0,
-                    )
-                ),
-            ),
-        }
+        leads = self._auth_warm_leads()
         return [
             (
                 self._auth_warm_job_id(int(row["job_id"]), lead),
@@ -7349,8 +7304,10 @@ class BackgroundJobManager:
         finally:
             db.close()
 
-    def cancel_booking_pair(self, booking_job_id: int) -> None:
+    def cancel_booking_pair(self, booking_job_id: int, *, archived: bool = False) -> None:
         if not self._scheduler_active():
+            if archived:
+                return
             db = self._db()
             try:
                 db.add_job_log(
@@ -7367,11 +7324,14 @@ class BackgroundJobManager:
             self._prepare_job_id(booking_job_id),
             self._booking_job_id(booking_job_id),
             self._order_sync_job_id(booking_job_id),
+            *(self._auth_warm_job_id(booking_job_id, lead) for lead in self._auth_warm_leads()),
         ):
             try:
                 self.scheduler.remove_job(jid)
             except JobLookupError:
                 pass
+        if archived:
+            return
         db = self._db()
         try:
             db.add_job_log(booking_job_id, "scheduler", "INFO", "任务已从调度器移除")
@@ -7486,13 +7446,11 @@ class BackgroundJobManager:
 
             payload = dict(row.get("payload") or {})
             payload["_booking_job_id"] = int(booking_job_id)
-            db.add_job_log(
-                booking_job_id,
-                "booking",
-                "INFO",
-                start_message,
-                {"payload": payload, "immediate": immediate},
-            )
+            try:
+                db.add_job_log(booking_job_id, "booking", "INFO", start_message,
+                               {"payload": payload, "immediate": immediate})
+            except Exception:
+                logger.exception(f"任务已领取，开始日志写入失败 job_id={booking_job_id}")
 
             result = self.bridge.book_payload(payload, immediate=immediate)
             status = str(result.get("status") or "FAILED")
@@ -7676,8 +7634,8 @@ def request_slots_for_day(*args, **kwargs) -> Dict[str, Any]:
     day_str = day_obj.isoformat()
     venue_id = int(venue_id)
 
-    # 先查数据库缓存
-    existing_rows = db.list_field_rows_for_venue_day(venue_id, day_obj)
+    # 强制联网时无需先读整日缓存，刷新后再读取一次。
+    existing_rows = [] if force_refresh and strict_network else db.list_field_rows_for_venue_day(venue_id, day_obj)
     if existing_rows and not force_refresh:
         return {
             "ok": True,

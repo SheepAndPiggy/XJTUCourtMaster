@@ -32,10 +32,11 @@ class TransactionConnection:
         adapter = Mock()
 
         def execute(query, params):
-            cursor.execute(query.replace('%s', '?'), params)
+            cursor.execute(query.replace('%s', '?').replace(' FOR UPDATE', ''), params)
             adapter.rowcount = cursor.rowcount
 
         adapter.execute = execute
+        adapter.fetchone = cursor.fetchone
         try:
             yield adapter
         finally:
@@ -75,6 +76,70 @@ class BookingReliability(unittest.TestCase):
     def order(self, status=1):
         self.sql.execute('INSERT INTO user_order_sync VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                          ('u','1',self.day,10,21,'O','09:00','venue','court',status,self.now,None))
+
+    def test_archive_partial_failure_keeps_job_and_logs(self):
+        for job_id, status in enumerate(['FAILED', 'FAILED', 'BOOKING', 'AWAITING_ORDER'], 1):
+            self.job(job_id, status, str(job_id))
+        self.sql.executescript("""
+            ALTER TABLE booking_job ADD COLUMN open_day;
+            ALTER TABLE booking_job ADD COLUMN display_name;
+            ALTER TABLE booking_job ADD COLUMN prepare_run_at;
+            ALTER TABLE booking_job ADD COLUMN note;
+            ALTER TABLE booking_job ADD COLUMN last_prepare_at;
+            ALTER TABLE booking_job ADD COLUMN created_at;
+            ALTER TABLE booking_job_log ADD COLUMN level;
+            ALTER TABLE booking_job_log ADD COLUMN message;
+            CREATE TABLE booking_job_archive AS
+                SELECT *, NULL AS deleted_by, NULL AS archived_at FROM booking_job WHERE 0;
+            CREATE TABLE booking_job_log_archive AS
+                SELECT *, NULL AS archived_at FROM booking_job_log WHERE 0;
+            INSERT INTO booking_job_log(job_id,stage) SELECT job_id,'booking' FROM booking_job;
+            CREATE TRIGGER fail_log BEFORE INSERT ON booking_job_log_archive
+                WHEN NEW.job_id=2 BEGIN SELECT RAISE(ABORT,'full'); END;
+        """)
+        result = self.db.delete_expired_booking_jobs(
+            user_key='u', before_day=(date.today()+timedelta(days=1)).isoformat(), exclude_admin_created=False)
+        self.assertEqual(result['deleted_ids'], [1])
+        self.assertEqual(result['retained'], 3)
+        for table in ['booking_job', 'booking_job_log']:
+            self.assertEqual([r[0] for r in self.sql.execute(f'SELECT job_id FROM {table} ORDER BY job_id')], [2,3,4])
+            self.assertEqual([r[0] for r in self.sql.execute(f'SELECT job_id FROM {table}_archive')], [1])
+
+    def test_cancel_cannot_hide_live_result(self):
+        self.job(1, 'BOOKING', '21')
+        self.assertFalse(self.db.update_booking_job_status(1, 'CANCELLED'))
+        self.db.mark_booking_run(1, 'SUCCESS')
+        self.assertEqual(self.sql.execute('SELECT status FROM booking_job').fetchone()[0], 'SUCCESS')
+        self.job(2, 'PREPARED', '22')
+        self.assertTrue(self.db.update_booking_job_status(2, 'CANCELLED'))
+        self.assertFalse(self.db.try_start_booking_job(2))
+
+    def test_old_receipts_use_one_read_for_all_jobs(self):
+        for job_id in range(1, 21):
+            self.job(job_id, 'FAILED', str(job_id))
+        self.sql.execute("UPDATE booking_job SET payload_json='{}'")
+        self.sql.execute("""INSERT INTO booking_job_log(job_id,stage,detail_json)
+            SELECT job_id,'booking','{"attempts":0}' FROM booking_job""")
+        detail = dict(attempts=1, selected_field=dict(stock_id=10, field_id='21', time_no='09:00'))
+        self.sql.execute("INSERT INTO booking_job_log(job_id,stage,detail_json) VALUES(1,'booking',?)",
+                         (json.dumps(detail),))
+        self.order()
+        self.db._fetchall = Mock(wraps=self.db._fetchall)
+        self.assertEqual([j['job_id'] for j in self.db.reconcile_booked_slots_with_jobs('u')], [1])
+        self.assertEqual(self.db._fetchall.call_count, 2)
+
+    def test_first_log_failure_does_not_skip_booking(self):
+        manager = object.__new__(BackgroundJobManager)
+        db = Mock()
+        manager._db = lambda: db
+        db.get_booking_job.return_value = {'payload': {'court_id': 1, 'time_no': '08:00', 'target_day': self.day}}
+        manager.bridge = Mock()
+        manager.bridge.book_payload.return_value = {'status': 'SUCCESS'}
+        manager.schedule_order_sync_after_booking = Mock()
+        db.add_job_log.side_effect = [RuntimeError('offline'), None]
+        manager.run_booking_job(1)
+        manager.bridge.book_payload.assert_called_once()
+        self.assertEqual(db.mark_booking_run.call_args.args[1], 'SUCCESS')
 
     def test_cancelled_order_releases_quota(self):
         self.order(2)

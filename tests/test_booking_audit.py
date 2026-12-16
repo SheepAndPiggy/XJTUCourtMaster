@@ -87,6 +87,7 @@ class BookingAuditTests(unittest.TestCase):
             DictLoader({'layout.html': '{% block content %}{% endblock %}'}),
             FileSystemLoader(str(Path(__file__).resolve().parents[1] / 'templates')),
         ]), autoescape=True)
+        environment.filters['booking_status_text'] = str
         environment.globals['url_for'] = lambda endpoint, **kwargs: '/' + endpoint
         row = {'id': 1, 'status_raw': 'FAILED', 'status': 'FAILED', 'prepare_status': 'DONE',
                'booking_status': 'FAILED', 'task_kind': 'single', 'candidate_time_groups': [],

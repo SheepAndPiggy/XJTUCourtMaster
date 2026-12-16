@@ -1,171 +1,103 @@
 {% extends "layout.html" %}
 {% block title %}我的任务{% endblock %}
 {% block content %}
-<div class="page-toolbar">
-  <div>
-    <h1 class="h3 fw-bold mb-1">我的预约任务</h1>
-    <div class="text-secondary">
-      创建任务时会确认场次缓存，抢场阶段只使用数据库候选队列，不会联网刷新场次。
-    </div>
+<style>
+  .jobs-table td,.jobs-table th{padding:.9rem .75rem;}
+  .jobs-table th{background:#f8fafc;color:#53647a;font-size:.8rem;}
+  .jobs-table td{font-size:.9rem;}
+  .jobs-table small{display:block;color:#5c6c80;margin-top:.25rem;}
+  .jobs-table .badge{white-space:normal;line-height:1.45;}
+  .job-actions,.jobs-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;}
+  .job-actions{justify-content:flex-end;}
+  .job-actions form,.jobs-toolbar form{margin:0;}
+  .job-actions .btn{font-size:.8rem;white-space:nowrap;}
+  .jobs-toolbar{justify-content:space-between;margin-bottom:1rem;}
+  .jobs-toolbar h1{font-size:1.5rem;margin:0;font-weight:750;}
+  .job-actions .btn-link{color:#526377;text-decoration:none;}
+  .job-actions .btn-link:hover{background:#eff3f8;}
+  .job-actions .btn-link.text-danger:hover{background:#fff1f2;}
+  main:has(.jobs-toolbar) :is(.market-launch,.ai-assistant-launch){position:static;margin:1rem .4rem 0 0;animation:none;}
+  @media(max-width:1100px){
+    .jobs-table,.jobs-table tbody{display:block;}
+    .jobs-table thead{display:none;}
+    .jobs-table tr{display:grid;grid-template-columns:1fr auto;gap:.6rem;padding:1rem;border-bottom:1px solid #dae2ed;}
+    .jobs-table td{display:block;border:0;padding:0;min-width:0;overflow-wrap:anywhere;}
+    .jobs-table td:nth-child(3){grid-column:2;grid-row:1;text-align:right;max-width:8rem;}
+    .jobs-table td:nth-child(2),.jobs-table td:last-child{grid-column:1/-1;}
+    .jobs-table td:nth-child(2) small{display:inline;margin-left:.5rem;}
+    .job-actions{justify-content:flex-start;gap:.35rem;}
+    .job-actions .btn{padding:.42rem .55rem;}
+  }
+</style>
+<div class="jobs-toolbar">
+  <h1>我的预约任务 <span class="text-secondary fs-6">{{ rows|length }}</span></h1>
+  <div class="job-actions">
+    <a class="btn btn-outline-secondary" href="{{ url_for('tasks') }}"><i class="bi bi-arrow-clockwise"></i> 刷新状态</a>
+    <form method="post" action="{{ url_for('delete_expired_tasks') }}"
+          onsubmit="return confirm('将归档目标日期早于今天的任务，包括管理员代建任务。执行和核单中的任务会保留。确认归档？');">
+      <button class="btn btn-outline-secondary" type="submit">归档过期任务</button>
+    </form>
   </div>
-  <form method="post"
-        action="{{ url_for('delete_expired_tasks') }}"
-        onsubmit="return AppUI.confirm('确定归档目标日期早于今天的过期任务吗？\n\n任务会归档到归档库供后续分析，包括管理员创建的任务。', {title: '归档过期任务', type: 'warning'});">
-    <button class="btn btn-outline-danger" type="submit">
-      <i class="bi bi-archive me-1"></i>归档过期任务
-    </button>
-  </form>
 </div>
-
 {% if rows %}
-<div class="panel-card shadow-sm">
-  <div class="table-responsive">
-    <table class="table align-middle table-hover mb-0">
-      <thead>
-        <tr>
-          <th style="min-width: 80px;">ID</th>
-          <th style="min-width: 120px;">场馆</th>
-          <th style="min-width: 100px;">目标日期</th>
-          <th style="min-width: 150px;">时段</th>
-          <th style="min-width: 100px;">总状态</th>
-          <th style="min-width: 100px;">预取</th>
-          <th style="min-width: 100px;">抢场</th>
-          <th style="min-width: 200px;">操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for row in rows %}
-        <tr>
-          <td class="text-monospace-sm fw-semibold">#{{ row.id }}</td>
-          <td>
-            <div class="fw-semibold">{{ row.venue_name or row.venue_id }}</div>
-          </td>
-          <td>
-            <div class="fw-semibold">{{ row.target_day }}</div>
-          </td>
-          {% set payload = row.payload or {} %}
-          {% set time_groups = row.candidate_time_groups or [] %}
-          {% set field_ids = payload.get('field_ids') or [] %}
-          <td>
-            <div class="fw-semibold mb-1">{{ row.time_no }}</div>
-            {% if time_groups|length > 1 %}
-            <div class="small text-secondary">{{ time_groups | map(attribute='time_no') | join(' / ') }}</div>
+<div class="panel-card shadow-sm overflow-hidden">
+  <table class="table jobs-table align-middle mb-0">
+    <thead><tr><th>场馆与任务</th><th>预约日期与时段</th><th>当前状态</th><th class="text-end">操作</th></tr></thead>
+    <tbody>
+      {% for row in rows %}
+      {% set status = row.status_raw %}
+      {% set groups = row.candidate_time_groups or [] %}
+      {% set candidate = row.task_kind == "candidate" or groups %}
+      {% set detail_url = url_for('task_detail', job_id=row.id) %}
+      <tr>
+        <td>
+          <a class="fw-bold text-dark text-decoration-none" href="{{ detail_url }}">{{ row.venue_name or row.venue_id }}</a>
+          <small>#{{ row.id }} · {{ '跨时段候选' if groups|length > 1 else '候选队列' if candidate else row.display_name or '单场' }}</small>
+        </td>
+        <td>
+          <strong>{{ row.target_day }}</strong>
+          <small>{{ groups|map(attribute='time_no')|join(' / ') if groups else row.time_no }}</small>
+        </td>
+        <td>
+          <span class="badge {{ status|booking_status_badge }}">{{ status|booking_status_text }}</span>
+          {% if status in ['AWAITING_ORDER', 'ORDER_UNCONFIRMED', 'SUCCESS'] %}
+          <small><a href="{{ url_for('my_courts') }}">查看我的场次</a></small>
+          {% elif status == 'BOOKING' %}<small>已开始执行，请勿重提</small>
+          {% elif status in ['PREPARED', 'SCHEDULED', 'PREPARE_FAILED', 'PREPARING'] %}
+          <small>{{ row.open_day }} 08:40 开放</small>
+          {% endif %}
+        </td>
+        <td>
+          <div class="job-actions">
+            <a class="btn btn-sm btn-outline-dark" href="{{ detail_url }}">详情</a>
+            {% if status in ['SCHEDULED', 'PREPARING', 'PREPARED', 'PREPARE_FAILED'] %}
+            <form method="post" action="{{ url_for('run_task_now', job_id=row.id) }}"
+                  onsubmit="return confirm('将向学校提交真实预约，可能生成待支付订单。只想测试策略请取消并进入预约沙箱。确认继续？');">
+              <button class="btn btn-sm btn-outline-primary" type="submit">立即真实预约</button>
+            </form>
+            <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}"
+                  onsubmit="return confirm('确认取消此预约任务？');">
+              <button class="btn btn-sm btn-link text-danger" type="submit">取消</button>
+            </form>
             {% endif %}
-            <div class="mt-1">
-              {% if time_groups|length > 1 %}
-              <span class="badge text-bg-primary">跨时段候选</span>
-              {% elif row.task_kind == 'candidate' and field_ids|length > 1 %}
-              <span class="badge text-bg-primary">紫色候选</span>
-              {% elif row.task_kind == 'candidate' %}
-              <span class="badge text-bg-light border">候选队列</span>
-              {% else %}
-              <span class="badge text-bg-warning">金色任务</span>
-              {% endif %}
-            </div>
-          </td>
-          <td>
-            <span class="status-pill {{ row.status|lower|replace('_', '') }}">
-              {{ "待订单确认" if row.status == "AWAITING_ORDER" 
-                 else "核对结束·结果未确认" if row.status == "ORDER_UNCONFIRMED" 
-                 else row.status }}
-            </span>
-          </td>
-          <td>
-            <span class="status-pill {{ row.prepare_status|lower|replace('_', '') }}">
-              {{ row.prepare_status }}
-            </span>
-          </td>
-          <td>
-            <span class="status-pill {{ row.booking_status|lower|replace('_', '') }}">
-              {{ "待订单确认" if row.booking_status == "AWAITING_ORDER" 
-                 else "核对结束·结果未确认" if row.booking_status == "ORDER_UNCONFIRMED" 
-                 else row.booking_status }}
-            </span>
-          </td>
-          <td>
-            <div class="table-actions">
-              <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">
-                <i class="bi bi-eye me-1"></i>详情
-              </a>
-              
-              {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
-              <form method="post"
-                    action="{{ url_for('run_task_now', job_id=row.id) }}"
-                    onsubmit="return confirm('将向学校提交真实预约，可能生成待支付订单。只想测试策略请取消并进入预约沙箱。确认继续？');">
-                <button class="btn btn-sm btn-outline-primary" type="submit">
-                  <span class="btn-text">
-                    <i class="bi bi-lightning-charge me-1"></i>立即真实预约
-                  </span>
-                  <span class="btn-spinner" style="display: none;">
-                    <i class="bi bi-arrow-repeat"></i>
-                  </span>
-                </button>
-              </form>
-              
-              <form method="post" 
-                    action="{{ url_for('cancel_task', job_id=row.id) }}"
-                    onsubmit="return AppUI.confirm('确定取消这个任务吗？', {title: '取消任务', type: 'warning'});">
-                <button class="btn btn-sm btn-outline-danger" type="submit">
-                  <span class="btn-text">
-                    <i class="bi bi-x-circle me-1"></i>取消
-                  </span>
-                  <span class="btn-spinner" style="display: none;">
-                    <i class="bi bi-arrow-repeat"></i>
-                  </span>
-                </button>
-              </form>
-              {% endif %}
-
-              <form method="post" 
-                    action="{{ url_for('delete_task', job_id=row.id) }}"
-                    onsubmit="return AppUI.confirm('确定要删除这个任务吗？\n\n任务会被归档（数据保留供后续分析），不再参与抢场。', {title: '删除任务', type: 'danger'});">
-                <button class="btn btn-sm btn-danger" type="submit">
-                  <span class="btn-text">
-                    <i class="bi bi-archive me-1"></i>删除
-                  </span>
-                  <span class="btn-spinner" style="display: none;">
-                    <i class="bi bi-arrow-repeat"></i>
-                  </span>
-                </button>
-              </form>
-            </div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+            {% if status not in ['BOOKING', 'AWAITING_ORDER'] %}
+            <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
+                  onsubmit="return confirm('归档后任务将从列表移除，未执行的预约将停止。已生成的学校订单不受影响。确认归档？');">
+              <button class="btn btn-sm btn-link" type="submit">归档</button>
+            </form>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
 </div>
 {% else %}
 <div class="empty-panel">
   <span class="empty-icon"><i class="bi bi-clipboard-check"></i></span>
   <div class="empty-title">当前没有任务</div>
-  <div class="empty-sub">先在某个场馆的场次矩阵里点开一个可预订时段，创建第一个预约任务吧。</div>
-  <a class="btn btn-dark mt-3" href="{{ url_for('home') }}">
-    <i class="bi bi-compass me-1"></i>去选场馆
-  </a>
+  <a class="btn btn-dark mt-3" href="{{ url_for('home') }}">去选场馆</a>
 </div>
 {% endif %}
-
-<script>
-(function() {
-  // 任务状态实时刷新提示（可选功能）
-  const hasRunningTasks = {{ 'true' if rows and rows|selectattr('status_raw', 'in', ['PENDING', 'PREPARING', 'READY', 'RUNNING'])|list|length > 0 else 'false' }};
-  
-  if (hasRunningTasks) {
-    // 显示提示：有任务正在执行
-    const notice = document.createElement('div');
-    notice.className = 'alert alert-info border-0 shadow-sm mb-3';
-    notice.innerHTML = `
-      <i class="bi bi-info-circle me-2"></i>
-      <strong>提示：</strong>有任务正在执行中。页面会自动刷新状态，或手动刷新查看最新进度。
-    `;
-    
-    const toolbar = document.querySelector('.page-toolbar');
-    if (toolbar) {
-      toolbar.parentElement.insertBefore(notice, toolbar.nextSibling);
-    }
-  }
-})();
-</script>
 {% endblock %}

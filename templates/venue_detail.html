@@ -3,6 +3,14 @@
 {% block content %}
 {% set recommendation_data = matrix.recommendations|default({}) %}
 {% set recommendation_slots = recommendation_data.get('slots', {}) %}
+<script>
+  // Reloading or returning from favourites must not trigger another network fetch.
+  if (new URLSearchParams(location.search).has("fetch")) {
+    const url = new URL(location.href);
+    url.searchParams.delete("fetch");
+    history.replaceState(history.state, "", url);
+  }
+</script>
 <section class="court-header shadow-sm">
   <div class="court-heading">
     <div>
@@ -378,8 +386,13 @@
     title.textContent = targetDay() + (dailyLimit ? ` · 已建 ${currentUserJobs().length}/${dailyLimit} 个任务` : "");
     hint.textContent = queue ? "按点击顺序排队，可跨时段，成功一场即停止。" : "每个时段选一片场地，再点取消。";
 
+    const ranks = new Map(candidatePicks.map((button, i) => [button, i + 1]));
     buttons.forEach((button) => {
       const mode = button.dataset.state || "none";
+      const rank = ranks.get(button) || 0;
+      if (button.renderedMode === mode && button.renderedRank === rank) return;
+      button.renderedMode = mode;
+      button.renderedRank = rank;
       button.classList.toggle("is-single", mode === "single");
       button.classList.toggle("is-candidate", mode === "candidate");
       button.setAttribute("aria-pressed", mode === "none" ? "false" : "true");
@@ -388,10 +401,9 @@
           mode === "none" ? "可选" : mode === "single" ? "已选单场" : "候选";
       }
       const badge = button.querySelector(".slot-order");
-      const candidateIndex = candidatePicks.indexOf(button);
       if (badge) {
         badge.dataset.state = mode;
-        badge.textContent = candidateIndex >= 0 ? String(candidateIndex + 1) : "";
+        badge.textContent = rank ? String(rank) : "";
       }
     });
   }

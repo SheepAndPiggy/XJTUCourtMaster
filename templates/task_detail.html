@@ -46,7 +46,7 @@
             {% elif locked_num is not none %}
               锁定 num={{ locked_num }}
             {% elif time_groups %}
-              跨时段候选（{{ time_groups|length }} 个时段 / {{ candidate_rows|length }} 个候选）
+              候选队列（{{ time_groups|length }} 个时段 / {{ field_ids|length or candidate_rows|length }} 个候选）
             {% elif field_ids|length > 1 %}
               紫色候选（{{ field_ids|length }} 个候选）
             {% else %}
@@ -57,9 +57,9 @@
             {% endif %}
           </strong>
         </div>
-        <div><span>总状态</span><strong>{{ "待订单确认" if row.status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.status == "ORDER_UNCONFIRMED" else row.status }}</strong></div>
-        <div><span>缓存校验状态</span><strong>{{ row.prepare_status }}</strong></div>
-        <div><span>抢场状态</span><strong>{{ "待订单确认" if row.booking_status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.booking_status == "ORDER_UNCONFIRMED" else row.booking_status }}</strong></div>
+        <div><span>总状态</span><strong>{{ row.status_raw|booking_status_text }}</strong></div>
+        <div><span>缓存校验状态</span><strong>{{ row.prepare_status|booking_status_text }}</strong></div>
+        <div><span>预约执行状态</span><strong>{{ row.booking_status|booking_status_text }}</strong></div>
         <div>
           <span>竞争模式</span>
           <strong>
@@ -70,8 +70,9 @@
             {% endif %}
           </strong>
         </div>
+        <div><span>计划开放时刻</span><strong>{{ row.open_day }} 08:40:00</strong></div>
         <div><span>缓存校验时间</span><strong>{{ row.prepare_run_at or '-' }}</strong></div>
-        <div><span>抢场时间</span><strong>{{ row.booking_run_at or '-' }}</strong></div>
+        <div><span>计划启动时间</span><strong>{{ row.booking_run_at or '-' }}</strong></div>
       </div>
       {% if booking_outcome or row.last_message %}
       <div class="alert alert-light border mt-3 mb-0">{{ booking_outcome.message if booking_outcome else row.last_message }}</div>
@@ -178,16 +179,20 @@
       </div>
       {% endif %}
         <div class="d-flex gap-2 mt-3">
-          {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
-          <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
+          {% if row.status_raw in ['SCHEDULED', 'PREPARING', 'PREPARED', 'PREPARE_FAILED'] %}
+          <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}" onsubmit="return confirm('确认取消此预约任务？');">
             <button class="btn btn-outline-danger">取消任务</button>
           </form>
           {% endif %}
 
+          {% if row.status_raw not in ['BOOKING', 'AWAITING_ORDER'] %}
           <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
                 onsubmit="return confirm('确定要删除这个任务吗？任务会被归档（数据保留供后续分析），不再参与抢场。');">
-            <button class="btn btn-danger"><i class="bi bi-archive me-1"></i>删除任务（归档）</button>
+            <button class="btn btn-danger"><i class="bi bi-archive me-1"></i>归档任务</button>
           </form>
+          {% else %}
+          <a class="btn btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">刷新状态</a>
+          {% endif %}
         </div>
     </div>
   </div>

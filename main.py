@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import hmac
 import html
 import io
@@ -162,6 +163,8 @@ def _row_payment_status(row):
     if status == 0:
         if seconds_left >= 0 and pay_expire_at is not None:
             return "pending", f"未支付 · {minutes_left} 分钟后过期", minutes_left, pay_expire_at
+        if pay_expire_at is None:
+            return "unknown", "待处理 · 未提供截止时间", None, None
         return "expired", "已过期未支付", None, pay_expire_at
     if status == 2:
         if price > 0:
@@ -211,14 +214,17 @@ def _booking_status_text(code):
         "SCHEDULED": "已排程",
         "PREPARING": "准备中",
         "PREPARED": "待执行",
-        "BOOKING": "抢场中",
+        "PREPARE_FAILED": "准备失败",
+        "WAITING": "等待中",
+        "RUNNING": "进行中",
+        "BOOKING": "执行中",
         "AWAITING_ORDER": "待订单确认",
         "ORDER_UNCONFIRMED": "核对结束·结果未确认",
         "SUCCESS": "成功",
-        "FINISHED": "已结束",
+        "FINISHED": "已结束·未确认成功",
         "FAILED": "失败",
         "CANCELLED": "已取消",
-        "DONE": "已结束",
+        "DONE": "已完成",
     }
     key = str(code or "").strip().upper()
     return mapping.get(key, key or "-")
@@ -299,6 +305,17 @@ def _build_school_asset_url(app_host: str, asset_path: str) -> str:
     return f"{app_host}/{asset_path.lstrip('/')}"
 
 
+def _order_screenshot_name(sync_id, view, row):
+    # 忽略纯同步时间变化。支付状态、场次和学校凭据有变化时重新渲染。
+    inputs = {key: value for key, value in row.items()
+              if key not in {"synced_at", "updated_at", "created_at"}}
+    if view == "page":
+        inputs["payment_label"] = _row_payment_status(row)[1]
+    content = json.dumps(inputs, default=str, sort_keys=True).encode()
+    digest = hashlib.sha256(content).hexdigest()[:20]
+    return f"{sync_id}_{view}_{digest}.png"
+
+
 def _build_order_detail_context(row, app_host: str):
     order_source_url = f"{app_host}/web/order/myorder_view.html?id={row['order_id']}"
 
@@ -361,6 +378,7 @@ def _build_order_detail_context(row, app_host: str):
     except Exception:
         money_text = "0.00"
 
+    pay_status, pay_label, _, _ = _row_payment_status(row)
     template_data = {
         "order_id": str(row.get("order_id") or ""),
         "service_id": service_id,
@@ -391,8 +409,8 @@ def _build_order_detail_context(row, app_host: str):
             or ""
         ).strip(),
         "payment_text": _guess_payment_label(row, order_data),
-        "pay_status_code": _row_payment_status(row)[0],
-        "pay_status_label": _row_payment_status(row)[1],
+        "pay_status_code": pay_status,
+        "pay_status_label": pay_label,
         "pay_expire_at": row.get("pay_expire_at"),
         "verification_code": verification_code,
         "qr_data_uri": _make_qr_data_uri(qr_payload),
@@ -684,8 +702,9 @@ def create_app() -> Flask:
 
     @app.before_request
     def _open_db():
-        g.db = Database(app.config)
         g.request_start = time.monotonic()
+        if request.endpoint not in {"static", "health", "run_booking_lab"}:
+            g.db = Database(app.config)
 
     @app.after_request
     def _log_request(resp):
@@ -1596,6 +1615,12 @@ def create_app() -> Flask:
         )
 
         selected_day = (request.args.get("day") or date.today().isoformat()).strip()
+        try:
+            if date.fromisoformat(selected_day).isoformat() != selected_day:
+                raise ValueError
+        except ValueError:
+            flash("日期无效，请重新选择。", "warning")
+            return redirect(url_for("venue_detail", venue_id=venue_id))
         trigger_fetch = (request.args.get("fetch") or "").strip().lower() in {
             "1",
             "true",
@@ -1603,18 +1628,21 @@ def create_app() -> Flask:
             "on",
         }
 
+        refreshed_rows = None
         if trigger_fetch:
-            result = request_slots_for_day(
-                db=g.db,
-                venue_id=venue_id,
-                day=selected_day,
-                user_key=session["user_key"],
-                force_refresh=True,
-                strict_network=True,
-            )
-            flash(result["message"], "success" if result["ok"] else "warning")
+            try:
+                result = request_slots_for_day(
+                    db=g.db, venue_id=venue_id, day=selected_day, user_key=session["user_key"],
+                    force_refresh=True, strict_network=True,
+                )
+                if result.get("fetched"):
+                    refreshed_rows = result.get("rows")
+                flash(result["message"], "success" if result["ok"] else "warning")
+            except Exception:
+                app.logger.exception("实时获取场次失败，回退到缓存")
+                flash("实时获取失败，当前仅显示已有缓存，请检查登录状态。", "warning")
 
-        matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
+        matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day, rows=refreshed_rows)
 
         # Read-only global history; recommendation failures must not block booking.
         recommendations = get_venue_recommendations(g.db, venue_id)
@@ -1681,17 +1709,11 @@ def create_app() -> Flask:
         if not session.get("is_admin") and row["user_key"] != session["user_key"]:
             abort(403)
 
-        # 如果任务还在调度/执行中，先移除调度器里的任务
-        if row["status"] not in ["DONE", "FAILED", "CANCELLED"]:
-            job_manager.cancel_booking_pair(job_id)
-
-        # 软删除：任务和日志归档到 booking_job_archive / booking_job_log_archive
-        # （保留完整数据供分析），再从主表移除。已归档数据可在管理后台查看。
-        g.db.delete_booking_job(
-            job_id,
-            delete_logs=True,
-            archive=True,
-        )
+        if not g.db.delete_booking_job(job_id, deleted_by=session["user_key"]):
+            flash("任务正在执行、核对订单或已有归档，本次未删除。请刷新任务列表。", "warning")
+            return redirect(url_for("tasks"))
+        if row["status_raw"] in {"SCHEDULED", "PREPARING", "PREPARED", "PREPARE_FAILED"}:
+            job_manager.cancel_booking_pair(job_id, archived=True)
 
         flash("任务已删除（已归档，数据保留供分析）。", "success")
         return redirect(url_for("tasks"))
@@ -2077,14 +2099,11 @@ def create_app() -> Flask:
             exclude_admin_created=False,
         )
         deleted = int(result.get("deleted") or 0)
-        archived = int(result.get("archived") or 0)
-        if deleted:
-            flash(
-                f"已归档 {deleted} 个过期任务（数据保留在归档库供分析）。"
-                if archived >= deleted
-                else f"已删除 {deleted} 个过期任务。",
-                "success",
-            )
+        retained = int(result.get("retained") or 0)
+        if retained:
+            flash(f"已归档 {deleted} 个过期任务。另有 {retained} 个未完成归档，已保留原记录。", "warning")
+        elif deleted:
+            flash(f"已归档 {deleted} 个过期任务。", "success")
         else:
             flash("没有可归档的过期任务。", "info")
         return redirect(url_for("tasks"))
@@ -2165,6 +2184,12 @@ def create_app() -> Flask:
                                     }
                                 )
                         running_priority += len(group_ids)
+                    # 分组仅用于核对时段，展示顺序与提交快照的全局顺序一致。
+                    if selected_field_ids:
+                        ranks = {str(fid): i for i, fid in enumerate(selected_field_ids, 1)}
+                        for candidate in candidate_rows:
+                            candidate["field_priority"] = ranks.get(str(candidate["field_id"]), candidate["field_priority"])
+                        candidate_rows.sort(key=lambda candidate: candidate["field_priority"])
                 elif selected_field_ids:
                     field_id_index = {
                         value: idx for idx, value in enumerate(selected_field_ids)
@@ -2246,7 +2271,7 @@ def create_app() -> Flask:
             job_manager.cancel_booking_pair(job_id)
             flash("任务已取消。", "success")
         else:
-            flash("任务已结束或正在核对订单，请查看任务详情。", "info")
+            flash("任务已进入执行、核单或结束阶段，未取消。请查看任务详情。", "info")
         return redirect(_safe_redirect_target(request.referrer) or url_for("tasks"))
 
     @app.post("/tasks/<int:job_id>/run-now")
@@ -2440,7 +2465,10 @@ def create_app() -> Flask:
 
         try:
             result = job_manager.bridge.sync_user_orders(session["user_key"])
-            flash(str(result.get("message") or "订单同步完成"), "success")
+            if result.get("ok"):
+                flash(str(result.get("message") or "订单同步完成"), "success")
+            else:
+                flash(str(result.get("message") or "订单同步未完成，当前仍显示缓存。"), "warning")
         except Exception as e:
             flash(f"订单同步失败：{e}", "danger")
         return redirect(url_for("my_courts"))
@@ -2536,19 +2564,19 @@ def create_app() -> Flask:
         if view_mode not in {"page", "qr"}:
             view_mode = "page"
 
-        # 磁盘缓存：凭证截图内容是静态的（订单号/二维码/场地信息固定），
-        # 按 (sync_id, view) 缓存到 data/screenshots/。命中直接回图，
-        # 未命中才起 Playwright 渲染——省掉每次点击 2~3s 和 chromium 进程开销。
         cache_dir = BASE_DIR / "data" / "screenshots"
-        cache_path = cache_dir / f"{sync_id}_{view_mode}.png"
-        if cache_path.exists() and cache_path.stat().st_size > 0:
-            return send_file(
-                cache_path,
-                mimetype="image/png",
-                as_attachment=True,
-                download_name=f"court-order-{row['order_id']}.png",
-                conditional=False,
-            )
+        cache_path = cache_dir / _order_screenshot_name(sync_id, view_mode, row)
+        prefix = "court-order-qr" if view_mode == "qr" else "court-order"
+        filename = f"{prefix}-{row['order_id']}.png"
+
+        def image_response(source):
+            response = send_file(source, mimetype="image/png", as_attachment=True,
+                                 download_name=filename, conditional=False, etag=False)
+            response.headers["Cache-Control"] = "private, no-store"
+            return response
+
+        if cache_path.is_file() and cache_path.stat().st_size > 0:
+            return image_response(cache_path)
 
         if sync_playwright is None:
             return (
@@ -2605,17 +2633,15 @@ def create_app() -> Flask:
 
                         if view_mode == "qr":
                             locator = page.locator("#qrModal")
-                            filename = f"court-order-qr-{row['order_id']}.png"
                         else:
                             locator = page.locator("#pageWrapper")
-                            filename = f"court-order-{row['order_id']}.png"
 
                         image_bytes = locator.screenshot(
                             type="png", animations="disabled"
                         )
                         try:
                             cache_dir.mkdir(parents=True, exist_ok=True)
-                            tmp_path = cache_path.with_suffix(".tmp")
+                            tmp_path = cache_path.with_suffix(f".{secrets.token_hex(6)}.tmp")
                             tmp_path.write_bytes(image_bytes)
                             tmp_path.replace(cache_path)  # 原子落盘
                         except Exception:
@@ -2647,13 +2673,7 @@ def create_app() -> Flask:
                 {"Content-Type": "text/plain; charset=utf-8"},
             )
 
-        return send_file(
-            output,
-            mimetype="image/png",
-            as_attachment=True,
-            download_name=filename,
-            max_age=0,
-        )
+        return image_response(output)
 
     @app.get("/admin")
     @admin_required

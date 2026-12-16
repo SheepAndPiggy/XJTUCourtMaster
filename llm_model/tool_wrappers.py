@@ -889,21 +889,9 @@ def tool_cancel_booking_task(*, ctx: AIRequestContext, job_id: int) -> dict[str,
             "job_id": int(job_id),
             "message": f"任务当前状态为 {status}（已结束），无需取消。",
         }
-    cancel_message = "AI 助手取消任务（注：可能已提交真实预约请求）" if status == "BOOKING" else "AI 助手取消任务"
-    if not ctx.db.update_booking_job_status(int(job_id), "CANCELLED", cancel_message):
-        return {"ok": False, "job_id": int(job_id), "message": "任务已结束或正在核对订单，请查看任务详情。"}
+    if not ctx.db.update_booking_job_status(int(job_id), "CANCELLED", "AI 助手取消任务"):
+        return {"ok": False, "job_id": int(job_id), "message": "任务已进入执行、核单或结束阶段，未取消。"}
     ctx.job_manager.cancel_booking_pair(int(job_id))
-    if status == "BOOKING":
-        # 正在真实抢场的任务：已发出的学校请求无法中止，如实告知，
-        # 避免用户以为"已取消"实际预约却照常提交。
-        return {
-            "ok": True,
-            "job_id": int(job_id),
-            "message": (
-                "任务已标记取消。但任务正处于真实抢场执行中，若学校请求已发出，"
-                "预约结果以实际返回为准，请到“我的场次”确认。"
-            ),
-        }
     return {"ok": True, "job_id": int(job_id), "message": "任务已取消"}
 
 
@@ -931,21 +919,10 @@ def tool_delete_booking_task(*, ctx: AIRequestContext, job_id: int) -> dict[str,
         raise AIToolError(f"任务 {job_id} 不存在")
     if not ctx.is_admin and row.get("user_key") != ctx.current_user:
         raise AIToolError("无权删除该任务")
-    status = str(row.get("status") or "")
-    if status == "BOOKING":
-        # 正在真实抢场：删除任务无法中止已发出的请求，且运行中线程
-        # 结束后仍可能把预约写进"我的场次"造成数据不一致。
-        raise AIToolError(
-            "任务正处于真实抢场执行中，无法删除。请先等待抢场结束（状态变为成功/失败/超时）再删除。"
-        )
-    if status not in FINAL_STATUSES:
-        ctx.job_manager.cancel_booking_pair(int(job_id))
-    # 软删除：归档到独立分析库（booking_job_archive），数据保留供分析
-    ctx.db.delete_booking_job(
-        int(job_id),
-        delete_logs=True,
-        archive=True,
-    )
+    if not ctx.db.delete_booking_job(int(job_id), deleted_by=ctx.current_user):
+        raise AIToolError("任务正在执行、核对订单或已有归档，本次未删除。")
+    if row.get("status_raw") in {"SCHEDULED", "PREPARING", "PREPARED", "PREPARE_FAILED"}:
+        ctx.job_manager.cancel_booking_pair(int(job_id), archived=True)
     return {
         "ok": True,
         "job_id": int(job_id),
