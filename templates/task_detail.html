@@ -208,6 +208,25 @@
             <span class="log-level-tag {{ (item.level or 'info')|lower }}">{{ item.level or 'info' }}</span>
           </div>
           <div class="log-message">{{ item.message }}</div>
+          {% if item.stage == 'booking' and item.detail and item.detail.submission_trace %}
+          {% set results = {'SUCCESS':'成功', 'AWAITING_ORDER':'待核单', 'FINISHED':'明确拒绝',
+                            'early':'未开放', 'login':'需登录', 'connect':'连接超时', 'not_sent':'未发送'} %}
+          <details class="small mt-2">
+            <summary>提交时间线 · {{ item.detail.rounds }} 轮</summary>
+            <p class="text-secondary mb-1">相对本机计划开放点，负值表示提前。记录的是调用提交接口的时刻，学校实际收到的时间未知。</p>
+            <div class="table-responsive">
+              <table class="table table-sm text-nowrap">
+                <thead><tr><th>轮次</th><th>通道</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th></tr></thead>
+                <tbody>
+                  {% for event in item.detail.submission_trace %}
+                  <tr><td>{{ event.round }}</td><td>{{ event.lane }}</td><td>{{ event.dispatch_ms }}</td>
+                      <td>{{ event.duration_ms }}</td><td>{{ results.get(event.response, '待核实') }}</td></tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          </details>
+          {% endif %}
         </div>
         {% endfor %}
       </div>

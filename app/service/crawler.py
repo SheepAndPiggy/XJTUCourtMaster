@@ -18,7 +18,6 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import requests
 from requests import RequestException
-from requests.exceptions import ConnectTimeout, ReadTimeout
 from requests.adapters import HTTPAdapter
 from requests.cookies import RequestsCookieJar
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -899,6 +898,10 @@ class UserSession(requests.Session):
             next_url = urljoin(response.url, location)
             next_host = urlparse(next_url).netloc
             if expected_hosts and next_host not in expected_hosts:
+                # 官方授权页也可能要求重新走 CAS 登录，此时转入已有的统一认证流程。
+                if (_is_login_authorize_url(url) and urlparse(next_url).scheme == "https"
+                        and _is_login_cas_url(next_url) and urlparse(next_url).path == "/cas/login"):
+                    raise RuntimeError("学校要求通过 CAS 登录")
                 raise BookingAuthUnavailable(
                     f"预约入口跳转到非预期主机（{urlparse(next_url).hostname}），请检查网络与官方入口"
                 )
@@ -1861,27 +1864,11 @@ class UserSessionManager:
                     raise_on_status=False,
                 )
 
-            # S8: 拥塞期连接重试(2026-10-21 复盘)。开窗洪峰把学校 TCP 队列打满,
-            # 24 次 ConnectTimeout 全部集中在 8:39:54-8:40:07。ConnectTimeout 意味着
-            # 请求未到达服务器(没有提交语义),立即换连接重试是安全的;ReadTimeout
-            # 则请求可能已被受理,严禁重试。最多重试 2 次,间隔 80ms。
-            _connect_retry_left = 2
-            while True:
-                try:
-                    response = session.post(
-                        Urls.PAY_URL,
-                        data=data,
-                        headers=headers,
-                        timeout=(connect_timeout, read_timeout),
-                    )
-                    break
-                except ConnectTimeout:
-                    if _connect_retry_left <= 0:
-                        raise
-                    _connect_retry_left -= 1
-                    time.sleep(0.08)
-                except ReadTimeout:
-                    raise
+            # Retry decisions belong to the scheduler, which knows the remaining window.
+            response = session.post(
+                Urls.PAY_URL, data=data, headers=headers,
+                timeout=(connect_timeout, read_timeout), allow_redirects=False,
+            )
             timing["submit"] = time.perf_counter() - t0
         except RequestException as exc:
             submit_elapsed = time.perf_counter() - t0
@@ -1907,8 +1894,10 @@ class UserSessionManager:
                 adapter.max_retries = old_retries
 
         try:
+            if not 200 <= response.status_code < 300:
+                return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
             result = response.json()
-            if not isinstance(result, dict) or not any(k in result for k in ("result", "message", "object")):
+            if not isinstance(result, dict) or not any(result.get(k) for k in ("result", "message", "object")):
                 return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
             result = BookingResult.from_dict(result)
             result_id = result.result

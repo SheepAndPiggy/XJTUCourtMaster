@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 import pymysql
+import requests
 from apscheduler.executors.pool import (
     ThreadPoolExecutor as APSchedulerThreadPoolExecutor,
 )
@@ -76,13 +77,11 @@ from app.data.db import FieldStore, VenueStore  # type: ignore  # noqa: E402
 from app.scheduler import Court, CourtTaskScheduler  # type: ignore  # noqa: E402
 from app.service.crawler import (  # noqa: F401
     BookingAuthUnavailable,
-    ConnectTimeout,
     MFARequiredError,
-    ReadTimeout,
     UserSessionManager,  # type: ignore  # noqa: E402
 )
 
-from app.service.booking_runtime import BookingLaneSessions, BookingTiming
+from app.service.booking_runtime import BookingLaneSessions, LIVE_POLICY
 
 logger = logger_set_up(__name__)
 
@@ -4491,12 +4490,7 @@ class LegacyBookingBridge:
         msg = self._result_message(result) or "无返回消息"
 
         if self._submission_needs_confirmation(result):
-            # Provide actionable guidance for timeout scenarios
-            delay_minutes = 2  # Matches default ORDER_SYNC_DELAY_SECONDS=120
-            return "AWAITING_ORDER", (
-                f"提交后未收到完整回执，系统将在约 {delay_minutes} 分钟后自动核对本人订单。"
-                "请稍后查看'我的场次'确认结果，勿直接视为失败。"
-            )
+            return "AWAITING_ORDER", "回执不完整，已停止提交，约 15 秒后开始核对本人订单。请勿重复预约。"
         if self._is_success_result(result):
             return "SUCCESS", msg
 
@@ -5615,11 +5609,10 @@ class LegacyBookingBridge:
                 now_local - timedelta(seconds=1),
                 open_dt - timedelta(seconds=loop_lead_seconds),
             )
-            end_dt = open_dt + timedelta(seconds=10)
         else:
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
             start_dt = open_dt - timedelta(seconds=loop_lead_seconds)
-            end_dt = datetime.combine(open_day, time(8, 40, 10), tzinfo=tz)
+        end_dt = open_dt + timedelta(milliseconds=LIVE_POLICY.window_ms)
 
         self._set_runtime_snapshot(
             booking_job_id,
@@ -5712,11 +5705,9 @@ class LegacyBookingBridge:
             def _server_now() -> datetime:
                 return datetime.now(tz)
 
-            def _pay_timeout_for(now_dt: datetime) -> Tuple[Tuple[float, float], str]:
-                return timing.pay_timeout(now_dt)
-
             def _next_submit_retry_wait(now_dt: datetime) -> float:
-                return timing.retry_wait(now_dt, uniform=random.uniform)
+                elapsed = (now_dt - nominal_open_dt).total_seconds() * 1000
+                return LIVE_POLICY.retry_delay(elapsed, rounds, random.uniform) / 1000
 
             def _update_runtime_snapshot(**extra: Any) -> None:
                 snapshot = {
@@ -5749,13 +5740,8 @@ class LegacyBookingBridge:
             last_result: Optional[BookingResult] = None
             excluded_stock_ids: set[int] = set()
             candidate_fields: List[Field] = []
-            unknown_retry_count: Dict[Any, int] = {}
-            # 同一候选"连续拿到空结果/未知结果"的重试上限：防止无脑反复提交触发风控。
-            # 开窗瞬间（-3s~+3s）允许更高频，但超过阈值后要么换候选、要么停下来等，
-            # 而不是一直打到窗口结束。
-            null_retry_count: Dict[Any, int] = {}
-            MAX_NULL_RETRY = 3
-            MAX_UNKNOWN_RETRY = 3
+            rounds = 0
+            submission_trace = []
             relogin_done = False
             result_counters: Dict[str, int] = {
                 "occupied": 0,
@@ -5796,11 +5782,10 @@ class LegacyBookingBridge:
                 max(0.0, float(strategy_profile.prefetch_lead_seconds)),
                 early_submit_seconds,
             )
-            timing = BookingTiming(
-                nominal_open=nominal_open_dt,
-                send_lead_seconds=local_open_bias_seconds + effective_submit_lead_seconds,
-            )
-            submit_start_dt = timing.submit_at
+            # Preserve the early preparation schedule; limit only the POST lead.
+            send_lead = min(local_open_bias_seconds + effective_submit_lead_seconds,
+                            LIVE_POLICY.lead_ms / 1000)
+            submit_start_dt = nominal_open_dt - timedelta(seconds=send_lead)
             captcha_prefill_dt = early_send_reference - timedelta(
                 seconds=captcha_prefill_lead_seconds
             )
@@ -5809,7 +5794,7 @@ class LegacyBookingBridge:
                 f"job_id={booking_job_id}, user={user_key}, "
                 f"nominal_open={nominal_open_dt.isoformat()}, "
                 f"submit_start={submit_start_dt.isoformat()}, "
-                f"send_lead_seconds={timing.send_lead_seconds:.3f}, "
+                f"send_lead_seconds={send_lead:.3f}, "
                 "school_clock_measured=False"
             )
             captcha_pool_multiplier = parallel_submitters
@@ -5831,7 +5816,6 @@ class LegacyBookingBridge:
             captcha_prefill_done = False
             captcha_prefill_attempts = 0
             next_captcha_prefill_retry_at: Optional[datetime] = None
-            first_submit_logged = False
             attempt_lock = threading.Lock()
             captcha_realtime_refill_enabled = bool(
                 _cfg(self.config, "CAPTCHA_REALTIME_REFILL_ENABLED", True)
@@ -6044,6 +6028,8 @@ class LegacyBookingBridge:
                 captcha_refill_threads.clear()
 
             def _finish_booking(final: Dict[str, Any]) -> Dict[str, Any]:
+                final["submission_trace"] = sorted(submission_trace, key=lambda item: item["attempt"])
+                final["rounds"] = rounds
                 _stop_realtime_captcha_refill()
                 nonlocal heartbeat_db
                 if heartbeat_db is not None:
@@ -6077,7 +6063,7 @@ class LegacyBookingBridge:
                 "⏱️抢场提前提交窗口："
                 f"job_id={booking_job_id}, submit_start={submit_start_dt.isoformat()}, "
                 f"open={open_dt.isoformat()}, captcha_prefill={captcha_prefill_dt.isoformat()}, "
-                f"lead_seconds={effective_submit_lead_seconds}, "
+                f"lead_seconds={send_lead}, "
                 f"strategy_prefetch_lead={strategy_profile.prefetch_lead_seconds}, "
                 f"parallel_submitters={parallel_submitters}, "
                 f"captcha_low_target={captcha_low_target}, captcha_high_target={captcha_high_target}, "
@@ -6171,7 +6157,9 @@ class LegacyBookingBridge:
                     return _finish_booking(final)
                 while True:
                     now_dt = _server_now()
-                    _booking_heartbeat()
+                    # Keep blocking heartbeat writes outside the final handoff to the transport.
+                    if not (-0.25 <= (now_dt - submit_start_dt).total_seconds() <= 0.25):
+                        _booking_heartbeat()
 
                     # 跨 job 协同：兄弟 job 成功（时段重叠）或当日配额耗尽时，
                     # 协调器会 set coordinator_stop，本 job 立即优雅退出，
@@ -6250,9 +6238,12 @@ class LegacyBookingBridge:
                                     captcha_prefill_done = True
                             _start_realtime_captcha_refill()
     
-                    if now_dt > end_dt:
+                    now_dt = _server_now()
+                    if now_dt >= end_dt or rounds >= LIVE_POLICY.max_rounds:
                         status, message = self._booking_status_from_result(last_result)
-                        if last_result is None:
+                        if rounds >= LIVE_POLICY.max_rounds:
+                            message = f"已达到 {rounds} 轮提交上限，最后结果：{message}"
+                        elif last_result is None:
                             status, message = "FAILED", "抢场窗口结束，未获得有效结果"
     
                         final = {
@@ -6347,7 +6338,7 @@ class LegacyBookingBridge:
                         )
                         _time.sleep(
                             min(
-                                max((submit_start_dt - now_dt).total_seconds(), 0.05),
+                                max((submit_start_dt - _server_now()).total_seconds(), 0.0),
                                 0.25,
                             )
                         )
@@ -6395,7 +6386,7 @@ class LegacyBookingBridge:
                     lane_results_lock = threading.Lock()
     
                     def _submit_lane(lane_id: int) -> None:
-                        nonlocal attempt, first_submit_logged
+                        nonlocal attempt
                         if submit_stop_event.is_set() or coordinator_stop.is_set():
                             return
 
@@ -6415,82 +6406,18 @@ class LegacyBookingBridge:
                                 )
                             return
     
-                        submit_now_dt = _server_now()
-                        pay_timeout, pay_timeout_stage = _pay_timeout_for(submit_now_dt)
-                        pool_after_acquire = rt.manager.get_captcha_pool_snapshot(user_key)
-                        pool_after_size = _safe_int(
-                            (pool_after_acquire or {}).get("pool_size"), 0
-                        )
-                        captcha_age_seconds = (
-                            datetime.now(timezone.utc) - bundle.fetched_at
-                        ).total_seconds()
-                        next_expire_at = (pool_after_acquire or {}).get("next_expire_at")
-    
-                        with attempt_lock:
-                            if not first_submit_logged:
-                                logger.info(
-                                    "⏱️首次提交实际时间："
-                                    f"job_id={booking_job_id}, actual={submit_now_dt.isoformat()}, "
-                                    f"planned={submit_start_dt.isoformat()}, "
-                                    f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                                    f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                                    f"open_delta_nominal={(submit_now_dt - nominal_open_dt).total_seconds():.3f}, "
-                                    f"captcha_age={captcha_age_seconds:.3f}s, "
-                                    f"pool_after_acquire={pool_after_size}, "
-                                    f"parallel_submitters={parallel_submitters}, lane={lane_id}, "
-                                    f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
-                                    f"pay_timeout_stage={pay_timeout_stage}"
-                                )
-                                first_submit_logged = True
-                            attempt += 1
-                            lane_attempt = attempt
-    
-                        _update_runtime_snapshot(
-                            stage="booking",
-                            attempt=lane_attempt,
-                            selected_field=selected_field_info,
-                            candidate_queue_size=len(candidate_fields),
-                            excluded_stock_count=len(excluded_stock_ids),
-                            captcha_bundle_source="prefetched",
-                            captcha_age_seconds=round(captcha_age_seconds, 3),
-                            captcha_pool_after_acquire=pool_after_acquire,
-                            parallel_submitters=parallel_submitters,
-                            lane_id=lane_id,
-                            pay_timeout=pay_timeout,
-                            pay_timeout_stage=pay_timeout_stage,
-                        )
-    
-                        logger.info(
-                            "🔎提交前状态："
-                            f"job_id={booking_job_id}, user={user_key}, attempt={lane_attempt}, "
-                            f"lane={lane_id}/{parallel_submitters}, "
-                            f"actual={submit_now_dt.isoformat()}, planned={submit_start_dt.isoformat()}, "
-                            f"lag_seconds={(submit_now_dt - submit_start_dt).total_seconds():.3f}, "
-                            f"open_delta_seconds={(submit_now_dt - open_dt).total_seconds():.3f}, "
-                            f"open_delta_nominal={(submit_now_dt - nominal_open_dt).total_seconds():.3f}, "
-                            f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                            f"captcha_source=prefetched, captcha_age={captcha_age_seconds:.3f}s, "
-                            f"pool_after_acquire={pool_after_size}, next_expire_at={next_expire_at}, "
-                            f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
-                            f"pay_timeout_stage={pay_timeout_stage}"
-                        )
-    
-                        logger.info(
-                            "🚀提交预约请求："
-                            f"job_id={booking_job_id}, user={user_key}, court_id={court_id}, "
-                            f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                            f"lane={lane_id}/{parallel_submitters}, "
-                            f"pay_timeout=({pay_timeout[0]:.3f},{pay_timeout[1]:.3f}), "
-                            f"pay_timeout_stage={pay_timeout_stage}, "
-                            "captcha_source=prefetched, slot_source=database_cache"
-                        )
-    
-                        # 每条 lane 独占一个会话，跨轮复用其 HTTPAdapter/连接池。
                         session_override = lane_sessions.get(lane_id)
-
-                        if submit_stop_event.is_set() or coordinator_stop.is_set():
+                        submit_now_dt = _server_now()
+                        delta_ms = (submit_now_dt - nominal_open_dt).total_seconds() * 1000
+                        if (submit_stop_event.is_set() or coordinator_stop.is_set()
+                                or submit_now_dt < submit_start_dt or not LIVE_POLICY.can_send(delta_ms, rounds)):
                             rt.manager.release_captcha_bundle(user_key, bundle)
                             return
+                        with attempt_lock:
+                            attempt += 1
+                            lane_attempt = attempt
+                        started = pytime.perf_counter()
+                        pay_timeout = (LIVE_POLICY.connect_ms / 1000, LIVE_POLICY.read_ms / 1000)
                         try:
                             raw = rt.manager.pay_field(
                                 user_key,
@@ -6503,30 +6430,29 @@ class LegacyBookingBridge:
                                 pay_timeout=pay_timeout,
                             )
                         except Exception as exc:
-                            # 单条 lane 提交异常不得让整个抢场线程崩掉：
-                            # 记录错误、归还验证码，让主循环继续重试/换候选。
-                            logger.exception(
-                                f"❌lane {lane_id} 提交预约异常（验证码已归还）："
-                                f"job_id={booking_job_id}, user={user_key}, "
-                                f"field_id={target_field.field_id}, stock_id={stock_id}, error={exc}"
-                            )
-                            rt.manager.release_captcha_bundle(user_key, bundle)
-                            with lane_results_lock:
-                                lane_results.append(
-                                    {
-                                        "lane_id": lane_id,
-                                        "result": None,
-                                        "message": f"提交异常：{exc}",
-                                        "error": str(exc),
-                                    }
-                                )
-                            return
+                            # The call crossed the transport boundary. Only a connection timeout
+                            # establishes that no request body was sent.
+                            kind = "ConnectTimeout" if isinstance(exc, requests.exceptions.ConnectTimeout) else "LostReceipt"
+                            raw = BookingResult.from_dict({"result": "0", "message": "__network_error__:" + kind})
                         lane_result = self._normalize_booking_result(raw)
+                        if lane_result is None and raw != (None, "100"):
+                            lane_result = BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
+                        if (lane_result is not None and not self._is_terminal_result(lane_result)
+                                and not self._is_before_booking_window_result(lane_result)
+                                and not self._is_login_expired_result(lane_result)
+                                and not self._is_network_error_result(lane_result)):
+                            lane_result = BookingResult.from_dict({"result": "0", "message": "__network_error__:UnknownReceipt"})
                         lane_message = self._result_message(lane_result)
-                        if lane_result is None:
-                            # pay_field 返回 (None, '100') 等无结果值时，验证码未被真正消费，
-                            # 归还给池复用，避免热抢窗口内验证码快速耗尽。
-                            rt.manager.release_captcha_bundle(user_key, bundle)
+                        submission_trace.append({
+                            "attempt": lane_attempt, "lane": lane_id, "round": rounds + 1,
+                            "dispatch_ms": round(delta_ms, 2),
+                            "duration_ms": round((pytime.perf_counter() - started) * 1000, 2),
+                            "response": self._booking_status_from_result(lane_result)[0]
+                            if self._is_terminal_result(lane_result) else
+                            ("early" if self._is_before_booking_window_result(lane_result) else
+                             "login" if self._is_login_expired_result(lane_result) else
+                             "connect" if lane_result else "not_sent"),
+                        })
                         if (
                             self._is_success_result(lane_result)
                             or self._is_terminal_result(lane_result)
@@ -6589,6 +6515,7 @@ class LegacyBookingBridge:
                         pytime.sleep(0.05)
                         continue
 
+                    rounds += 1
                     last_result = result
                     result_message = self._result_message(result)
     
@@ -6744,7 +6671,8 @@ class LegacyBookingBridge:
                         )
                         import time as _time
     
-                        _time.sleep(wait_seconds)
+                        if rounds < LIVE_POLICY.max_rounds:
+                            _time.sleep(wait_seconds)
                         continue
     
                     if self._is_occupied_result(result) and not specified_field:
@@ -6818,113 +6746,14 @@ class LegacyBookingBridge:
                         )
                         return _finish_booking(final)
     
-                    if result is None or self._is_network_error_result(result):
-                        is_network_error = self._is_network_error_result(result)
-                        null_reason = "network_error" if is_network_error else "empty_response"
-                        if not is_network_error:
-                            # 只有服务器真实返回的空/无效响应才计入放弃计数；
-                            # 网络超时（ReadTimeout/ConnectTimeout）不消耗重试预算，
-                            # 避免开窗瞬间服务器拥塞超时把黄金窗口的提交机会耗尽。
-                            result_counters["null_result"] += 1
-                            _rk = self._field_exclusion_key(target_field, stock_id)
-                            null_retry_count[_rk] = null_retry_count.get(_rk, 0) + 1
-                        else:
-                            result_counters["network_error"] = (
-                                result_counters.get("network_error", 0) + 1
-                            )
-                        import time as _time
+                    # Only known pre-send failures reach here. Lost receipts stopped above.
+                    counter = "null_result" if result is None else "network_error"
+                    result_counters[counter] = result_counters.get(counter, 0) + 1
+                    _update_runtime_snapshot(stage="retry_current_candidate", attempt=attempt,
+                                             last_result_message=result_message)
+                    if rounds < LIVE_POLICY.max_rounds:
+                        pytime.sleep(_next_submit_retry_wait(_server_now()))
 
-                        # 防无脑提交：同一候选连续空结果超过上限后，不再无限打同一个场。
-                        # - 未锁定场地：换下一个候选
-                        # - 已锁定场地：已经过了黄金窗口（开窗后）就停止，避免反复请求触发风控
-                        # 网络超时不计入该上限（见上），但开窗后的持续超时仍受
-                        # 黄金窗口结束（open+10s）自然收尾约束，不会无限打下去。
-                        if (
-                            not is_network_error
-                            and null_retry_count.get(_rk, 0) >= MAX_NULL_RETRY
-                            and _server_now() >= nominal_open_dt
-                        ):
-                            if not specified_field and len(candidate_fields) > 1:
-                                logger.warning(
-                                    f"⚠️同一候选连续空结果 {null_retry_count.get(_rk, 0)} 次，切换下一个候选："
-                                    f"job_id={booking_job_id}, user={user_key}, "
-                                    f"field_id={target_field.field_id}, stock_id={stock_id}"
-                                )
-                                candidate_fields.pop(0)
-                                _update_runtime_snapshot(
-                                    stage="switching_candidate_null_result",
-                                    attempt=attempt,
-                                    last_result_message="<none>",
-                                    null_retry_count=dict(null_retry_count),
-                                )
-                                continue
-                            # 锁定场地且空结果过多：进入"等待窗口结束"状态，不再提交
-                            logger.warning(
-                                f"⚠️锁定场地连续空结果 {null_retry_count.get(_rk, 0)} 次，停止提交等待窗口结束："
-                                f"job_id={booking_job_id}, user={user_key}, "
-                                f"field_id={target_field.field_id}, stock_id={stock_id}"
-                            )
-                            _update_runtime_snapshot(
-                                stage="stop_submitting_locked_field",
-                                attempt=attempt,
-                                last_result_message="<none>",
-                                null_retry_count=dict(null_retry_count),
-                            )
-                            # 走到窗口结束分支自然收尾（此时不会再来提交）
-                            candidate_fields.clear()
-                            continue
-
-                        if is_network_error:
-                            logger.warning(
-                                f"⚠️提交请求网络超时/不可达（不计入放弃计数，继续重试）："
-                                f"job_id={booking_job_id}, user={user_key}, "
-                                f"field_id={target_field.field_id}, stock_id={stock_id}, "
-                                f"detail={self._result_message(result)}"
-                            )
-
-                        _update_runtime_snapshot(
-                            stage="retry_current_candidate",
-                            attempt=attempt,
-                            last_result_message=f"<{null_reason}>",
-                            null_retry_count=dict(null_retry_count),
-                        )
-                        _time.sleep(
-                            _next_submit_retry_wait(_server_now())
-                        )
-                        continue
-    
-                    result_counters["unknown"] += 1
-                    _uk = self._field_exclusion_key(target_field, stock_id)
-                    unknown_retry_count[_uk] = unknown_retry_count.get(_uk, 0) + 1
-                    # 未知结果也设上限：非锁定场地超过 1 次即换候选（原逻辑）；
-                    # 锁定场地超过上限后停止提交等待窗口结束，避免无脑重试触发风控。
-                    if (
-                        _server_now() >= nominal_open_dt
-                        and unknown_retry_count.get(_uk, 0) > 1
-                    ):
-                        if not specified_field:
-                            candidate_fields.pop(0)
-                        elif unknown_retry_count.get(_uk, 0) >= MAX_UNKNOWN_RETRY:
-                            logger.warning(
-                                f"⚠️锁定场地未知结果 {unknown_retry_count.get(_uk, 0)} 次，停止提交等待窗口结束："
-                                f"job_id={booking_job_id}, user={user_key}, "
-                                f"field_id={target_field.field_id}, stock_id={stock_id}"
-                            )
-                            candidate_fields.clear()
-    
-                    import time as _time
-    
-                    _update_runtime_snapshot(
-                        stage="unknown_result_retry",
-                        attempt=attempt,
-                        last_result_message=result_message,
-                        unknown_retry_count=dict(unknown_retry_count),
-                    )
-                    _time.sleep(
-                        _next_submit_retry_wait(_server_now())
-                    )
-    
-    
             finally:
                 # 无论循环正常结束还是抛出异常，都确保实时补码线程被停止、
                 # 协调器注册被清理，避免异常路径泄漏后台线程/幽灵注册。
@@ -7136,7 +6965,7 @@ class BackgroundJobManager:
         now = datetime.now(tz)
         if (row or {}).get("status_raw") == "AWAITING_ORDER":
             # Use configurable delay to allow upstream order creation latency
-            delay_seconds = max(10, int(_cfg(self.config, "ORDER_SYNC_DELAY_SECONDS", 120)))
+            delay_seconds = max(10, int(_cfg(self.config, "ORDER_SYNC_DELAY_SECONDS", 15)))
             return now + timedelta(seconds=delay_seconds)
         booking_dt = _parse_dt((row or {}).get("booking_run_at")) or now
         if booking_dt.tzinfo is None:
@@ -7250,13 +7079,13 @@ class BackgroundJobManager:
             # Recover read-only confirmations after restart, including delayed upstream orders.
             # Use configurable retry strategy
             max_retries = max(1, int(_cfg(self.config, "ORDER_SYNC_MAX_RETRIES", 5)))
-            retry_intervals_config = str(_cfg(self.config, "ORDER_SYNC_RETRY_INTERVALS", "120,180,300,480,600"))
+            retry_intervals_config = str(_cfg(self.config, "ORDER_SYNC_RETRY_INTERVALS", "15,60,120,300,600"))
             try:
                 retry_intervals = [int(x.strip()) for x in retry_intervals_config.split(",") if x.strip()]
                 if not retry_intervals:
-                    retry_intervals = [120, 180, 300, 480, 600]
+                    retry_intervals = [15, 60, 120, 300, 600]
             except (ValueError, AttributeError):
-                retry_intervals = [120, 180, 300, 480, 600]
+                retry_intervals = [15, 60, 120, 300, 600]
             
             for pending in db._fetchall(
                 """SELECT j.job_id, j.last_booking_at,

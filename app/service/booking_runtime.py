@@ -13,6 +13,30 @@ from app.service.crawler import UserSession
 
 
 @dataclass(frozen=True)
+class WindowPolicy:
+    """Shared by scheduled bookings and the isolated race simulator. Units: ms."""
+    lead_ms: int = 20
+    connect_ms: int = 800
+    read_ms: int = 4500
+    retry_ms: int = 100
+    max_rounds: int = 6
+    window_ms: int = 10000
+
+    def retry_delay(self, elapsed_ms, failures, uniform=random.uniform):
+        # Only for explicit rejection or a known pre-send failure. Never replay a lost receipt.
+        if elapsed_ms < 0:
+            return -elapsed_ms
+        base = min(1200, self.retry_ms * 2 ** min(max(failures - 1, 0), 4))
+        return min(max(0, self.window_ms - elapsed_ms), uniform(base * .8, base * 1.2))
+
+    def can_send(self, elapsed_ms, rounds):
+        return -self.lead_ms <= elapsed_ms < self.window_ms and rounds < self.max_rounds
+
+
+LIVE_POLICY = WindowPolicy()
+
+
+@dataclass(frozen=True)
 class BookingTiming:
     nominal_open: datetime
     send_lead_seconds: float = 0.0

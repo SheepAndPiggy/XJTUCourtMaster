@@ -156,7 +156,7 @@ def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
         base.close()
 
 
-def test_loop_does_not_apply_postopen_delay_after_early_rejection():
+def test_loop_caps_legacy_lead_and_waits_for_open_after_early_rejection():
     from app.data.data import BookingResult
     zone = ZoneInfo('Asia/Shanghai')
     clock = [datetime(2026,12,9,8,39,50,tzinfo=zone)]
@@ -164,13 +164,13 @@ def test_loop_does_not_apply_postopen_delay_after_early_rejection():
     def pay(*args, **kwargs):
         calls.append(clock[0])
         if len(calls) == 1:
-            clock[0] = datetime(2026,12,9,8,39,59,622000,tzinfo=zone)
+            clock[0] += timedelta(milliseconds=11)
             return BookingResult.from_dict({'result':'0','message':'请到8:40-21:40再来预订！'})
         return BookingResult.from_dict({'result':'1','message':'预订成功'})
     result = run_loop(pay=pay, clock=clock)
     assert result['status'] == 'SUCCESS'
-    assert calls[0] == datetime(2026,12,9,8,39,56,150000,tzinfo=zone)
-    assert calls[1] == datetime(2026,12,9,8,39,59,692000,tzinfo=zone)
+    assert calls[0] == datetime(2026,12,9,8,39,59,980000,tzinfo=zone)
+    assert calls[1] == datetime(2026,12,9,8,40,tzinfo=zone)
 
 
 def test_loop_reuses_lane_session_after_preopen_rejection():
@@ -286,3 +286,51 @@ def test_valid_base_probe_refreshes_stale_lane_after_login_rejection():
                     probe_valid=True)
     assert result['status']=='SUCCESS'
     assert len(calls)==2 and calls[0] is not calls[1]
+
+
+def test_lost_receipt_is_never_replayed_even_when_transport_raises():
+    from requests.exceptions import ReadTimeout
+    for response in [ReadTimeout(), None, {"result": "0", "message": "未知回执"}]:
+        def pay(*args, **kwargs):
+            if isinstance(response, Exception):
+                raise response
+            return response
+        result = run_loop(pay=pay, clock=[datetime(2026, 12, 9, 8, 39, 50, tzinfo=ZoneInfo('Asia/Shanghai'))])
+        assert result['status'] == 'AWAITING_ORDER'
+        assert result['attempts'] == 1
+        assert result['submission_trace'][0]['response'] == 'AWAITING_ORDER'
+
+
+def test_connect_retries_have_one_budget_and_stop_at_deadline():
+    from requests.exceptions import ConnectTimeout
+    from app.service.booking_runtime import LIVE_POLICY
+    for duration, expected in [(0, LIVE_POLICY.max_rounds), (11, 1)]:
+        clock = [datetime(2026, 12, 9, 8, 39, 50, tzinfo=ZoneInfo('Asia/Shanghai'))]
+        def pay(*args, **kwargs):
+            clock[0] += timedelta(seconds=duration)
+            raise ConnectTimeout()
+        result = run_loop(pay=pay, clock=clock)
+        assert result['attempts'] == result['rounds'] == expected
+        assert all(r['response'] == 'connect' for r in result['submission_trace'])
+        assert result['status'] == 'FAILED'
+
+
+def test_exact_cas_login_can_return_to_supported_flow_only_over_https():
+    from unittest.mock import Mock
+    from app.service.crawler import BookingAuthUnavailable
+    for target, expected in [('https://login.xjtu.edu.cn/cas/login?service=x', 3),
+                             ('http://login.xjtu.edu.cn/cas/login', 2),
+                             ('https://login.xjtu.edu.cn/other', 2)]:
+        session = UserSession()
+        def redirect(url):
+            return Mock(status_code=302, url='https://login.xjtu.edu.cn/',
+                        headers={'Location': url})
+        session.get = Mock(side_effect=[
+            redirect('https://login.xjtu.edu.cn/cas/oauth2.0/authorize'),
+            redirect(target), redirect('https://unexpected.invalid/')])
+        store = Mock()
+        store.load.return_value = dict(id_token='fake', username='demo')
+        with pytest.raises(BookingAuthUnavailable):
+            session.jump_to_app('demo', store)
+        assert session.get.call_count == expected
+        session.close()
