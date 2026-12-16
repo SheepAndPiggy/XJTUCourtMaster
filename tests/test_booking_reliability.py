@@ -189,19 +189,25 @@ class BookingReliability(unittest.TestCase):
         self.assertEqual(status, 'AWAITING_ORDER')
 
     def test_restart_only_schedules_remaining_order_checks(self):
+        self._check_restart_budget({}, 5)
+
+    def test_restart_respects_custom_order_check_budget(self):
+        self._check_restart_budget({'ORDER_SYNC_MAX_RETRIES': 3}, 3)
+
+    def _check_restart_budget(self, config, budget):
         self.job(1, 'AWAITING_ORDER', '21')
         manager = object.__new__(BackgroundJobManager)
-        manager.config = {'TZ_NAME': 'Asia/Shanghai'}
+        manager.config = {'TZ_NAME': 'Asia/Shanghai', **config}
         manager.scheduler_enabled = True
         manager.scheduler = Mock()
         manager.scheduler.get_job.return_value = None
         manager._db = lambda: self.db
         self.db.close = Mock()
-        for checks in range(4):
+        for checks in range(budget + 1):
             with self.subTest(checks=checks):
                 manager.scheduler.reset_mock()
                 manager._reschedule_pending_jobs()
-                if checks < 3:
+                if checks < budget:
                     args, kwargs = manager.scheduler.add_job.call_args
                     self.assertEqual(args, (manager.run_order_sync_job,))
                     self.assertEqual(kwargs['args'], [1])

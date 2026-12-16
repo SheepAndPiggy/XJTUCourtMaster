@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">
+  <rect width="800" height="450" fill="#f1f5f9"/>
+  <g transform="translate(400, 225)">
+    <circle r="50" fill="#cbd5e1" opacity="0.5"/>
+    <path d="M-20,-10 L-20,10 L0,0 L20,10 L20,-10 L0,0 Z" fill="#94a3b8" opacity="0.7"/>
+  </g>
+  <text x="400" y="300" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="18" fill="#64748b">
+    场馆图片加载中...
+  </text>
+</svg>

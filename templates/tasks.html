@@ -10,45 +10,50 @@
   </div>
   <form method="post"
         action="{{ url_for('delete_expired_tasks') }}"
-        onsubmit="return confirm('确定归档目标日期早于今天的过期任务吗？任务会归档（数据保留在归档库供分析），包括管理员创建的任务。');">
+        onsubmit="return AppUI.confirm('确定归档目标日期早于今天的过期任务吗？\n\n任务会归档到归档库供后续分析，包括管理员创建的任务。', {title: '归档过期任务', type: 'warning'});">
     <button class="btn btn-outline-danger" type="submit">
       <i class="bi bi-archive me-1"></i>归档过期任务
     </button>
   </form>
 </div>
 
+{% if rows %}
 <div class="panel-card shadow-sm">
   <div class="table-responsive">
     <table class="table align-middle table-hover mb-0">
       <thead>
         <tr>
-          <th>ID</th>
-          <th>场馆</th>
-          <th>目标日期</th>
-          <th>时段</th>
-          <th>总状态</th>
-          <th>预取</th>
-          <th>抢场</th>
-          <th>操作</th>
+          <th style="min-width: 80px;">ID</th>
+          <th style="min-width: 120px;">场馆</th>
+          <th style="min-width: 100px;">目标日期</th>
+          <th style="min-width: 150px;">时段</th>
+          <th style="min-width: 100px;">总状态</th>
+          <th style="min-width: 100px;">预取</th>
+          <th style="min-width: 100px;">抢场</th>
+          <th style="min-width: 200px;">操作</th>
         </tr>
       </thead>
       <tbody>
         {% for row in rows %}
         <tr>
-          <td class="text-monospace-sm">#{{ row.id }}</td>
-          <td>{{ row.venue_name or row.venue_id }}</td>
-          <td>{{ row.target_day }}</td>
+          <td class="text-monospace-sm fw-semibold">#{{ row.id }}</td>
+          <td>
+            <div class="fw-semibold">{{ row.venue_name or row.venue_id }}</div>
+          </td>
+          <td>
+            <div class="fw-semibold">{{ row.target_day }}</div>
+          </td>
           {% set payload = row.payload or {} %}
           {% set time_groups = row.candidate_time_groups or [] %}
           {% set field_ids = payload.get('field_ids') or [] %}
           <td>
-            <div>{{ row.time_no }}</div>
+            <div class="fw-semibold mb-1">{{ row.time_no }}</div>
             {% if time_groups|length > 1 %}
             <div class="small text-secondary">{{ time_groups | map(attribute='time_no') | join(' / ') }}</div>
             {% endif %}
             <div class="mt-1">
               {% if time_groups|length > 1 %}
-              <span class="badge text-bg-primary">跨时段紫色</span>
+              <span class="badge text-bg-primary">跨时段候选</span>
               {% elif row.task_kind == 'candidate' and field_ids|length > 1 %}
               <span class="badge text-bg-primary">紫色候选</span>
               {% elif row.task_kind == 'candidate' %}
@@ -58,36 +63,69 @@
               {% endif %}
             </div>
           </td>
-          <td><span class="status-pill {{ row.status|lower }}">{{ "待订单确认" if row.status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.status == "ORDER_UNCONFIRMED" else row.status }}</span></td>
-          <td><span class="status-pill {{ row.prepare_status|lower }}">{{ row.prepare_status }}</span></td>
-          <td><span class="status-pill {{ row.booking_status|lower }}">{{ "待订单确认" if row.booking_status == "AWAITING_ORDER" else "核对结束·结果未确认" if row.booking_status == "ORDER_UNCONFIRMED" else row.booking_status }}</span></td>
+          <td>
+            <span class="status-pill {{ row.status|lower|replace('_', '') }}">
+              {{ "待订单确认" if row.status == "AWAITING_ORDER" 
+                 else "核对结束·结果未确认" if row.status == "ORDER_UNCONFIRMED" 
+                 else row.status }}
+            </span>
+          </td>
+          <td>
+            <span class="status-pill {{ row.prepare_status|lower|replace('_', '') }}">
+              {{ row.prepare_status }}
+            </span>
+          </td>
+          <td>
+            <span class="status-pill {{ row.booking_status|lower|replace('_', '') }}">
+              {{ "待订单确认" if row.booking_status == "AWAITING_ORDER" 
+                 else "核对结束·结果未确认" if row.booking_status == "ORDER_UNCONFIRMED" 
+                 else row.booking_status }}
+            </span>
+          </td>
           <td>
             <div class="table-actions">
               <a class="btn btn-sm btn-outline-dark" href="{{ url_for('task_detail', job_id=row.id) }}">
                 <i class="bi bi-eye me-1"></i>详情
               </a>
-                {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
-                <form method="post"
-                      action="{{ url_for('run_task_now', job_id=row.id) }}"
-                      onsubmit="return confirm('确定要启动立即模拟抢场吗？\n\n这会走完整正式链路：预热登录态、预取验证码、等待模拟开放时间后向学校提交真实预约请求。\n\n⚠️ 提交的是真实请求，频繁使用可能触发学校风控。请仅在排查问题时使用，并优先用测试场馆(161)验证。');">
-                  <button class="btn btn-sm btn-outline-primary">
-                    <i class="bi bi-lightning-charge me-1"></i>模拟抢场
-                  </button>
-                </form>
-                {% endif %}
-
+              
               {% if row.status_raw not in ['SUCCESS', 'FINISHED', 'FAILED', 'CANCELLED', 'AWAITING_ORDER', 'ORDER_UNCONFIRMED'] %}
-              <form method="post" action="{{ url_for('cancel_task', job_id=row.id) }}">
-                <button class="btn btn-sm btn-outline-danger">
-                  <i class="bi bi-x-circle me-1"></i>取消
+              <form method="post"
+                    action="{{ url_for('run_task_now', job_id=row.id) }}"
+                    onsubmit="return AppUI.confirm('确定要启动立即模拟抢场吗？\n\n这会走完整正式链路：预热登录态、预取验证码、等待模拟开放时间后向学校提交真实预约请求。\n\n⚠️ 提交的是真实请求，频繁使用可能触发学校风控。请仅在排查问题时使用，并优先用测试场馆(161)验证。', {title: '模拟抢场', type: 'danger'});">
+                <button class="btn btn-sm btn-outline-primary" type="submit">
+                  <span class="btn-text">
+                    <i class="bi bi-lightning-charge me-1"></i>模拟抢场
+                  </span>
+                  <span class="btn-spinner" style="display: none;">
+                    <i class="bi bi-arrow-repeat"></i>
+                  </span>
+                </button>
+              </form>
+              
+              <form method="post" 
+                    action="{{ url_for('cancel_task', job_id=row.id) }}"
+                    onsubmit="return AppUI.confirm('确定取消这个任务吗？', {title: '取消任务', type: 'warning'});">
+                <button class="btn btn-sm btn-outline-danger" type="submit">
+                  <span class="btn-text">
+                    <i class="bi bi-x-circle me-1"></i>取消
+                  </span>
+                  <span class="btn-spinner" style="display: none;">
+                    <i class="bi bi-arrow-repeat"></i>
+                  </span>
                 </button>
               </form>
               {% endif %}
 
-              <form method="post" action="{{ url_for('delete_task', job_id=row.id) }}"
-                    onsubmit="return confirm('确定要删除这个任务吗？任务会被归档（数据保留供后续分析），不再参与抢场。');">
-                <button class="btn btn-sm btn-danger">
-                  <i class="bi bi-archive me-1"></i>删除
+              <form method="post" 
+                    action="{{ url_for('delete_task', job_id=row.id) }}"
+                    onsubmit="return AppUI.confirm('确定要删除这个任务吗？\n\n任务会被归档（数据保留供后续分析），不再参与抢场。', {title: '删除任务', type: 'danger'});">
+                <button class="btn btn-sm btn-danger" type="submit">
+                  <span class="btn-text">
+                    <i class="bi bi-archive me-1"></i>删除
+                  </span>
+                  <span class="btn-spinner" style="display: none;">
+                    <i class="bi bi-arrow-repeat"></i>
+                  </span>
                 </button>
               </form>
             </div>
@@ -98,9 +136,8 @@
     </table>
   </div>
 </div>
-
-{% if not rows %}
-<div class="empty-panel mt-4">
+{% else %}
+<div class="empty-panel">
   <span class="empty-icon"><i class="bi bi-clipboard-check"></i></span>
   <div class="empty-title">当前没有任务</div>
   <div class="empty-sub">先在某个场馆的场次矩阵里点开一个可预订时段，创建第一个预约任务吧。</div>
@@ -109,4 +146,26 @@
   </a>
 </div>
 {% endif %}
+
+<script>
+(function() {
+  // 任务状态实时刷新提示（可选功能）
+  const hasRunningTasks = {{ 'true' if rows and rows|selectattr('status_raw', 'in', ['PENDING', 'PREPARING', 'READY', 'RUNNING'])|list|length > 0 else 'false' }};
+  
+  if (hasRunningTasks) {
+    // 显示提示：有任务正在执行
+    const notice = document.createElement('div');
+    notice.className = 'alert alert-info border-0 shadow-sm mb-3';
+    notice.innerHTML = `
+      <i class="bi bi-info-circle me-2"></i>
+      <strong>提示：</strong>有任务正在执行中。页面会自动刷新状态，或手动刷新查看最新进度。
+    `;
+    
+    const toolbar = document.querySelector('.page-toolbar');
+    if (toolbar) {
+      toolbar.parentElement.insertBefore(notice, toolbar.nextSibling);
+    }
+  }
+})();
+</script>
 {% endblock %}

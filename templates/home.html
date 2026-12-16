@@ -5,53 +5,235 @@
   <div>
     <div class="small text-uppercase text-secondary mb-2">Venue Explorer</div>
     <h1 class="h3 fw-bold mb-2">场馆瀑布流</h1>
-    <p class="text-secondary mb-0">卡片基于导出的 venue 数据渲染；若原始图片只有文件名而没有可访问 URL，则使用本地占位图。</p>
+    <p class="text-secondary mb-0">选择你想预约的场馆，查看可用场次并创建预约任务</p>
   </div>
   <form method="get" class="search-bar">
     <div class="input-group input-group-lg">
-      <span class="input-group-text bg-white"><i class="bi bi-search"></i></span>
-      <input class="form-control" type="text" name="keyword" value="{{ keyword }}" placeholder="搜索场馆、地址、备注">
-      <button class="btn btn-dark">搜索</button>
+      <span class="input-group-text bg-white border-end-0">
+        <i class="bi bi-search"></i>
+      </span>
+      <input class="form-control border-start-0" 
+             type="text" 
+             name="keyword" 
+             value="{{ keyword }}" 
+             placeholder="搜索场馆、地址、备注"
+             aria-label="搜索场馆">
+      <button class="btn btn-dark" type="submit">
+        <span class="d-none d-sm-inline">搜索</span>
+        <i class="bi bi-search d-inline d-sm-none"></i>
+      </button>
     </div>
   </form>
 </div>
 
+{% if keyword %}
+<div class="mb-3">
+  <div class="d-flex align-items-center gap-2 flex-wrap">
+    <span class="text-secondary">搜索结果：</span>
+    <span class="badge bg-primary">{{ venues|length }} 个场馆</span>
+    <a href="{{ url_for('home') }}" class="btn btn-sm btn-outline-secondary">
+      <i class="bi bi-x-circle me-1"></i>清除搜索
+    </a>
+  </div>
+</div>
+{% endif %}
+
+{% if venues %}
 <div class="masonry-grid">
   {% for venue in venues %}
   <article class="venue-card shadow-sm">
-    <a href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" class="text-decoration-none text-reset">
-      <img class="venue-cover" src="{{ venue.cover_url }}" alt="{{ venue.name }}">
+    <a href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}" 
+       class="text-decoration-none text-reset"
+       aria-label="查看 {{ venue.name }} 详情">
+      <img class="venue-cover" 
+           src="{{ venue.cover_url }}" 
+           alt="{{ venue.name }}"
+           loading="lazy">
     </a>
     <div class="p-3">
       <div class="d-flex justify-content-between align-items-start gap-3">
-        <div>
+        <div class="flex-grow-1">
           <div class="venue-title">{{ venue.name }}</div>
-          <div class="venue-address"><i class="bi bi-geo-alt me-1"></i>{{ venue.address }}</div>
+          <div class="venue-address">
+            <i class="bi bi-geo-alt me-1" aria-hidden="true"></i>
+            {{ venue.address }}
+          </div>
         </div>
-        <form method="post" action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}">
-          <button class="favorite-btn {% if venue.is_favorite %}is-on{% endif %}" title="收藏">
-            <i class="bi {% if venue.is_favorite %}bi-heart-fill{% else %}bi-heart{% endif %}"></i>
+        <form method="post" 
+              action="{{ url_for('toggle_favorite', venue_id=venue.venue_id) }}"
+              class="flex-shrink-0">
+          <button class="favorite-btn {% if venue.is_favorite %}is-on{% endif %}" 
+                  type="submit"
+                  aria-label="{{ '取消收藏' if venue.is_favorite else '收藏' }} {{ venue.name }}"
+                  title="{{ '取消收藏' if venue.is_favorite else '收藏' }}">
+            <i class="bi {% if venue.is_favorite %}bi-heart-fill{% else %}bi-heart{% endif %}" 
+               aria-hidden="true"></i>
           </button>
         </form>
       </div>
+      
+      {% if venue.memo %}
       <div class="venue-desc">{{ venue.memo }}</div>
+      {% endif %}
+      
       <div class="tag-list">
         <span class="tag">ID {{ venue.venue_id }}</span>
-        <span class="tag">提前 {{ venue.advanceday if venue.advanceday is not none else '-' }} 天</span>
-        <span class="tag">限 {{ venue.advancenum if venue.advancenum is not none else '-' }} 场</span>
-        <span class="tag">{{ venue.court_count }} 个场地</span>
+        <span class="tag">
+          <i class="bi bi-calendar-event me-1" aria-hidden="true"></i>
+          提前 {{ venue.advanceday if venue.advanceday is not none else '-' }} 天
+        </span>
+        <span class="tag">
+          <i class="bi bi-bookmark-check me-1" aria-hidden="true"></i>
+          限 {{ venue.advancenum if venue.advancenum is not none else '-' }} 场
+        </span>
+        <span class="tag">
+          <i class="bi bi-grid-3x3-gap me-1" aria-hidden="true"></i>
+          {{ venue.court_count }} 个场地
+        </span>
       </div>
-      <a class="btn btn-dark w-100 mt-3" href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}">查看场次</a>
+      
+      <a class="btn btn-dark w-100 mt-3" 
+         href="{{ url_for('venue_detail', venue_id=venue.venue_id) }}">
+        <i class="bi bi-eye me-2"></i>查看场次
+      </a>
     </div>
   </article>
   {% endfor %}
 </div>
 
-{% if not venues %}
+<!-- 移动端返回顶部按钮 -->
+<button class="mobile-fab d-none" 
+        id="backToTop" 
+        aria-label="返回顶部"
+        title="返回顶部">
+  <i class="bi bi-arrow-up"></i>
+</button>
+{% else %}
 <div class="empty-panel">
-  <span class="empty-icon"><i class="bi bi-buildings"></i></span>
+  <span class="empty-icon">
+    <i class="bi bi-buildings"></i>
+  </span>
   <div class="empty-title">没有匹配到任何场馆</div>
-  <div class="empty-sub">换个关键词再试试，或回到广场查看全部场馆。</div>
+  <div class="empty-sub">
+    {% if keyword %}
+    换个关键词再试试，或回到广场查看全部场馆。
+    {% else %}
+    当前系统中还没有场馆数据。
+    {% endif %}
+  </div>
+  {% if keyword %}
+  <a class="btn btn-dark mt-3" href="{{ url_for('home') }}">
+    <i class="bi bi-arrow-left me-1"></i>返回广场
+  </a>
+  {% endif %}
 </div>
 {% endif %}
+
+<script>
+(function() {
+  // 搜索输入实时提示
+  const searchInput = document.querySelector('.search-bar input[name="keyword"]');
+  if (searchInput) {
+    let searchTimeout;
+    searchInput.addEventListener('input', function() {
+      clearTimeout(searchTimeout);
+      const value = this.value.trim();
+      
+      if (value.length > 0 && value.length < 2) {
+        searchTimeout = setTimeout(() => {
+          AppUI.toast('建议输入至少2个字符以获得更准确的搜索结果', 'info', 2000);
+        }, 1000);
+      }
+    });
+  }
+
+  // 返回顶部按钮
+  const backToTopBtn = document.getElementById('backToTop');
+  if (backToTopBtn && AppUI.utils.isMobile()) {
+    window.addEventListener('scroll', AppUI.utils.throttle(function() {
+      if (window.pageYOffset > 300) {
+        backToTopBtn.classList.remove('d-none');
+      } else {
+        backToTopBtn.classList.add('d-none');
+      }
+    }, 200));
+
+    backToTopBtn.addEventListener('click', function() {
+      window.scrollTo({
+        top: 0,
+        behavior: 'smooth'
+      });
+    });
+  }
+
+  // 收藏按钮反馈
+  document.querySelectorAll('.favorite-btn').forEach(btn => {
+    const form = btn.closest('form');
+    if (form) {
+      form.addEventListener('submit', function(e) {
+        e.preventDefault();
+        
+        const isFavorited = btn.classList.contains('is-on');
+        const icon = btn.querySelector('i');
+        
+        // 乐观更新UI
+        btn.classList.toggle('is-on');
+        icon.classList.toggle('bi-heart');
+        icon.classList.toggle('bi-heart-fill');
+        
+        // 提交表单
+        fetch(form.action, {
+          method: 'POST',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest'
+          }
+        })
+        .then(response => response.json())
+        .then(data => {
+          if (data.ok) {
+            AppUI.toast(
+              isFavorited ? '已取消收藏' : '已添加到收藏', 
+              'success', 
+              2000
+            );
+          } else {
+            // 失败时回滚UI
+            btn.classList.toggle('is-on');
+            icon.classList.toggle('bi-heart');
+            icon.classList.toggle('bi-heart-fill');
+            AppUI.toast(data.message || '操作失败', 'error');
+          }
+        })
+        .catch(err => {
+          // 网络错误时回滚UI
+          btn.classList.toggle('is-on');
+          icon.classList.toggle('bi-heart');
+          icon.classList.toggle('bi-heart-fill');
+          AppUI.toast('网络错误，请重试', 'error');
+        });
+      });
+    }
+  });
+
+  // 图片加载失败处理
+  document.querySelectorAll('.venue-cover').forEach(img => {
+    img.addEventListener('error', function() {
+      this.src = "{{ url_for('static', filename='img/venue-placeholder.svg') }}";
+    });
+  });
+
+  // 卡片点击反馈（移动端）
+  if (AppUI.utils.isMobile()) {
+    document.querySelectorAll('.venue-card').forEach(card => {
+      card.addEventListener('touchstart', function() {
+        this.style.transform = 'translateY(-2px)';
+      });
+      
+      card.addEventListener('touchend', function() {
+        this.style.transform = '';
+      });
+    });
+  }
+})();
+</script>
 {% endblock %}

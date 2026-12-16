@@ -2,166 +2,367 @@
 {% block title %}创建预约任务{% endblock %}
 {% block content %}
 <div class="row g-4">
-  <div class="col-lg-7">
+  <div class="col-lg-8">
     <div class="panel-card shadow-sm">
-      <div class="d-flex justify-content-between align-items-center mb-2">
-        <div class="small text-uppercase text-secondary">Booking Task</div>
-        <a class="small link-secondary text-decoration-none" href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=target_day) }}">
-          <i class="bi bi-arrow-left me-1"></i>返回场次矩阵
+      <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+          <div class="small text-uppercase text-secondary mb-1">Booking Task</div>
+          <h1 class="h4 fw-bold mb-0">创建预约任务</h1>
+        </div>
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('venue_detail', venue_id=venue.venue_id, day=target_day) }}">
+          <i class="bi bi-arrow-left me-1"></i>返回
         </a>
       </div>
-      <h1 class="h4 fw-bold mb-2">创建预约任务</h1>
-      <p class="text-secondary small mb-3">
-        一个任务对应一个“目标日期 + 场馆 + 时段”。如果不锁定具体场地，系统会在该时段内自动尝试所有可用候选场地。
-      </p>
-      <form method="post">
-        <div class="row g-3">
-          <div class="col-md-6">
-            <label class="form-label">场馆</label>
-            <input class="form-control" value="{{ venue.name }}" disabled>
+      
+      <form method="post" id="bookingForm">
+        <!-- 基本信息 -->
+        <div class="form-section">
+          <div class="form-section-title">
+            <i class="bi bi-1-circle-fill text-primary"></i>
+            基本信息
+            <span class="badge bg-primary">必填</span>
           </div>
-          <div class="col-md-6">
-            <label class="form-label">目标日期</label>
-            <input class="form-control" type="date" name="target_day" value="{{ target_day }}" required>
-            <div class="form-text">
-              这里填写你实际要使用场地的日期。系统会根据该场馆的提前开放天数自动计算开放日。
+          
+          <div class="row g-3">
+            <div class="col-12">
+              <label class="form-label fw-semibold">场馆</label>
+              <input class="form-control" value="{{ venue.name }}" disabled>
+              <div class="form-text">场馆ID: {{ venue.venue_id }}</div>
             </div>
-          </div>
-          <div class="col-md-6">
-            <label class="form-label">目标时段</label>
-            <input class="form-control" name="time_no" value="{{ time_no }}" placeholder="例如 19:00-20:00" required>
-            <div class="form-text">
-              必须和场次矩阵中的时段文本一致。一个任务目前只对应一个时段。
+            
+            <div class="col-md-6">
+              <label class="form-label fw-semibold">
+                目标日期 <span class="text-danger">*</span>
+              </label>
+              <input class="form-control" 
+                     type="date" 
+                     name="target_day" 
+                     value="{{ target_day }}" 
+                     required
+                     id="targetDay">
+              <div class="form-text">你要使用场地的实际日期</div>
             </div>
-          </div>
-          <div class="col-12">
-  <div class="alert alert-info mb-0">
-    <div class="fw-semibold mb-1">场地选择规则</div>
-    <div class="small">
-      如果下面四个“锁定场地”字段全部留空，系统会把该日期、该场馆、该时段下的所有可用场地作为候选队列，按顺序逐个尝试。
-      如果任意一个字段不为空，系统就会认为你只想抢这个具体场地。
-    </div>
-  </div>
-</div>
-
-<div class="col-md-6">
-  <label class="form-label">锁定场地 ID</label>
-  <input class="form-control" name="field_id" value="{{ field_id }}" placeholder="留空 = 不锁定具体场地">
-  <div class="form-text">
-    点击矩阵中的某个绿色格子进入本页时，这里通常会自动填入，表示只抢这一片场地。
-  </div>
-</div>
-
-<div class="col-md-6">
-  <label class="form-label">锁定展示名</label>
-  <input class="form-control" name="display_name" value="{{ display_name }}" placeholder="留空 = 不锁定具体场地">
-  <div class="form-text">
-    例如“1号场”“羽毛球3号场”等。若不确定，建议留空。
-  </div>
-</div>
-
-<div class="col-md-3">
-  <label class="form-label">锁定 code_name</label>
-  <input class="form-control" name="code_name" placeholder="留空">
-  <div class="form-text">
-    高级筛选项，一般不用填写。
-  </div>
-</div>
-
-<div class="col-md-3">
-  <label class="form-label">锁定 num</label>
-  <input class="form-control" name="num" placeholder="如 3；留空则不锁定">
-  <div class="form-text">
-    如果只想抢某个编号场地，可填写编号。
-  </div>
-</div>
-          <div class="col-12">
-            <label class="form-label">候选场地优先级</label>
-            <input class="form-control"
-                  name="field_priority"
-                  placeholder="例如：3,4,2,1；留空则按系统默认顺序">
-            <div class="form-text">
-              仅在不锁定具体场地时生效。填写场地编号，用英文逗号分隔。
-              例如填写 3,4,2,1 表示优先尝试 3 号场，再尝试 4 号场。
+            
+            <div class="col-md-6">
+              <label class="form-label fw-semibold">
+                目标时段 <span class="text-danger">*</span>
+              </label>
+              <input class="form-control" 
+                     name="time_no" 
+                     value="{{ time_no }}" 
+                     placeholder="例如 19:00-20:00" 
+                     required
+                     id="timeNo">
+              <div class="form-text">必须与矩阵中时段一致</div>
             </div>
-          </div>
-          <div class="col-12">
-            <div class="form-check">
-              <input class="form-check-input" id="forceRelogin" type="checkbox" name="force_relogin">
-              <label class="form-check-label" for="forceRelogin">执行抢场前强制刷新登录状态</label>
-            </div>
-            <div class="form-text">
-              建议在长期未使用系统或重要预约前勾选。若学校端触发短信验证码，后台任务无法自动完成短信验证，需要提前在页面完成登录刷新。
-            </div>
-          </div>
-          <div class="col-12">
-            <div class="competition-mode-panel">
-              <div class="competition-mode-heading">
-                <span class="competition-mode-badge">
-                  <i class="bi bi-exclamation-triangle-fill"></i>
-                  重要功能
-                </span>
-                <span class="competition-mode-caption">关键场次专用</span>
-              </div>
-              <div class="form-check form-switch competition-mode-switch mb-0">
-                <input class="form-check-input" id="parallelSubmitters" type="checkbox" name="parallel_submitters" value="3">
-                <label class="form-check-label competition-mode-label" for="parallelSubmitters">
-                  <span class="competition-mode-title">
-                    <i class="bi bi-lightning-charge-fill"></i>
-                    极强竞争模式
-                  </span>
-                  <span class="competition-mode-copy">
-                    同一候选场地 3 路并发提交，系统会同步放大验证码池。
-                  </span>
-                </label>
-              </div>
-              <div class="competition-mode-tags" aria-label="极强竞争模式特性">
-                <span>3 路并发</span>
-                <span>验证码池放大</span>
-                <span>抢到即停</span>
-                <span>空结果/未知结果限次</span>
-              </div>
-            </div>
-          </div>
-          <div class="col-12">
-            <label class="form-label">备注</label>
-            <textarea class="form-control" rows="3" name="note" placeholder="可填写用途、同行人、备选说明等，仅用于自己查看和后续排查"></textarea>
           </div>
         </div>
-        <button class="btn btn-primary btn-lg mt-4 w-100">
-          <i class="bi bi-rocket-takeoff me-2"></i>创建任务并调度
-        </button>
+
+        <!-- 场地选择 -->
+        <div class="form-section">
+          <div class="form-section-title">
+            <i class="bi bi-2-circle-fill text-primary"></i>
+            场地选择
+          </div>
+          
+          <div class="alert alert-info border-0 mb-3">
+            <i class="bi bi-info-circle me-2"></i>
+            <strong>默认：</strong>系统会尝试该时段所有可用场地，直到成功预约。<br>
+            <strong>锁定：</strong>如需指定具体场地，展开下方"高级选项"填写。
+          </div>
+
+          <!-- 候选场地优先级 -->
+          <div class="mb-3">
+            <label class="form-label fw-semibold">候选场地优先级（可选）</label>
+            <input class="form-control"
+                  name="field_priority"
+                  placeholder="例如：3,4,2,1"
+                  id="fieldPriority">
+            <div class="form-text">填写场地编号，用逗号分隔，系统将按此顺序尝试</div>
+          </div>
+
+          <!-- 高级选项折叠 -->
+          <div class="form-collapsible" id="advancedFieldOptions">
+            <div class="form-collapsible-header">
+              <div class="form-collapsible-title">
+                <i class="bi bi-gear"></i>
+                高级选项：锁定具体场地
+              </div>
+              <i class="bi bi-chevron-down form-collapsible-icon"></i>
+            </div>
+            <div class="form-collapsible-body">
+              <div class="form-collapsible-content">
+                <div class="alert alert-warning border-0 mb-3">
+                  <i class="bi bi-exclamation-triangle me-2"></i>
+                  <strong>注意：</strong>填写任意一项后，系统将只尝试该具体场地，不再自动尝试其他场地。
+                </div>
+                
+                <div class="row g-3">
+                  <div class="col-md-6">
+                    <label class="form-label">锁定场地 ID</label>
+                    <input class="form-control" 
+                           name="field_id" 
+                           value="{{ field_id }}"
+                           placeholder="留空 = 不锁定">
+                  </div>
+                  
+                  <div class="col-md-6">
+                    <label class="form-label">锁定展示名</label>
+                    <input class="form-control" 
+                           name="display_name" 
+                           value="{{ display_name }}"
+                           placeholder="例如：1号场">
+                  </div>
+                  
+                  <div class="col-md-6">
+                    <label class="form-label">锁定 code_name</label>
+                    <input class="form-control" 
+                           name="code_name"
+                           placeholder="高级筛选项">
+                  </div>
+                  
+                  <div class="col-md-6">
+                    <label class="form-label">锁定 num</label>
+                    <input class="form-control" 
+                           name="num"
+                           placeholder="场地编号">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 执行选项 -->
+        <div class="form-section">
+          <div class="form-section-title">
+            <i class="bi bi-3-circle-fill text-primary"></i>
+            执行选项
+          </div>
+          
+          <div class="row g-3">
+            <div class="col-12">
+              <div class="form-check form-switch">
+                <input class="form-check-input" 
+                       id="forceRelogin" 
+                       type="checkbox" 
+                       name="force_relogin">
+                <label class="form-check-label fw-semibold" for="forceRelogin">
+                  执行前强制刷新登录状态
+                </label>
+              </div>
+              <div class="form-text ms-4">
+                推荐在长期未使用或重要预约时勾选。如触发短信验证，需提前在页面完成。
+              </div>
+            </div>
+            
+            <div class="col-12">
+              <div class="competition-mode-panel">
+                <div class="competition-mode-heading">
+                  <span class="competition-mode-badge">
+                    <i class="bi bi-exclamation-triangle-fill"></i>
+                    重要功能
+                  </span>
+                  <span class="competition-mode-caption">关键场次专用</span>
+                </div>
+                
+                <div class="form-check form-switch competition-mode-switch mb-0">
+                  <input class="form-check-input" 
+                         id="parallelSubmitters" 
+                         type="checkbox" 
+                         name="parallel_submitters" 
+                         value="3">
+                  <label class="form-check-label competition-mode-label" for="parallelSubmitters">
+                    <span class="competition-mode-title">
+                      <i class="bi bi-lightning-charge-fill"></i>
+                      极强竞争模式
+                    </span>
+                    <span class="competition-mode-copy">
+                      同一候选场地 3 路并发提交，大幅提升成功率
+                    </span>
+                  </label>
+                </div>
+                
+                <div class="competition-mode-tags" aria-label="极强竞争模式特性">
+                  <span>3 路并发</span>
+                  <span>验证码池放大</span>
+                  <span>抢到即停</span>
+                </div>
+              </div>
+            </div>
+            
+            <div class="col-12">
+              <label class="form-label fw-semibold">备注（可选）</label>
+              <textarea class="form-control" 
+                        rows="3" 
+                        name="note" 
+                        placeholder="填写用途、同行人等信息，方便后续查看"
+                        maxlength="500"></textarea>
+              <div class="form-text">最多500字</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 提交按钮 -->
+        <div class="d-grid gap-2 mt-4">
+          <button type="submit" class="btn btn-primary btn-lg">
+            <span class="btn-text">
+              <i class="bi bi-rocket-takeoff me-2"></i>创建任务并调度
+            </span>
+            <span class="btn-spinner" style="display: none;">
+              <i class="bi bi-arrow-repeat"></i>
+            </span>
+          </button>
+        </div>
       </form>
     </div>
   </div>
-  <div class="col-lg-5">
-    <div class="panel-card shadow-sm">
-      <h2 class="h6 fw-bold mb-3">任务执行说明</h2>
-      <ul class="small text-secondary">
-        <li>系统会读取该场馆的提前开放天数，自动计算开放日，不需要手动填写 advance_day。</li>
-        <li>创建任务时会确认目标日期的场次缓存；没有候选场次时不会创建抢场任务。</li>
-        <li>抢场阶段会先校准学校服务器时间，并在正式提交前预先进入体育场馆应用，减少重复跳转耗时。</li>
-        <li>抢场阶段不会联网拉取或刷新场次，只使用创建任务前已经写入数据库的候选场次。</li>
-        <li>如果没有锁定具体场地，系统会在同一时段内按候选场地队列逐个尝试；如果锁定了具体场地，则只尝试该场地。</li>
-        <li>极强竞争模式会增加同一任务的瞬时提交量和验证码消耗，请只给真正关键的任务开启。</li>
-      </ul>
-    </div>
+  
+  <!-- 右侧说明栏 -->
+  <div class="col-lg-4">
     {% if slot_preview %}
-    <div class="panel-card shadow-sm mt-3">
-      <h2 class="h6 fw-bold mb-3">你点击的具体场地</h2>
-      <div class="small text-secondary">
-        场地 {{ slot_preview.display_name }} / {{ slot_preview.time_no }}
+    <div class="panel-card shadow-sm mb-3">
+      <h2 class="h6 fw-bold mb-3">
+        <i class="bi bi-pin-angle-fill text-primary me-2"></i>
+        你选择的场地
+      </h2>
+      <div class="mb-2">
+        <strong>{{ slot_preview.display_name }}</strong>
       </div>
-      <div class="small text-warning mt-2">
-        注意：从某个绿色格子进入本页时，系统会默认锁定这一片场地。若你希望“该时段任意场地都可以”，请清空左侧所有锁定场地字段。
+      <div class="text-secondary small mb-2">
+        时段：{{ slot_preview.time_no }}
       </div>
-      <div class="mt-2">
-        <span class="tag">remain {{ slot_preview.remain }}</span>
-        <span class="tag">field_status {{ slot_preview.field_status }}</span>
-        <span class="tag">stock_status {{ slot_preview.stock_status }}</span>
+      <div class="d-flex gap-2 flex-wrap">
+        <span class="tag">剩余 {{ slot_preview.remain }}</span>
+        <span class="tag">{{ slot_preview.field_status }}</span>
+      </div>
+      <div class="alert alert-warning border-0 mt-3 mb-0">
+        <small>
+          <i class="bi bi-info-circle me-1"></i>
+          系统已自动填入场地信息。若想"任意场地都可"，请清空左侧锁定字段。
+        </small>
       </div>
     </div>
     {% endif %}
+    
+    <div class="panel-card shadow-sm">
+      <h2 class="h6 fw-bold mb-3">
+        <i class="bi bi-lightbulb text-warning me-2"></i>
+        任务执行说明
+      </h2>
+      <ul class="small text-secondary mb-0" style="line-height: 1.8;">
+        <li>系统自动计算开放日，无需手动填写</li>
+        <li>创建时会确认场次缓存，无可用场次时不创建</li>
+        <li>抢场时预热登录态，减少跳转耗时</li>
+        <li>不会联网刷新场次，仅用数据库缓存</li>
+        <li>未锁定场地时，按队列逐个尝试候选</li>
+        <li>极强竞争模式增加提交量和验证码消耗</li>
+      </ul>
+    </div>
+    
+    <div class="panel-card shadow-sm mt-3">
+      <div class="d-flex align-items-center gap-2 mb-2">
+        <i class="bi bi-patch-check text-success" style="font-size: 1.5rem;"></i>
+        <h2 class="h6 fw-bold mb-0">推荐设置</h2>
+      </div>
+      <div class="small text-secondary">
+        <p class="mb-2">
+          <strong class="text-dark">热门场次：</strong>
+          开启极强竞争模式，不锁定具体场地，让系统自动尝试所有候选。
+        </p>
+        <p class="mb-0">
+          <strong class="text-dark">普通场次：</strong>
+          默认设置即可，系统会智能选择最优场地。
+        </p>
+      </div>
+    </div>
   </div>
 </div>
+
+<script>
+(function() {
+  const form = document.getElementById('bookingForm');
+  if (!form) return;
+
+  // 表单验证
+  const targetDayInput = document.getElementById('targetDay');
+  const timeNoInput = document.getElementById('timeNo');
+
+  if (targetDayInput) {
+    targetDayInput.addEventListener('change', function() {
+      const selectedDate = new Date(this.value);
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      
+      if (selectedDate < today) {
+        AppUI.formValidation.updateFieldUI(this, false, '目标日期不能早于今天');
+      } else {
+        AppUI.formValidation.updateFieldUI(this, true, '');
+      }
+    });
+  }
+
+  if (timeNoInput) {
+    timeNoInput.addEventListener('blur', function() {
+      const timePattern = /^\d{1,2}:\d{2}-\d{1,2}:\d{2}$/;
+      if (this.value && !timePattern.test(this.value)) {
+        AppUI.formValidation.updateFieldUI(this, false, '格式应为 HH:MM-HH:MM，例如 19:00-20:00');
+      } else if (this.value) {
+        AppUI.formValidation.updateFieldUI(this, true, '');
+      }
+    });
+  }
+
+  // 表单提交处理
+  form.addEventListener('submit', function(e) {
+    // 验证必填字段
+    const requiredFields = form.querySelectorAll('[required]');
+    let isValid = true;
+    
+    requiredFields.forEach(field => {
+      if (!field.value.trim()) {
+        AppUI.formValidation.updateFieldUI(field, false, '此字段为必填项');
+        isValid = false;
+      }
+    });
+    
+    if (!isValid) {
+      e.preventDefault();
+      AppUI.toast('请填写所有必填字段', 'warning');
+      return false;
+    }
+  });
+
+  // 极强竞争模式提示
+  const parallelCheckbox = document.getElementById('parallelSubmitters');
+  if (parallelCheckbox) {
+    parallelCheckbox.addEventListener('change', function() {
+      if (this.checked) {
+        AppUI.toast('已启用极强竞争模式，将使用3路并发提交', 'info', 4000);
+      }
+    });
+  }
+
+  // 高级选项字段联动提示
+  const advancedFields = ['field_id', 'display_name', 'code_name', 'num'];
+  advancedFields.forEach(fieldName => {
+    const field = form.querySelector(`[name="${fieldName}"]`);
+    if (field) {
+      field.addEventListener('input', AppUI.utils.debounce(function() {
+        const anyFieldFilled = advancedFields.some(name => {
+          const f = form.querySelector(`[name="${name}"]`);
+          return f && f.value.trim();
+        });
+        
+        if (anyFieldFilled) {
+          const priorityField = form.querySelector('[name="field_priority"]');
+          if (priorityField && priorityField.value.trim()) {
+            AppUI.toast('锁定了具体场地后，优先级设置将被忽略', 'info', 3000);
+          }
+        }
+      }, 500));
+    }
+  });
+})();
+</script>
 {% endblock %}

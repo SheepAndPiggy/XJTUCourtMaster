@@ -2165,8 +2165,36 @@ def create_app() -> Flask:
             code_name = None
             num_value = None
 
+        # Enhanced parameter validation (early rejection of invalid requests)
         if not target_day or not time_no:
             message = "target_day 和 time_no 不能为空。"
+            if is_json:
+                return jsonify({"ok": False, "message": message}), 400
+            flash(message, "danger")
+            return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
+
+        # Validate date format and range
+        try:
+            from datetime import datetime as dt_parser, timedelta as td
+            target_date = dt_parser.strptime(target_day, "%Y-%m-%d").date()
+            today = date.today()
+            if target_date < today:
+                message = f"目标日期不能早于今天（{today.isoformat()}）。"
+                if is_json:
+                    return jsonify({"ok": False, "message": message}), 400
+                flash(message, "danger")
+                return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
+        except (ValueError, TypeError):
+            message = f"日期格式错误：期望 YYYY-MM-DD 格式，实际收到 '{target_day}'。"
+            if is_json:
+                return jsonify({"ok": False, "message": message}), 400
+            flash(message, "danger")
+            return redirect(url_for("venue_detail", venue_id=venue_id))
+
+        # Validate time slot format
+        import re
+        if not re.match(r'^\d{1,2}:\d{2}-\d{1,2}:\d{2}$', str(time_no)):
+            message = f"时段格式错误：期望 HH:MM-HH:MM 格式，实际收到 '{time_no}'。"
             if is_json:
                 return jsonify({"ok": False, "message": message}), 400
             flash(message, "danger")
@@ -2175,6 +2203,16 @@ def create_app() -> Flask:
         advanceday = venue.get("advanceday")
         if advanceday is None:
             flash("该场馆 advanceday 为空，无法自动计算开放日。", "danger")
+            return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
+
+        # Validate target date is within booking window
+        from datetime import timedelta as td
+        max_advance = int(advanceday) + 1
+        if target_date > today + td(days=max_advance):
+            message = f"目标日期超出预约范围：最多提前 {max_advance} 天预约（至 {(today + td(days=max_advance)).isoformat()}）。"
+            if is_json:
+                return jsonify({"ok": False, "message": message}), 400
+            flash(message, "danger")
             return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
 
         open_day = compute_booking_open_day(target_day, int(advanceday))

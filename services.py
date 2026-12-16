@@ -417,9 +417,20 @@ def describe_booking_outcome(result: Dict[str, Any]) -> Dict[str, str]:
             return {"code": "NOT_SUBMITTED_VERIFICATION", "message": "未发出预约请求：提交前缺少可用验证码"}
         return {"code": "NOT_SUBMITTED", "message": "未发出预约请求：" + message}
     if "数量超过限制" in message or "配额" in message:
-        return {"code": "QUOTA_REJECTED", "message": message}
+        return {
+            "code": "QUOTA_REJECTED",
+            "message": f"{message} 建议：在'我的任务'页面取消不需要的任务后重试。"
+        }
     if "已被预" in message or "同时段" in message or _safe_int(counters.get("occupied")) > 0:
-        return {"code": "BOOKING_REJECTED", "message": message}
+        return {
+            "code": "BOOKING_REJECTED",
+            "message": f"{message} 建议：1) 尝试其他时段；2) 创建候选任务覆盖多个场地。"
+        }
+    if "登录" in message or "认证" in message or _safe_int(counters.get("login_expired")) > 0:
+        return {
+            "code": "AUTH_EXPIRED",
+            "message": f"{message} 建议：在任务创建时启用'强制重登'选项，或检查学校账号状态。"
+        }
     return {"code": "UNCONFIRMED_RESPONSE", "message": message}
 
 
@@ -4846,7 +4857,12 @@ class LegacyBookingBridge:
         msg = self._result_message(result) or "无返回消息"
 
         if self._submission_needs_confirmation(result):
-            return "AWAITING_ORDER", "提交后未收到完整回执，已停止提交，等待同步本人订单确认"
+            # Provide actionable guidance for timeout scenarios
+            delay_minutes = 2  # Matches default ORDER_SYNC_DELAY_SECONDS=120
+            return "AWAITING_ORDER", (
+                f"提交后未收到完整回执，系统将在约 {delay_minutes} 分钟后自动核对本人订单。"
+                "请稍后查看'我的场次'确认结果，勿直接视为失败。"
+            )
         if self._is_success_result(result):
             return "SUCCESS", msg
 
@@ -7478,7 +7494,9 @@ class BackgroundJobManager:
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         now = datetime.now(tz)
         if (row or {}).get("status_raw") == "AWAITING_ORDER":
-            return now + timedelta(seconds=10)
+            # Use configurable delay to allow upstream order creation latency
+            delay_seconds = max(10, int(_cfg(self.config, "ORDER_SYNC_DELAY_SECONDS", 120)))
+            return now + timedelta(seconds=delay_seconds)
         booking_dt = _parse_dt((row or {}).get("booking_run_at")) or now
         if booking_dt.tzinfo is None:
             booking_dt = booking_dt.replace(tzinfo=tz)
@@ -7589,21 +7607,35 @@ class BackgroundJobManager:
             )
             late_before = now_local - timedelta(seconds=late_grace_seconds)
             # Recover read-only confirmations after restart, including delayed upstream orders.
+            # Use configurable retry strategy
+            max_retries = max(1, int(_cfg(self.config, "ORDER_SYNC_MAX_RETRIES", 5)))
+            retry_intervals_config = str(_cfg(self.config, "ORDER_SYNC_RETRY_INTERVALS", "120,180,300,480,600"))
+            try:
+                retry_intervals = [int(x.strip()) for x in retry_intervals_config.split(",") if x.strip()]
+                if not retry_intervals:
+                    retry_intervals = [120, 180, 300, 480, 600]
+            except (ValueError, AttributeError):
+                retry_intervals = [120, 180, 300, 480, 600]
+            
             for pending in db._fetchall(
                 """SELECT j.job_id, j.last_booking_at,
                           (SELECT COUNT(*) FROM booking_job_log l WHERE l.job_id=j.job_id
                            AND l.stage IN ('order_check', 'order_check_done')) AS checks
                    FROM booking_job j WHERE j.status='AWAITING_ORDER'""",
             ):
-                delays = (10, 60, 600)
                 checks = int(pending["checks"])
                 finished = _parse_dt(pending["last_booking_at"])
                 if not finished:
                     continue
                 job_id = int(pending["job_id"])
                 sync_id = self._order_sync_job_id(job_id)
-                if checks >= len(delays) or now_local >= finished + timedelta(minutes=30):
-                    message = "自动订单核对已结束，尚未确认匹配订单；请核对官方订单，勿直接视为预约失败"
+                
+                # Give up after max_retries or 30 minutes absolute timeout
+                if checks >= max_retries or now_local >= finished + timedelta(minutes=30):
+                    message = (
+                        f"自动订单核对已结束（{checks}次尝试），尚未确认匹配订单。"
+                        "请在'我的场次'页面手动核对官方订单，勿直接视为预约失败。"
+                    )
                     if db._execute(
                         "UPDATE booking_job SET status='ORDER_UNCONFIRMED', last_message=%s, "
                         "updated_at=CURRENT_TIMESTAMP WHERE job_id=%s AND status='AWAITING_ORDER'",
@@ -7611,8 +7643,12 @@ class BackgroundJobManager:
                     ):
                         db.add_job_log(job_id, "order_sync", "WARNING", message)
                     continue
+                
                 if self.scheduler.get_job(sync_id) is None:
-                    due = max(now_local, finished + timedelta(seconds=delays[checks]))
+                    # Use exponentially increasing intervals with configurable delays
+                    delay_index = min(checks, len(retry_intervals) - 1)
+                    delay_seconds = retry_intervals[delay_index]
+                    due = max(now_local, finished + timedelta(seconds=delay_seconds))
                     self.scheduler.add_job(self.run_order_sync_job, trigger="date", run_date=due.replace(tzinfo=tz),
                                            args=[job_id], id=sync_id, replace_existing=True)
             for row in db.list_pending_jobs_for_reschedule():
