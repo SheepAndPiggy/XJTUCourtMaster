@@ -59,6 +59,7 @@ from services import (
     compute_booking_open_day,
     compute_booking_run_datetime,
     compute_nearest_prepare_datetime,
+    finish_booking_creation,
     ensure_app_tables,
     get_distinct_days_for_venue,
     get_slot_matrix,
@@ -1991,8 +1992,6 @@ def create_app() -> Flask:
             "on",
         }
 
-        matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
-
         if trigger_fetch:
             result = request_slots_for_day(
                 db=g.db,
@@ -2004,9 +2003,7 @@ def create_app() -> Flask:
             )
             flash(result["message"], "success" if result["ok"] else "warning")
 
-            # 不管成功失败，都重新从数据库读一次矩阵
-            # 成功的话会显示新数据；失败的话仍显示数据库已有缓存
-            matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
+        matrix = get_slot_matrix(g.db, venue_id=venue_id, day=selected_day)
 
         # Read-only global history; recommendation failures must not block booking.
         recommendations = get_venue_recommendations(g.db, venue_id)
@@ -2097,7 +2094,14 @@ def create_app() -> Flask:
 
         is_json = request.is_json
         source = request.get_json(silent=True) if is_json else request.form
-        source = source or {}
+        if is_json and not isinstance(source, dict):
+            return jsonify(ok=False, message="请提交有效的预约信息。"), 400
+
+        def invalid(message: str):
+            if is_json:
+                return jsonify(ok=False, message=message), 400
+            flash(message, "danger")
+            return redirect(url_for("venue_detail", venue_id=venue_id))
 
         def _text(key: str) -> str:
             value = source.get(key)
@@ -2111,34 +2115,41 @@ def create_app() -> Flask:
         num_raw = _text("num")
         field_priority_raw = _text("field_priority")
         field_priority_only = bool(source.get("field_priority_only"))
-        field_ids = source.get("field_ids") or []
-        if isinstance(field_ids, str):
-            field_ids = [value.strip() for value in field_ids.split(",") if value.strip()]
-        elif not isinstance(field_ids, list):
-            field_ids = []
-        candidate_time_groups_raw = source.get("candidate_time_groups")
-        candidate_time_groups: List[Dict[str, Any]] = []
-        if isinstance(candidate_time_groups_raw, list):
-            for group in candidate_time_groups_raw:
-                if not isinstance(group, dict):
-                    continue
-                group_time = str(group.get("time_no") or "").strip()
-                group_ids = group.get("field_ids") or []
-                if isinstance(group_ids, str):
-                    group_ids = [
-                        value.strip()
-                        for value in group_ids.split(",")
-                        if value.strip()
-                    ]
-                elif not isinstance(group_ids, list):
-                    group_ids = []
-                group_ids = [str(value).strip() for value in group_ids if str(value).strip()]
-                if group_time and group_ids:
-                    candidate_time_groups.append(
-                        {"time_no": group_time, "field_ids": group_ids}
-                    )
+        def parse_ids(values):
+            if isinstance(values, str):
+                values = values.split(",") if values else []
+            if not isinstance(values, list) or any(
+                not isinstance(v, (str, int)) or not str(v).strip() for v in values
+            ):
+                return None
+            return [str(v).strip() for v in values]
+
+        field_ids = parse_ids(source.get("field_ids", []))
+        if field_ids is None or len(set(field_ids)) != len(field_ids):
+            return invalid("场次编号无效或重复，请重新选择。")
+        groups = source.get("candidate_time_groups", [])
+        if not isinstance(groups, list):
+            return invalid("候选时段格式错误。")
+        candidate_time_groups = []
+        grouped_ids = []
+        for group in groups:
+            if not isinstance(group, dict):
+                return invalid("候选时段格式错误。")
+            group_time = str(group.get("time_no") or "").strip()
+            group_ids = parse_ids(group.get("field_ids"))
+            if not normalize_time_no(group_time) or not group_ids:
+                return invalid("候选时段或场次编号无效。")
+            grouped_ids.extend(group_ids)
+            candidate_time_groups.append({"time_no": group_time, "field_ids": group_ids})
         if candidate_time_groups:
+            if len(set(grouped_ids)) != len(grouped_ids) or (field_ids and set(field_ids) != set(grouped_ids)):
+                return invalid("候选顺序与所选场次不一致，请重新选择。")
+            field_ids = field_ids or grouped_ids
             time_no = candidate_time_groups[0]["time_no"]
+            if field_ids[0] not in candidate_time_groups[0]["field_ids"]:
+                return invalid("第一候选场次与首选时段不匹配。")
+        elif field_id and field_ids and field_ids != [field_id]:
+            return invalid("锁定场地与所选场次不一致。")
         if not field_priority_raw and not is_json:
             selected_nums = []
             for value in request.form.getlist("selected_num"):
@@ -2165,55 +2176,21 @@ def create_app() -> Flask:
             code_name = None
             num_value = None
 
-        # Enhanced parameter validation (early rejection of invalid requests)
-        if not target_day or not time_no:
-            message = "target_day 和 time_no 不能为空。"
-            if is_json:
-                return jsonify({"ok": False, "message": message}), 400
-            flash(message, "danger")
-            return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
-
-        # Validate date format and range
+        if not normalize_time_no(time_no):
+            return invalid("时段无效，请按场次表选择起止时间。")
         try:
-            from datetime import datetime as dt_parser, timedelta as td
-            target_date = dt_parser.strptime(target_day, "%Y-%m-%d").date()
-            today = date.today()
-            if target_date < today:
-                message = f"目标日期不能早于今天（{today.isoformat()}）。"
-                if is_json:
-                    return jsonify({"ok": False, "message": message}), 400
-                flash(message, "danger")
-                return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
-        except (ValueError, TypeError):
-            message = f"日期格式错误：期望 YYYY-MM-DD 格式，实际收到 '{target_day}'。"
-            if is_json:
-                return jsonify({"ok": False, "message": message}), 400
-            flash(message, "danger")
-            return redirect(url_for("venue_detail", venue_id=venue_id))
-
-        # Validate time slot format
-        import re
-        if not re.match(r'^\d{1,2}:\d{2}-\d{1,2}:\d{2}$', str(time_no)):
-            message = f"时段格式错误：期望 HH:MM-HH:MM 格式，实际收到 '{time_no}'。"
-            if is_json:
-                return jsonify({"ok": False, "message": message}), 400
-            flash(message, "danger")
-            return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
-
+            target_date = date.fromisoformat(target_day)
+        except ValueError:
+            return invalid("目标日期格式应为 YYYY-MM-DD。")
+        today = datetime.now(ZoneInfo(app.config["TZ_NAME"])).date()
+        if target_date.isoformat() != target_day or target_date < today:
+            return invalid(f"请按 YYYY-MM-DD 格式选择 {today} 或以后的日期。")
         advanceday = venue.get("advanceday")
         if advanceday is None:
-            flash("该场馆 advanceday 为空，无法自动计算开放日。", "danger")
-            return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
-
-        # Validate target date is within booking window
-        from datetime import timedelta as td
-        max_advance = int(advanceday) + 1
-        if target_date > today + td(days=max_advance):
-            message = f"目标日期超出预约范围：最多提前 {max_advance} 天预约（至 {(today + td(days=max_advance)).isoformat()}）。"
-            if is_json:
-                return jsonify({"ok": False, "message": message}), 400
-            flash(message, "danger")
-            return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
+            return invalid("该场馆暂未设置提前开放天数。")
+        last_day = today + timedelta(days=int(advanceday) + 1)
+        if target_date > last_day:
+            return invalid(f"目标日期超出预约范围，最晚可选 {last_day}。")
 
         open_day = compute_booking_open_day(target_day, int(advanceday))
         prepare_at = compute_nearest_prepare_datetime(app.config["TZ_NAME"])
@@ -2237,7 +2214,7 @@ def create_app() -> Flask:
             "field_ids": field_ids,
             "candidate_time_groups": candidate_time_groups,
             "task_kind": str(source.get("task_kind") or (
-                "candidate" if len(field_ids) > 1 else "single"
+                "candidate" if candidate_time_groups or len(field_ids) > 1 else "single"
             )),
             "candidate_task_id": str(source.get("candidate_task_id") or ""),
             "force_relogin": force_relogin,
@@ -2248,16 +2225,38 @@ def create_app() -> Flask:
             payload["created_by_admin"] = session.get("impersonator_admin")
             payload["admin_created"] = True
 
-        duplicate_lock_name = g.db.booking_create_lock_name(
-            user_key=session["user_key"],
-            venue_id=venue_id,
-            target_day=target_day,
-            time_no=time_no,
-            selector=payload,
-        )
+        if payload["task_kind"] not in ("candidate", "single") or (
+            payload["task_kind"] == "single" and (candidate_time_groups or len(field_ids) > 1)
+        ):
+            return invalid("任务类型与候选场次不一致。")
+        candidate_field_ids = field_ids or ([field_id] if field_id else [])
+        try:
+            slot_prepare_result = request_slots_for_day(
+                db=g.db, venue_id=venue_id, day=target_day, user_key=session["user_key"],
+                retry_window_seconds=12, min_interval=2.0, max_interval=2.0,
+            )
+            rows = slot_prepare_result.pop("rows", [])
+            candidates = job_manager.bridge.creation_candidates(rows, payload)
+            candidate_summary = job_manager.bridge.summarize_booking_candidates(candidates)
+        except Exception:
+            current_app.logger.exception("创建任务时准备场次失败")
+            return invalid("场次校验暂时不可用，请稍后重试。")
+
+        if not candidates:
+            return invalid("没有找到可用场次，请刷新所选日期的场次后再试。")
+        requested = {
+            (group["time_no"], value)
+            for group in candidate_time_groups or [{"time_no": time_no, "field_ids": candidate_field_ids}]
+            for value in group["field_ids"]
+        }
+        if requested and (requested != {(f.time_no, f.field_id) for f in candidates}
+                          or len(candidates) != len(requested)):
+            return invalid("部分场次已不可用或时段不匹配，请刷新后重新选择。")
+
+        duplicate_lock_name = g.db.booking_create_lock_name(venue_id=venue_id, target_day=target_day)
         lock_acquired = g.db.acquire_named_lock(duplicate_lock_name, timeout_seconds=2)
         if not lock_acquired:
-            message = "相同预约任务正在创建中，请稍后刷新任务列表确认结果。"
+            message = "该场馆正在处理其他任务，请稍后重试。"
             if is_json:
                 return jsonify({"ok": False, "message": message}), 409
             flash(message, "warning")
@@ -2272,97 +2271,11 @@ def create_app() -> Flask:
                 selector=payload,
             )
             if duplicate:
-                flash(
-                    f"已存在相同的活跃预约任务 #{duplicate['id']}，本次没有重复创建。",
-                    "warning",
-                )
-                return redirect(url_for("task_detail", job_id=int(duplicate["id"])))
-
-            try:
-                slot_prepare_result = request_slots_for_day(
-                    db=g.db,
-                    venue_id=venue_id,
-                    day=target_day,
-                    user_key=session["user_key"],
-                    force_refresh=False,
-                    strict_network=False,
-                    retry_window_seconds=12,
-                    min_interval=2.0,
-                    max_interval=2.0,
-                )
-            except Exception as exc:
-                current_app.logger.exception("创建任务时准备场次失败")
-                slot_prepare_result = {
-                    "ok": False,
-                    "count": 0,
-                    "message": "创建任务时准备场次失败，请查看服务端日志。",
-                }
-
-            try:
-                if hasattr(job_manager.bridge, "summarize_cached_booking_candidates"):
-                    candidate_summary = job_manager.bridge.summarize_cached_booking_candidates(payload)
-                else:
-                    candidate_summary = {
-                        "ok": False,
-                        "count": 0,
-                        "message": "当前 bridge 不支持数据库候选场次校验",
-                    }
-            except Exception as exc:
-                current_app.logger.exception("创建任务时校验数据库候选场次失败")
-                candidate_summary = {
-                    "ok": False,
-                    "count": 0,
-                    "message": "校验数据库候选场次失败，请查看服务端日志。",
-                }
-
-            if not candidate_summary.get("ok"):
-                message = (
-                    "创建任务失败：没有在数据库中找到该目标日期、场馆和时段的候选场次。"
-                    "抢场阶段不会再联网拉取场次，请先在 08:40–21:40 点击“获取当前日期”或稍后重新创建任务。"
-                    f"本次场次准备结果：{slot_prepare_result.get('message')}"
-                )
+                message = f"已存在相同的活跃预约任务 #{duplicate['id']}，本次没有重复创建。"
                 if is_json:
-                    return jsonify({"ok": False, "message": message}), 400
-                flash(message, "danger")
-                return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
-
-            candidate_field_ids = field_ids or ([field_id] if field_id else [])
-            if candidate_time_groups:
-                field_rows = g.db.list_field_rows_for_venue_day(venue_id, target_day)
-                rows_by_field_id: Dict[str, List[Dict[str, Any]]] = {}
-                for row in field_rows:
-                    rows_by_field_id.setdefault(str(row.get("field_id") or ""), []).append(row)
-                invalid_field_ids: List[str] = []
-                for group in candidate_time_groups:
-                    group_time = str(group["time_no"])
-                    for value in group["field_ids"]:
-                        if not any(
-                            str(row.get("time_no") or "") == group_time
-                            for row in rows_by_field_id.get(str(value), [])
-                        ):
-                            invalid_field_ids.append(str(value))
-                if invalid_field_ids:
-                    message = "候选场次与所属时段不匹配。"
-                    if is_json:
-                        return jsonify({"ok": False, "message": message}), 400
-                    flash(message, "danger")
-                    return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
-            elif candidate_field_ids:
-                field_rows = g.db.list_field_rows_for_venue_day(venue_id, target_day)
-                row_by_field_id = {
-                    str(row.get("field_id") or ""): str(row.get("time_no") or "")
-                    for row in field_rows
-                }
-                invalid_field_ids = [
-                    str(value) for value in candidate_field_ids
-                    if row_by_field_id.get(str(value)) != str(time_no)
-                ]
-                if invalid_field_ids:
-                    message = "一个候选任务只能包含同一时段的候选场次。"
-                    if is_json:
-                        return jsonify({"ok": False, "message": message}), 400
-                    flash(message, "danger")
-                    return redirect(url_for("venue_detail", venue_id=venue_id, day=target_day))
+                    return jsonify(ok=False, message=message, job_id=int(duplicate["id"])), 409
+                flash(message, "warning")
+                return redirect(url_for("task_detail", job_id=int(duplicate["id"])))
 
             active_claims = g.db.list_active_booking_claims(venue_id, target_day)
             def active_task_identity(claim: Dict[str, Any]) -> str:
@@ -2501,50 +2414,41 @@ def create_app() -> Flask:
                 payload=payload,
                 prepare_run_at=prepare_at,
                 booking_run_at=booking_at,
+                candidates=candidates,
                 note=note,
             )
-            g.db.add_job_log(
-                booking_job_id,
-                "create",
-                "INFO",
-                "创建任务时已完成场次准备校验，抢场阶段仅使用数据库缓存",
-                {
-                    "slot_prepare_result": slot_prepare_result,
-                    "candidate_summary": candidate_summary,
-                    "network_slot_refresh_during_booking": False,
-                    "parallel_submitters": parallel_submitters,
-                },
-            )
-            job_manager.schedule_booking_pair(booking_job_id)
-            c_remain = candidate_summary.get("total_remain")
-            c_avail = candidate_summary.get("available_count")
-            c_count = candidate_summary.get("count") or 0
-            remain_hint = ""
-            if c_count:
-                remain_hint = (
-                    f" 该时段缓存共 {c_count} 个候选场次"
-                    f"，余量合计 {c_remain}，有余量场次 {c_avail}/{c_count}。"
-                )
-            message = "任务已创建：场次信息已在创建任务时确认，抢场阶段只使用数据库缓存并直接执行验证码池和提交预约。" + remain_hint
-            if is_json:
-                return jsonify(
-                    {
-                        "ok": True,
-                        "job_id": booking_job_id,
-                        "user_key": session["user_key"],
-                        "time_no": time_no,
-                        "field_ids": candidate_field_ids,
-                        "candidate_task_id": str(payload.get("candidate_task_id") or ""),
-                        "task_type": str(payload.get("task_kind") or (
-                            "candidate" if len(candidate_field_ids) > 1 else "single"
-                        )),
-                        "message": message,
-                    }
-                )
-            flash(message, "success")
-            return redirect(url_for("tasks"))
         finally:
             g.db.release_named_lock(duplicate_lock_name)
+
+        finish_booking_creation(g.db, job_manager, booking_job_id, slot_prepare_result,
+                                candidate_summary, parallel_submitters)
+        c_remain = candidate_summary.get("total_remain")
+        c_avail = candidate_summary.get("available_count")
+        c_count = candidate_summary.get("count") or 0
+        remain_hint = ""
+        if c_count:
+            remain_hint = (
+                f" 本次选择共 {c_count} 个候选场次"
+                f"，余量合计 {c_remain}，有余量场次 {c_avail}/{c_count}。"
+            )
+        message = "任务已创建，请在“我的任务”查看执行结果。" + remain_hint
+        if is_json:
+            return jsonify(
+                {
+                    "ok": True,
+                    "job_id": booking_job_id,
+                    "user_key": session["user_key"],
+                    "time_no": time_no,
+                    "field_ids": candidate_field_ids,
+                    "candidate_task_id": str(payload.get("candidate_task_id") or ""),
+                    "task_type": str(payload.get("task_kind") or (
+                        "candidate" if len(candidate_field_ids) > 1 else "single"
+                    )),
+                    "message": message,
+                }
+            )
+        flash(message, "success")
+        return redirect(url_for("tasks"))
 
     @app.get("/tasks")
     @login_required

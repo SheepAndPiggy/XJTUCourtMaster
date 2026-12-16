@@ -2103,12 +2103,11 @@ class Database:
         rows = self._fetchall(sql, tuple(params))
         results: List[Dict[str, Any]] = []
         for row in rows:
-            raw_ids: Any = []
             try:
                 payload = json.loads(row.get("payload_json") or "{}")
                 raw_ids = payload.get("field_ids") or []
             except Exception:
-                raw_ids = []
+                payload, raw_ids = {}, []
             if isinstance(raw_ids, str):
                 raw_ids = [item.strip() for item in raw_ids.split(",") if item.strip()]
             elif not isinstance(raw_ids, list):
@@ -2176,31 +2175,9 @@ class Database:
         return f"xjtu_booking_app_ready:{digest}"
 
     @staticmethod
-    def booking_create_lock_name(
-        *,
-        user_key: str,
-        venue_id: int,
-        target_day: str | date,
-        time_no: str,
-        selector: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        selector = selector or {}
-        raw = json.dumps(
-            {
-                "user_key": str(user_key or "").strip(),
-                "venue_id": int(venue_id),
-                "target_day": _parse_date(target_day).isoformat(),
-                "time_no": str(time_no or "").strip(),
-                "field_id": str(selector.get("field_id") or "").strip(),
-                "display_name": str(selector.get("display_name") or "").strip(),
-                "code_name": str(selector.get("code_name") or "").strip(),
-                "num": "" if selector.get("num") is None else str(selector.get("num")).strip(),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
-        return f"xjtu_booking_create:{digest}"
+    def booking_create_lock_name(*, venue_id: int, target_day: str | date) -> str:
+        # 同日配额跨时段，候选优先级跨用户。仅在查冲突和写入期间持锁。
+        return f"xjtu_booking_create:{int(venue_id)}:{_parse_date(target_day).isoformat()}"
 
     def acquire_named_lock(self, name: str, timeout_seconds: int = 2) -> bool:
         row = self._fetchone("SELECT GET_LOCK(%s, %s) AS locked", (name, int(timeout_seconds)))
@@ -2368,17 +2345,19 @@ class Database:
         prepare_run_at: str,
         booking_run_at: str,
         note: str = "",
+        candidates: Optional[Sequence[Field]] = None,
     ) -> int:
-        # Freeze ordered submission IDs at creation; mutable availability stays diagnostic.
+        # Web 和助手传入同一批已校验的场次，兼容直接调用数据库接口的旧代码。
         payload = dict(payload)
-        rows = self.list_field_rows_for_venue_day(venue_id, target_day)
-        raw_rows = [FieldStore._to_dict(row.get("raw_json")) for row in rows]
-        bridge = LegacyBookingBridge(Path(__file__).parent)
-        candidates = bridge._select_target_fields_from_rows(raw_rows, payload)
+        if candidates is None:
+            rows = self.list_field_rows_for_venue_day(venue_id, target_day)
+            candidates = LegacyBookingBridge(Path(__file__).parent).creation_candidates(rows, payload)
+        if not candidates:
+            raise ValueError("没有可保存的候选场次")
         payload["_creation_snapshot"] = {
             "captured_at": datetime.now().isoformat(timespec="seconds"),
             "candidates": [
-                {"field_id": field.field_id, "stock_id": bridge._field_stock_id(field),
+                {"field_id": field.field_id, "stock_id": LegacyBookingBridge._field_stock_id(field),
                  "display_name": field.display_name, "code_name": field.code_name,
                  "num": field.num, "time_no": field.time_no,
                  "target_day": str(field.day), "remain": field.remain,
@@ -5852,15 +5831,23 @@ class LegacyBookingBridge:
         candidates = self._load_target_fields_from_db(rt, payload)
         return candidates[0] if candidates else None
 
-    def summarize_cached_booking_candidates(
-        self, payload: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        payload = dict(payload or {})
-        with self.runtime() as rt:
-            candidates = self._load_target_fields_from_db(rt, payload)
+    def creation_candidates(
+        self, rows: Sequence[Dict[str, Any]], payload: Dict[str, Any]
+    ) -> List[Field]:
+        # 矩阵已传入具体场次时，只解析对应的 JSON，保留用户指定的全局顺序。
+        ids = set(self._parse_field_ids(payload))
+        raw_rows = [
+            FieldStore._to_dict(row.get("raw_json")) for row in rows
+            if not ids or "field_id" not in row or str(row["field_id"]) in ids
+        ]
+        candidates = self._select_target_fields_from_rows(raw_rows, payload)
+        return [
+            f for f in candidates if f.field_id and self._field_stock_id(f)
+            and f.service_id == int(payload["court_id"])
+        ]
 
+    def summarize_booking_candidates(self, candidates: Sequence[Field]) -> Dict[str, Any]:
         preview = []
-        remain_snapshot: List[int] = []
         for field in candidates[:8]:
             preview.append(
                 {
@@ -5876,12 +5863,11 @@ class LegacyBookingBridge:
                     "stock_status": (field.stock.status if field.stock else None),
                 }
             )
-            r = field.remain
-            if r is not None:
-                remain_snapshot.append(int(r))
 
-        total_remain = sum(remain_snapshot)
-        available_count = sum(1 for r in remain_snapshot if r > 0)
+        # 预览只展示前八项，同一库存池的余量只累计一次。
+        remaining_by_stock = {self._field_stock_id(f): int(f.remain or 0) for f in candidates}
+        total_remain = sum(remaining_by_stock.values())
+        available_count = sum(1 for f in candidates if (f.remain or 0) > 0)
         message = (
             f"数据库缓存中找到 {len(candidates)} 个候选场次"
             f"（共余量 {total_remain}，有余量场次 {available_count}/{len(candidates)}）"
@@ -8100,6 +8086,22 @@ class BackgroundJobManager:
                 except Exception:
                     pass
             db.close()
+
+
+def finish_booking_creation(db, manager, job_id, slot_result, summary, parallel_submitters):
+    """任务已提交到数据库。日志或即时调度失败时，保留任务供主调度器扫描。"""
+    try:
+        db.add_job_log(
+            job_id, "create", "INFO", "已校验候选场次，执行时使用创建快照",
+            {"slot_prepare_result": slot_result, "candidate_summary": summary,
+             "network_slot_refresh_during_booking": False, "parallel_submitters": parallel_submitters},
+        )
+    except Exception:
+        logger.exception(f"任务已保存，创建日志写入失败 job_id={job_id}")
+    try:
+        manager.schedule_booking_pair(job_id)
+    except Exception:
+        logger.exception(f"任务已保存，等待主调度器扫描接管 job_id={job_id}")
 
 
 def request_slots_for_day(*args, **kwargs) -> Dict[str, Any]:

@@ -9,6 +9,7 @@ from services import (
     compute_booking_open_day,
     compute_booking_run_datetime,
     compute_nearest_prepare_datetime,
+    finish_booking_creation,
     get_slot_matrix,
     load_site_stats,
     request_slots_for_day,
@@ -155,13 +156,21 @@ def _create_booking_job_for_user(
         payload["created_by_admin"] = created_by_admin
         payload["admin_created"] = True
 
-    duplicate_lock_name = ctx.db.booking_create_lock_name(
-        user_key=user_key,
-        venue_id=int(venue_id),
-        target_day=target_day,
-        time_no=time_no,
-        selector=payload,
-    )
+    try:
+        slot_prepare_result = request_slots_for_day(
+            db=ctx.db, bridge=ctx.job_manager.bridge, user_key=user_key,
+            venue_id=int(venue_id), target_day=target_day, force_relogin=bool(force_relogin),
+            retry_window_seconds=12, min_interval=2.0, max_interval=2.0,
+        )
+        rows = slot_prepare_result.pop("rows", [])
+        candidates = ctx.job_manager.bridge.creation_candidates(rows, payload)
+        candidate_summary = ctx.job_manager.bridge.summarize_booking_candidates(candidates)
+    except Exception as exc:
+        raise AIToolError("场次校验暂时不可用，请稍后重试。") from exc
+    if not candidates:
+        raise AIToolError("没有找到可用场次，请刷新所选日期的场次后再试。")
+
+    duplicate_lock_name = ctx.db.booking_create_lock_name(venue_id=venue_id, target_day=target_day)
     lock_acquired = ctx.db.acquire_named_lock(duplicate_lock_name, timeout_seconds=2)
     if not lock_acquired:
         raise AIToolError("相同预约任务正在创建中，请稍后刷新任务列表确认结果。")
@@ -182,57 +191,13 @@ def _create_booking_job_for_user(
                 "message": f"已存在相同的活跃预约任务 #{duplicate['id']}，本次没有重复创建。",
             }
 
-        try:
-            slot_prepare_result = request_slots_for_day(
-                db=ctx.db,
-                bridge=ctx.job_manager.bridge,
-                user_key=user_key,
-                venue_id=int(venue_id),
-                target_day=target_day,
-                force_relogin=bool(force_relogin),
-                force_refresh=False,
-                strict_network=False,
-                retry_window_seconds=12,
-                min_interval=2.0,
-                max_interval=2.0,
-            )
-        except Exception as exc:
-            slot_prepare_result = {
-                "ok": False,
-                "count": 0,
-                "message": f"创建任务时准备场次失败：{exc}",
-            }
-
-        try:
-            candidate_summary = ctx.job_manager.bridge.summarize_cached_booking_candidates(
-                payload
-            )
-        except Exception as exc:
-            candidate_summary = {
-                "ok": False,
-                "count": 0,
-                "message": f"校验数据库候选场次失败：{exc}",
-            }
-
-        if not candidate_summary.get("ok"):
-            # 明确区分两条失败路径，避免 AI 被误导：
-            # 1) 网络准备场次失败（slot_prepare_result 非致命，但候选校验仍可能通过）
-            # 2) 数据库候选场次确实缺失（候选校验失败，创建被阻断）
-            candidate_msg = str(candidate_summary.get("message") or "")
-            prepare_msg = str(slot_prepare_result.get("message") or "")
-            if slot_prepare_result.get("ok") is False:
-                hint = (
-                    f"网络准备场次失败（{prepare_msg}），且数据库候选场次校验失败（{candidate_msg}）。"
-                    "请先到场馆场次矩阵点击“获取当前日期”刷新并确认该时段有缓存场次后，再创建任务。"
-                )
-            else:
-                hint = (
-                    "数据库候选场次校验失败（"
-                    + candidate_msg
-                    + "）。该目标日期/场馆/时段在缓存中无可订场次，"
-                    "抢场阶段不会联网拉取，请先刷新场次缓存或调整参数。"
-                )
-            raise AIToolError(hint)
+        claims = [c for c in ctx.db.list_active_booking_claims(int(venue_id), target_day)
+                  if c["user_key"] == user_key]
+        if any(c["time_no"] == time_no for c in claims):
+            raise AIToolError("该时段已有预约任务。")
+        daily_limit = int(venue.get("advancenum") or 0)
+        if daily_limit > 0 and len({c["job_id"] for c in claims}) >= daily_limit:
+            raise AIToolError("该场馆当日任务数量已达上限。")
 
         booking_job_id = ctx.db.create_booking_job(
             user_key=user_key,
@@ -245,23 +210,21 @@ def _create_booking_job_for_user(
             payload=payload,
             prepare_run_at=prepare_at,
             booking_run_at=booking_at,
+            candidates=candidates,
             note=note,
         )
-        ctx.db.add_job_log(
-            booking_job_id,
-            "create",
-            "INFO",
-            "创建任务时已完成场次准备校验，抢场阶段仅使用数据库缓存",
-            {
-                "slot_prepare_result": slot_prepare_result,
-                "candidate_summary": candidate_summary,
-                "network_slot_refresh_during_booking": False,
-                "parallel_submitters": parallel_submitters,
-            },
-        )
-        ctx.job_manager.schedule_booking_pair(booking_job_id)
     finally:
         ctx.db.release_named_lock(duplicate_lock_name)
+
+    finish_booking_creation(ctx.db, ctx.job_manager, booking_job_id, slot_prepare_result,
+                            candidate_summary, parallel_submitters)
+    try:
+        profile = ctx.job_manager.bridge.analyze_booking_strategy(
+            venue_id=int(venue_id), target_day=target_day, time_no=time_no,
+        )
+    except Exception:
+        # 附加分析失败不能把已保存的任务报告成创建失败。
+        profile = None
 
     return {
         "ok": True,
@@ -280,12 +243,8 @@ def _create_booking_job_for_user(
         "parallel_submitters": parallel_submitters,
         "slot_prepare_result": slot_prepare_result,
         "candidate_summary": candidate_summary,
-        "strategy_profile": ctx.job_manager.bridge.analyze_booking_strategy(
-            venue_id=int(venue_id),
-            target_day=target_day,
-            time_no=time_no,
-        ),
-        "message": "预约任务已创建并加入调度。该任务可以提前布置，系统会在 open_day 自动执行，不需要等开放日当天再创建。",
+        "strategy_profile": profile,
+        "message": "预约任务已保存，请在“我的任务”核对执行状态。该任务可以提前布置，系统会在 open_day 自动执行，不需要等开放日当天再创建。",
     }
 
 
