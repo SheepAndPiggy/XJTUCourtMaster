@@ -108,17 +108,22 @@ def test_partial_lane_creation_failure_closes_completed_clones_without_base():
 
 
 def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
-             reauthenticate=None, probe_valid=False):
+             reauthenticate=None, probe_valid=False, fixed=False):
     from contextlib import nullcontext
     from pathlib import Path
     from datetime import timezone
     from unittest.mock import Mock, patch
     from services import LegacyBookingBridge
     from test_booking_candidates import DAY, TIME_NO, FakeRuntime
+    import time
+    started = time.monotonic()
     class Clock(datetime):
         @classmethod
         def now(cls, zone=None):
-            return clock[0].astimezone(zone) if zone else clock[0].replace(tzinfo=None)
+            now = clock[0]
+            if fixed:
+                now += timedelta(seconds=time.monotonic()-started)
+            return now.astimezone(zone) if zone else now.replace(tzinfo=None)
     base = UserSession()
     # Login diagnostics are an external boundary; never contact a school API.
     base.probe_booking_app_login = lambda: probe_valid
@@ -150,7 +155,7 @@ def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
             database.return_value.get_booking_slot_profile_stat.return_value = None
             result = bridge.book_payload({'user_key':'u', 'court_id':42,
                 'target_day':str(DAY), 'time_no':TIME_NO, 'advance_day':1,
-                'field_ids':['12'], 'parallel_submitters':parallel}, immediate=True)
+                'field_ids':['12'], 'field_id':'12' if fixed else None, 'parallel_submitters':parallel}, immediate=True)
         return result
     finally:
         base.close()
@@ -431,3 +436,92 @@ def test_failed_order_association_never_counts_as_verified_check():
     manager.run_order_sync_job(42)
     assert not any(call.args[1] == "order_check_done" for call in db.add_job_log.call_args_list)
     manager.bridge.book_payload.assert_not_called()
+
+
+def fixed_field_loop(pay, lanes=3):
+    return run_loop(pay=pay, parallel=lanes, fixed=True,
+                    clock=[datetime(2026, 12, 9, 8, 39, 50, tzinfo=ZoneInfo("Asia/Shanghai"))])
+
+
+@pytest.mark.parametrize("first,expected", [
+    ("预定成功", "SUCCESS"), ("已被预订", "FINISHED"), ("无效回执", "AWAITING_ORDER"),
+])
+def test_fixed_field_stops_pending_sends(first, expected):
+    from app.data.data import BookingResult
+    calls = []
+    def pay(*args, **kwargs):
+        calls.append(args)
+        return BookingResult.from_dict({"result": "1" if expected=="SUCCESS" else "0", "message":first})
+    result = fixed_field_loop(pay)
+    assert result["status"] == expected
+    assert len(calls)==1
+    assert str(calls[0][2])=="12"
+    assert -60 <= result["submission_trace"][0]["dispatch_ms"] < 0
+
+
+@pytest.mark.parametrize("retry", ["early","connect"])
+def test_fixed_field_retries_while_another_lane_is_still_waiting(retry):
+    from threading import Event, current_thread
+    from requests.exceptions import ConnectTimeout
+    from app.data.data import BookingResult
+    won = Event()
+    calls = []
+    def pay(*args, **kwargs):
+        lane = current_thread().name.rsplit("-",1)[-1]
+        calls.append((lane, str(args[2]), args[3]))
+        if lane=="1":
+            won.wait(1.5)
+            return BookingResult.from_dict({"result":"0","message":"已被预订"})
+        if len([x for x in calls if x[0]==lane])==1:
+            if retry=="connect":
+                raise ConnectTimeout()
+            return BookingResult.from_dict({"result":"0","message":"未到可预约时间"})
+        won.set()
+        return BookingResult.from_dict({"result":"1","message":"预定成功"})
+    result=fixed_field_loop(pay,lanes=2)
+    assert result["status"]=="SUCCESS"
+    assert [c[0] for c in calls]==["1","2","2"]
+    assert {c[1:] for c in calls}=={("12",12)}
+    trace=result["submission_trace"]
+    assert trace[1]["dispatch_ms"]>=0
+    assert trace[2]["dispatch_ms"]>=200 and trace[2]["round"]==2
+    assert trace[2]["dispatch_ms"]<trace[0]["dispatch_ms"]+trace[0]["duration_ms"]
+
+
+def test_fixed_field_late_success_beats_occupied_and_no_more_dispatch():
+    from threading import Event, current_thread
+    from app.data.data import BookingResult
+    occupied=Event()
+    def pay(*args, **kwargs):
+        if current_thread().name.endswith("-1"):
+            occupied.wait(1)
+            return BookingResult.from_dict({"result":"1","message":"预订成功"})
+        occupied.set()
+        return BookingResult.from_dict({"result":"0","message":"已被预定"})
+    result=fixed_field_loop(pay)
+    assert result["status"]=="SUCCESS" and result["attempts"]==2
+
+
+def test_three_inflight_sends_span_open_without_exceeding_requested_lanes():
+    from threading import Barrier
+    from app.data.data import BookingResult
+    started=Barrier(3,timeout=2)
+    def pay(*args, **kwargs):
+        started.wait()
+        return BookingResult.from_dict({"result":"0","message":"已被预定"})
+    result=fixed_field_loop(pay)
+    assert result["status"]=="FINISHED"
+    trace=result["submission_trace"]
+    assert len(trace)==3
+    assert -60<=trace[0]["dispatch_ms"]<0
+    assert 0<=trace[1]["dispatch_ms"] and 100<=trace[2]["dispatch_ms"]
+
+
+def test_rolling_retries_obey_deadline_even_with_clock_jump():
+    from app.data.data import BookingResult
+    clock=[datetime(2026,12,9,8,39,50,tzinfo=ZoneInfo("Asia/Shanghai"))]
+    def pay(*args, **kwargs):
+        clock[0]+=timedelta(seconds=11)
+        return BookingResult.from_dict({"result":"0","message":"未到可预定时间"})
+    result=run_loop(pay=pay,clock=clock,fixed=True,parallel=3)
+    assert result["attempts"]==1 and result["status"]=="FAILED"

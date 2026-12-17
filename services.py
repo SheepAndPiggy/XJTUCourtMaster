@@ -81,7 +81,9 @@ from app.service.crawler import (  # noqa: F401
     UserSessionManager,  # type: ignore  # noqa: E402
 )
 
-from app.service.booking_runtime import BookingLaneSessions, LIVE_POLICY, ORDER_CHECK_SECONDS
+from app.service.booking_runtime import (
+    BookingLaneSessions, FIXED_FIELD_POLICY, LIVE_POLICY, ORDER_CHECK_SECONDS, lane_offset_ms,
+)
 
 logger = logger_set_up(__name__)
 
@@ -5583,6 +5585,9 @@ class LegacyBookingBridge:
         parallel_submitters = _safe_int(payload.get("parallel_submitters"), 1) or 1
         parallel_submitters = min(max(1, parallel_submitters), max_parallel_submitters)
 
+        rolling = specified_field and parallel_submitters > 1
+        policy = FIXED_FIELD_POLICY if rolling else LIVE_POLICY
+
         # 缓存配额可能过期，进行中任务也不等于已下单；由上游明确响应决定终态。
 
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
@@ -5605,7 +5610,7 @@ class LegacyBookingBridge:
         else:
             open_dt = datetime.combine(open_day, time(8, 40, 0), tzinfo=tz)
             start_dt = open_dt - timedelta(seconds=loop_lead_seconds)
-        end_dt = open_dt + timedelta(milliseconds=LIVE_POLICY.window_ms)
+        end_dt = open_dt + timedelta(milliseconds=policy.window_ms)
         # Wall time determines the scheduled opening. A backward clock step must not
         # extend the submission window indefinitely.
         deadline = pytime.monotonic() + max(0, (end_dt - now_local).total_seconds())
@@ -5705,7 +5710,7 @@ class LegacyBookingBridge:
                 # 等待所有通道返回后，从最后一个发出的通道起算间隔。
                 batch = submission_trace[attempts_before_batch:]
                 latest = max(batch, key=lambda entry: entry["dispatch_ms"], default=None)
-                wait_ms = LIVE_POLICY.retry_delay(elapsed, rounds, random.uniform,
+                wait_ms = policy.retry_delay(elapsed, rounds, random.uniform,
                                                  last_dispatch_ms=latest["dispatch_ms"] if latest else None)
                 if latest and now_dt < end_dt:
                     latest["retry_wait_ms"] = round(wait_ms, 1)
@@ -5786,7 +5791,7 @@ class LegacyBookingBridge:
             )
             # Preserve the early preparation schedule; limit only the POST lead.
             send_lead = min(local_open_bias_seconds + effective_submit_lead_seconds,
-                            LIVE_POLICY.lead_ms / 1000)
+                            policy.lead_ms / 1000)
             submit_start_dt = nominal_open_dt - timedelta(seconds=send_lead)
             captcha_prefill_dt = early_send_reference - timedelta(
                 seconds=captcha_prefill_lead_seconds
@@ -6392,7 +6397,7 @@ class LegacyBookingBridge:
                     lane_results: List[Dict[str, Any]] = []
                     lane_results_lock = threading.Lock()
     
-                    def _submit_lane(lane_id: int) -> None:
+                    def _submit_once(lane_id: int, lane_round: int):
                         nonlocal attempt
                         if submit_stop_event.is_set() or coordinator_stop.is_set():
                             return
@@ -6418,14 +6423,17 @@ class LegacyBookingBridge:
                         delta_ms = (submit_now_dt - nominal_open_dt).total_seconds() * 1000
                         if (submit_stop_event.is_set() or coordinator_stop.is_set()
                                 or submit_now_dt < submit_start_dt or pytime.monotonic() >= deadline
-                                or not LIVE_POLICY.can_send(delta_ms)):
+                                or not policy.can_send(delta_ms)):
                             rt.manager.release_captcha_bundle(user_key, bundle)
                             return
                         with attempt_lock:
+                            if submit_stop_event.is_set() or coordinator_stop.is_set():
+                                rt.manager.release_captcha_bundle(user_key, bundle)
+                                return
                             attempt += 1
                             lane_attempt = attempt
                         started = pytime.perf_counter()
-                        pay_timeout = (LIVE_POLICY.connect_ms / 1000, LIVE_POLICY.read_ms / 1000)
+                        pay_timeout = (policy.connect_ms / 1000, policy.read_ms / 1000)
                         try:
                             raw = rt.manager.pay_field(
                                 user_key,
@@ -6451,32 +6459,64 @@ class LegacyBookingBridge:
                                 and not self._is_network_error_result(lane_result)):
                             lane_result = BookingResult.from_dict({"result": "0", "message": "__network_error__:UnknownReceipt"})
                         lane_message = self._result_message(lane_result)
-                        submission_trace.append({
-                            "attempt": lane_attempt, "lane": lane_id, "round": rounds + 1,
+                        terminal = self._is_terminal_result(lane_result)
+                        login = self._is_login_expired_result(lane_result)
+                        early = self._is_before_booking_window_result(lane_result)
+                        trace = {
+                            "attempt": lane_attempt, "lane": lane_id, "round": lane_round,
                             "dispatch_ms": round(delta_ms, 2),
                             "duration_ms": round((pytime.perf_counter() - started) * 1000, 2),
                             "response": self._booking_status_from_result(lane_result)[0]
-                            if self._is_terminal_result(lane_result) else
-                            ("early" if self._is_before_booking_window_result(lane_result) else
-                             "login" if self._is_login_expired_result(lane_result) else
-                             "connect" if lane_result else "not_sent"),
-                        })
-                        if (
-                            self._is_success_result(lane_result)
-                            or self._is_terminal_result(lane_result)
-                            or self._is_login_expired_result(lane_result)
-                        ):
-                            submit_stop_event.set()
-    
-                        with lane_results_lock:
-                            lane_results.append(
-                                {
-                                    "lane_id": lane_id,
-                                    "result": lane_result,
-                                    "message": lane_message,
-                                }
-                            )
-    
+                            if terminal else ("early" if early else "login" if login else
+                                              "connect" if lane_result else "not_sent"),
+                        }
+                        with attempt_lock:
+                            submission_trace.append(trace)
+                            if terminal or login:
+                                submit_stop_event.set()
+                        return lane_result, lane_message, trace
+
+                    def _submit_lane(lane_id: int) -> None:
+                        # One owner per session. Never wait on another lane's response
+                        # to launch this lane or to retry a definite pre-send failure.
+                        lane_round = rounds + 1
+                        due = submit_start_dt
+                        if rolling and not rounds:
+                            offset = lane_offset_ms(lane_id, send_lead * 1000)
+                            due = nominal_open_dt + timedelta(milliseconds=offset)
+                        while not (submit_stop_event.is_set() or coordinator_stop.is_set()):
+                            remaining = (due - _server_now()).total_seconds()
+                            if remaining > 0:
+                                if due >= end_dt or pytime.monotonic() >= deadline:
+                                    return
+                                if submit_stop_event.wait(min(remaining, 0.1)):
+                                    return
+                                continue
+                            item = _submit_once(lane_id, lane_round)
+                            if item is None:
+                                return
+                            reply, message, trace = item
+                            if not rolling or trace["response"] not in ("early", "connect"):
+                                with lane_results_lock:
+                                    lane_results.append({"lane_id": lane_id, "result": reply, "message": message})
+                                return
+                            # Wait until after the initial stagger before recycling a slot.
+                            now = _server_now()
+                            elapsed = (now - nominal_open_dt).total_seconds() * 1000
+                            wait = policy.retry_delay(elapsed, lane_round, random.uniform,
+                                                      last_dispatch_ms=trace["dispatch_ms"])
+                            due = max(now + timedelta(milliseconds=wait),
+                                      nominal_open_dt + timedelta(milliseconds=(parallel_submitters + lane_id - 2) * policy.retry_ms))
+                            trace["retry_wait_ms"] = round((due - now).total_seconds() * 1000, 2)
+                            if due >= end_dt or pytime.monotonic() >= deadline:
+                                with lane_results_lock:
+                                    lane_results.append({"lane_id": lane_id, "result": reply, "message": message})
+                                return
+                            with lane_results_lock:
+                                key = "before_open_rejected" if trace["response"] == "early" else "network_error"
+                                result_counters[key] = result_counters.get(key, 0) + 1
+                            lane_round += 1
+
                     if parallel_submitters <= 1:
                         _submit_lane(1)
                     else:
@@ -6523,7 +6563,8 @@ class LegacyBookingBridge:
                         pytime.sleep(0.05)
                         continue
 
-                    rounds += 1
+                    rounds = max((r["round"] for r in submission_trace[attempts_before_batch:]),
+                                 default=rounds + 1)
                     last_result = result
                     result_message = self._result_message(result)
     

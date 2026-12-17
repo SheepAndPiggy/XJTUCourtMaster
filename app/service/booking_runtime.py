@@ -38,6 +38,19 @@ class WindowPolicy:
 
 
 LIVE_POLICY = WindowPolicy()
+# Offset the first fixed-field send enough to absorb the ~24 ms wakeup slip
+# seen on Dec 17. Do not apply gateway Date offsets to the business clock.
+FIXED_FIELD_POLICY = WindowPolicy(lead_ms=60)
+
+
+def lane_offset_ms(lane, lead_ms):
+    """First request just ahead of open, second at open, then one retry interval apart."""
+    if lane == 1:
+        return -lead_ms
+    return (lane - 2) * FIXED_FIELD_POLICY.retry_ms
+
+
+
 # Seconds since submission finished, not intervals between checks.
 ORDER_CHECK_SECONDS = (3, 15, 60, 180, 600)
 
