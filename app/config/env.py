@@ -3,6 +3,8 @@ import secrets
 from pathlib import Path
 from typing import Any, Optional
 
+# Maximum simultaneous booking requests per task, across all retry rounds.
+MAX_BOOKING_LANES = 3
 DEFAULT_BASE_DIR = Path(__file__).resolve().parents[2]
 _ENV_FILE_VALUES: Optional[dict[str, str]] = None
 
@@ -143,7 +145,9 @@ def build_app_config(base_dir: str | Path | None = None) -> dict[str, Any]:
         "BOOKING_LOCAL_OPEN_BIAS_SECONDS": env_float(
             "BOOKING_LOCAL_OPEN_BIAS_SECONDS", 3.85
         ),
-        "BOOKING_MAX_PARALLEL_SUBMITTERS": env_int("BOOKING_MAX_PARALLEL_SUBMITTERS", 3),
+        "BOOKING_MAX_PARALLEL_SUBMITTERS": max(1, min(
+            MAX_BOOKING_LANES, env_int("BOOKING_MAX_PARALLEL_SUBMITTERS", MAX_BOOKING_LANES)
+        )),
         "BOOKING_TIME_SYNC_SAMPLES": env_int("BOOKING_TIME_SYNC_SAMPLES", 3),
         "BOOKING_APP_READY_LOCK_TIMEOUT": env_int("BOOKING_APP_READY_LOCK_TIMEOUT", 25),
         "BOOKING_STALE_SECONDS": env_int("BOOKING_STALE_SECONDS", 300),

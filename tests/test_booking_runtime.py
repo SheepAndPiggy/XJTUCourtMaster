@@ -108,7 +108,7 @@ def test_partial_lane_creation_failure_closes_completed_clones_without_base():
 
 
 def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
-             reauthenticate=None, probe_valid=False, fixed=False):
+             reauthenticate=None, probe_valid=False, fixed=False, limit=3):
     from contextlib import nullcontext
     from pathlib import Path
     from datetime import timezone
@@ -137,6 +137,7 @@ def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
     runtime.manager.pay_field.side_effect = pay
     bridge = LegacyBookingBridge(Path.cwd(), config={
         'BOOKING_IMMEDIATE_OPEN_DELAY_SECONDS': 10,
+        'BOOKING_MAX_PARALLEL_SUBMITTERS': limit,
         'BOOKING_LOCAL_OPEN_BIAS_SECONDS': bias, 'BOOKING_EARLY_SUBMIT_SECONDS': 0,
         'CAPTCHA_REALTIME_REFILL_ENABLED': False})
     bridge.runtime = lambda: nullcontext(runtime)
@@ -525,3 +526,33 @@ def test_rolling_retries_obey_deadline_even_with_clock_jump():
         return BookingResult.from_dict({"result":"0","message":"未到可预定时间"})
     result=run_loop(pay=pay,clock=clock,fixed=True,parallel=3)
     assert result["attempts"]==1 and result["status"]=="FAILED"
+
+
+@pytest.mark.parametrize("requested,limit,expected", [
+    (6, 6, 3), (3, 2, 2), (3, 1, 1), (1, 6, 1), (3, 0, 1),
+])
+def test_task_concurrency_respects_hard_config_and_user_limits(requested, limit, expected):
+    from threading import Barrier
+    from app.data.data import BookingResult
+
+    # Hold every permitted lane in flight until all of them reach the transport.
+    gate = Barrier(expected, timeout=2)
+    created = []
+    sessions = []
+
+    def factory(state):
+        session = UserSession.from_state(state)
+        created.append(session)
+        return session
+
+    def pay(*args, **kwargs):
+        sessions.append(kwargs["session_override"])
+        gate.wait()
+        return BookingResult.from_dict({"result": "0", "message": "已被预定"})
+
+    result = run_loop(pay=pay, parallel=requested, limit=limit, fixed=True, session_factory=factory,
+                      clock=[datetime(2026, 12, 9, 8, 39, 50, tzinfo=ZoneInfo("Asia/Shanghai"))])
+    assert result["status"] == "FINISHED"
+    assert len(created) == expected
+    assert result["attempts"] == len(sessions) == expected
+    assert len({id(session) for session in sessions}) == expected

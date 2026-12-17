@@ -71,6 +71,7 @@ def _bootstrap_legacy_app_package() -> Path:
 LEGACY_APP_DIR = _bootstrap_legacy_app_package()
 
 from app import logger_set_up  # type: ignore  # noqa: E402
+from app.config.env import MAX_BOOKING_LANES
 from app.config.sys_config import Urls  # type: ignore  # noqa: E402
 from app.data.data import BookingResult, Field, Venue  # type: ignore  # noqa: E402
 from app.data.db import FieldStore, VenueStore  # type: ignore  # noqa: E402
@@ -5579,11 +5580,10 @@ class LegacyBookingBridge:
         specified_field = self._has_specific_field_selector(payload)
         booking_job_id = _safe_int(payload.get("_booking_job_id"), 0) or None
         strategy_profile = self.analyze_booking_strategy_payload(payload)
-        max_parallel_submitters = max(
-            1, int(_cfg(self.config, "BOOKING_MAX_PARALLEL_SUBMITTERS", 3))
-        )
-        parallel_submitters = _safe_int(payload.get("parallel_submitters"), 1) or 1
-        parallel_submitters = min(max(1, parallel_submitters), max_parallel_submitters)
+        # Enforce the cap before allocating sessions or starting any lane threads.
+        configured = _cfg(self.config, "BOOKING_MAX_PARALLEL_SUBMITTERS", MAX_BOOKING_LANES)
+        requested = _safe_int(payload.get("parallel_submitters"), 1)
+        parallel_submitters = max(1, min(requested, _safe_int(configured, 1), MAX_BOOKING_LANES))
 
         rolling = specified_field and parallel_submitters > 1
         policy = FIXED_FIELD_POLICY if rolling else LIVE_POLICY
