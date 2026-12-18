@@ -556,3 +556,130 @@ def test_task_concurrency_respects_hard_config_and_user_limits(requested, limit,
     assert len(created) == expected
     assert result["attempts"] == len(sessions) == expected
     assert len({id(session) for session in sessions}) == expected
+
+
+def test_readonly_preflight_deduplicates_and_never_rewrites_snapshots():
+    import copy
+    from unittest.mock import patch
+    from services import LegacyBookingBridge
+    from test_booking_candidates import DAY, TIME_NO, _raw_field
+    bridge = LegacyBookingBridge(".")
+    item = dict(target_day=str(DAY), time_no=TIME_NO, field_id="12", stock_id=12, display_name="2号场")
+    payload = dict(court_id=42, target_day=str(DAY), _creation_snapshot={"candidates":[item]})
+    original = copy.deepcopy(payload)
+    with patch("services.requests.get") as get:
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"result":1, "object":[_raw_field(2,12)]}
+        assert bridge.check_frozen_slots(payload) == "matched"
+        assert bridge.check_frozen_slots(payload) == "matched"
+        assert get.call_count == 1
+        other = copy.deepcopy(payload)
+        other["_creation_snapshot"]["candidates"][0]["stock_id"] = 55
+        assert bridge.check_frozen_slots(other) == "mismatch"
+        assert other["_creation_snapshot"]["candidates"][0]["stock_id"] == 55
+    assert payload == original
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "empty", "broken"])
+def test_bad_preflight_never_changes_task(outcome):
+    from unittest.mock import patch
+    from requests.exceptions import Timeout
+    from services import LegacyBookingBridge
+    bridge = LegacyBookingBridge(".")
+    snapshot = {"candidates":[{"field_id":"11"}]}
+    payload = dict(court_id=42, target_day="2026-12-20", _creation_snapshot=snapshot)
+    with patch("services.requests.get") as get:
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"result":1, "object":[None] if outcome=="broken" else []}
+        if outcome == "timeout":
+            get.side_effect = Timeout()
+        assert bridge.check_frozen_slots(payload) == "unavailable"
+    assert snapshot == {"candidates":[{"field_id":"11"}]}
+
+
+@pytest.mark.parametrize("verified,win,count,status", [
+    (False,False,1,"FINISHED"), (True,False,2,"FINISHED"), (True,True,2,"SUCCESS"),
+])
+def test_data_error_recovery_is_verified_single_and_fixed(verified,win,count,status):
+    from unittest.mock import patch
+    from app.data.data import BookingResult
+    calls=[]
+    def pay(*args,**kwargs):
+        calls.append(args[2:4])
+        if win and len(calls)==2:
+            return BookingResult.from_dict({"result":"1","message":"预订成功"})
+        return BookingResult.from_dict({"result":"0","message":"数据有误，请重新预订"})
+    with patch("services.LegacyBookingBridge._slot_verified",return_value=verified):
+        result=fixed_field_loop(pay,lanes=1)
+    assert result["status"]==status
+    assert len(calls)==count and len(set(calls))==1
+    assert result["submission_trace"][0]["response"]=="data_rejected"
+
+
+@pytest.mark.parametrize("peer,status", [("已被预订","FINISHED"), ("未知","AWAITING_ORDER"), ("预订成功","SUCCESS")])
+def test_data_error_never_overrides_other_lanes(peer,status):
+    from threading import Barrier,current_thread
+    from unittest.mock import patch
+    from app.data.data import BookingResult
+    barrier=Barrier(2,timeout=2)
+    def pay(*args,**kwargs):
+        barrier.wait()
+        msg=peer if current_thread().name.endswith("-2") else "数据有误，请重新预订"
+        return BookingResult.from_dict({"result":"0","message":msg})
+    with patch("services.LegacyBookingBridge._slot_verified",return_value=True):
+        result=fixed_field_loop(pay,lanes=2)
+    assert result["status"]==status and result["attempts"]==2
+    if peer=="已被预订":
+        assert result["message"]=="已被预定"
+
+
+def test_delayed_peer_does_not_delay_same_account_success_notification():
+    from threading import Event, current_thread
+    from unittest.mock import patch
+    from app.data.data import BookingResult
+    announced = Event()
+    observed = []
+    def pay(*args, **kwargs):
+        if current_thread().name.endswith("-1"):
+            observed.append(announced.wait(1))
+            return BookingResult.from_dict({"result":"0","message":"已被预订"})
+        return BookingResult.from_dict({"result":"1","message":"预订成功"})
+    with patch("services.BOOKING_COORDINATOR.on_success", side_effect=lambda *args: announced.set()):
+        result = fixed_field_loop(pay,lanes=2)
+    assert observed == [True] and result["status"] == "SUCCESS"
+
+
+@pytest.mark.parametrize("code,body,kind", [
+    (503,b"busy","HTTP503"), (200,b"","EmptyBody"),
+    (200,b"<html>","InvalidJSON"), (200,b"[]","InvalidStructure"),
+])
+def test_invalid_receipts_stay_pending(code,body,kind):
+    import requests
+    from unittest.mock import Mock
+    from services import LegacyBookingBridge
+    from app.service.crawler import UserSessionManager
+    manager = Mock()
+    manager.get_captcha_result.return_value = ("fixture", [{"t":1}], None)
+    response = requests.Response()
+    response.status_code, response._content = code, body
+    session = Mock()
+    session.post.return_value = response
+    receipt = UserSessionManager.pay_field(manager,"test",42,12,12,do_jump=False,session_override=session)
+    assert receipt.message == "__network_error__:" + kind
+    assert LegacyBookingBridge(".")._submission_needs_confirmation(receipt)
+
+
+def test_failed_warmup_check_only_writes_activity_log():
+    from unittest.mock import Mock
+    from services import BackgroundJobManager
+    manager = object.__new__(BackgroundJobManager)
+    manager.config = {}
+    manager.bridge = Mock()
+    manager.bridge.check_frozen_slots.return_value = "mismatch"
+    db = Mock()
+    manager._db = lambda: db
+    db.get_booking_job.return_value = dict(status="PREPARED", open_day="2099-01-01",payload={})
+    manager.run_booking_auth_warm_job(123,120)
+    manager.bridge.check_frozen_slots.assert_called_once()
+    assert db.add_job_log.call_args.args[1:3] == ("slot_check","WARNING")
+    assert {c[0] for c in db.method_calls} == {"get_booking_job","add_job_log","close"}

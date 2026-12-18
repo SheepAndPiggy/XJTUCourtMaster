@@ -1897,12 +1897,21 @@ class UserSessionManager:
             if old_retries is not None:
                 adapter.max_retries = old_retries
 
+        def invalid_receipt(kind):
+            logger.warning(
+                f"预约回执异常 court={court_id} field={field_id} stock={stock_id} "
+                f"kind={kind} http={response.status_code} bytes={len(response.content or b'')}"
+            )
+            return BookingResult.from_dict({"result":"0", "message":"__network_error__:" + kind})
+
         try:
             if not 200 <= response.status_code < 300:
-                return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
+                return invalid_receipt(f"HTTP{response.status_code}")
+            if not response.content:
+                return invalid_receipt("EmptyBody")
             result = response.json()
             if not isinstance(result, dict) or not any(result.get(k) for k in ("result", "message", "object")):
-                return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
+                return invalid_receipt("InvalidStructure")
             result = BookingResult.from_dict(result)
             result_id = result.result
             message = result.message
@@ -1940,24 +1949,8 @@ class UserSessionManager:
 
             return result
 
-        except JSONDecodeError as exc:
-            content_type = response.headers.get("Content-Type", "")
-            body = ""
-            body_length = 0
-            try:
-                body = (response.text or "").replace("\r", " ").replace("\n", " ")
-                body_length = len(body)
-                body = body[:300]
-            except Exception:
-                body = "<unavailable>"
-            logger.error(
-                f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
-                "message[解析json数据失败] "
-                f"status_code={getattr(response, 'status_code', None)}, "
-                f"content_type={content_type}, body_length={body_length}, "
-                f"error[{type(exc).__name__}: {exc}], body[{body}]"
-            )
-            return BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return invalid_receipt("InvalidJSON")
 
     def jump_to_booking_app(
         self, user_key, *, force: bool = False, verify: bool = True
