@@ -457,7 +457,7 @@ def test_fixed_field_stops_pending_sends(first, expected):
     assert result["status"] == expected
     assert len(calls)==1
     assert str(calls[0][2])=="12"
-    assert -60 <= result["submission_trace"][0]["dispatch_ms"] < 0
+    assert -1000 <= result["submission_trace"][0]["dispatch_ms"] < -900
 
 
 @pytest.mark.parametrize("retry", ["early","connect"])
@@ -471,7 +471,7 @@ def test_fixed_field_retries_while_another_lane_is_still_waiting(retry):
         lane = current_thread().name.rsplit("-",1)[-1]
         calls.append((lane, str(args[2]), args[3]))
         if lane=="1":
-            won.wait(1.5)
+            won.wait(3)
             return BookingResult.from_dict({"result":"0","message":"已被预订"})
         if len([x for x in calls if x[0]==lane])==1:
             if retry=="connect":
@@ -495,7 +495,7 @@ def test_fixed_field_late_success_beats_occupied_and_no_more_dispatch():
     occupied=Event()
     def pay(*args, **kwargs):
         if current_thread().name.endswith("-1"):
-            occupied.wait(1)
+            occupied.wait(3)
             return BookingResult.from_dict({"result":"1","message":"预订成功"})
         occupied.set()
         return BookingResult.from_dict({"result":"0","message":"已被预定"})
@@ -514,7 +514,7 @@ def test_three_inflight_sends_span_open_without_exceeding_requested_lanes():
     assert result["status"]=="FINISHED"
     trace=result["submission_trace"]
     assert len(trace)==3
-    assert -60<=trace[0]["dispatch_ms"]<0
+    assert -1000 <= trace[0]["dispatch_ms"] < -900
     assert 0<=trace[1]["dispatch_ms"] and 100<=trace[2]["dispatch_ms"]
 
 
@@ -641,7 +641,7 @@ def test_delayed_peer_does_not_delay_same_account_success_notification():
     observed = []
     def pay(*args, **kwargs):
         if current_thread().name.endswith("-1"):
-            observed.append(announced.wait(1))
+            observed.append(announced.wait(3))
             return BookingResult.from_dict({"result":"0","message":"已被预订"})
         return BookingResult.from_dict({"result":"1","message":"预订成功"})
     with patch("services.BOOKING_COORDINATOR.on_success", side_effect=lambda *args: announced.set()):

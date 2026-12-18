@@ -38,9 +38,9 @@ class WindowPolicy:
 
 
 LIVE_POLICY = WindowPolicy()
-# Offset the first fixed-field send enough to absorb the ~24 ms wakeup slip
-# seen on Dec 17. Do not apply gateway Date offsets to the business clock.
-FIXED_FIELD_POLICY = WindowPolicy(lead_ms=60)
+# Only the first lane of a fixed-field multi-lane task may start one second early.
+# Keep the nominal opening time and the post-opening deadline unchanged.
+FIXED_FIELD_POLICY = WindowPolicy(lead_ms=1000)
 
 
 def lane_offset_ms(lane, lead_ms):
