@@ -2173,6 +2173,75 @@ class Database:
         out["task_kind"] = task_kind or ("single" if out.get("field_id") else "")
         return out
 
+    def task_payments(self, user_key):
+        # The school may return several detail lines per order. Require an exact
+        # order + court match and leave ambiguous rows unclassified.
+        rows = self._fetchall("""
+            SELECT b.source_job_id AS job_id, o.order_status, o.price, o.detail_price,
+                   o.pay_expire_at, o.synced_at
+              FROM user_booked_slot b JOIN user_order_sync o
+                ON o.user_key=b.user_key AND o.order_id=b.order_id AND o.service_id=CAST(b.venue_id AS CHAR)
+               AND o.target_day=b.target_day AND o.time_no=b.time_no AND CAST(o.stockdetail_id AS CHAR)=b.field_id
+             WHERE b.user_key=%s AND b.source_job_id IS NOT NULL
+        """, (user_key,))
+        payments = {}
+        for row in rows:
+            key = row["job_id"]
+            payments[key] = row if key not in payments else None
+        return payments
+
+    def due_payment_checks(self):
+        # Only the elected scheduler runs this scan. Durable attempts survive a restart.
+        return self._fetchall("""
+            SELECT DISTINCT b.user_key, b.source_job_id AS job_id
+              FROM user_booked_slot b JOIN user_order_sync o
+                ON o.user_key=b.user_key AND o.order_id=b.order_id AND o.service_id=CAST(b.venue_id AS CHAR)
+               AND o.target_day=b.target_day AND o.time_no=b.time_no AND CAST(o.stockdetail_id AS CHAR)=b.field_id
+              JOIN booking_job j ON j.job_id=b.source_job_id AND j.user_key=b.user_key
+             WHERE o.order_status=0 AND COALESCE(o.detail_price,o.price,0)>0
+               AND o.pay_expire_at BETWEEN CURRENT_TIMESTAMP - INTERVAL 1 DAY
+                                       AND CURRENT_TIMESTAMP - INTERVAL 30 SECOND
+               AND o.synced_at < o.pay_expire_at AND j.status='SUCCESS'
+               AND NOT EXISTS (SELECT 1 FROM booking_job_log l WHERE l.job_id=j.job_id
+                                AND l.stage='payment_check' AND l.created_at >= o.pay_expire_at
+                                AND (l.level='INFO' OR l.created_at > CURRENT_TIMESTAMP - INTERVAL 5 MINUTE))
+               AND (SELECT COUNT(*) FROM booking_job_log l WHERE l.job_id=j.job_id
+                    AND l.stage='payment_check' AND l.created_at >= o.pay_expire_at) < 2
+        """)
+
+    def lane_history(self, user_key):
+        rows = self._fetchall("""
+            SELECT l.detail_json, CASE WHEN JSON_VALID(j.payload_json)
+                     THEN JSON_UNQUOTE(JSON_EXTRACT(j.payload_json, '$.parallel_submitters')) END AS lanes
+              FROM booking_job_log l JOIN booking_job j ON j.job_id=l.job_id
+             WHERE j.user_key=%s AND j.open_day>=CURRENT_DATE - INTERVAL 13 DAY
+               AND l.stage='booking' AND l.detail_json IS NOT NULL
+               AND l.message NOT LIKE '开始抢场%%'
+        """, (user_key,))
+        stats = {}
+        for row in rows:
+            try:
+                detail = json.loads(row["detail_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(detail, dict) or detail.get("immediate"):
+                continue
+            events = detail.get("submission_trace")
+            if not isinstance(events, list):
+                continue
+            for event in events:
+                if not isinstance(event, dict) or event.get("lane") not in (1, 2, 3):
+                    continue
+                response = event.get("response")
+                key = (_safe_int(row.get("lanes"), 1), event["lane"])
+                counts = stats.setdefault(key, dict(total=0, success=0, pending=0, early=0, retry=0))
+                counts["total"] += 1
+                counts["success"] += response == "SUCCESS"
+                counts["pending"] += response == "AWAITING_ORDER"
+                counts["early"] += response == "early"
+                counts["retry"] += _safe_int(event.get("round")) > 1
+        return dict(sorted(stats.items()))
+
     def list_booking_jobs(self, user_key: str) -> List[Dict[str, Any]]:
         rows = self._fetchall(
             """
@@ -4188,7 +4257,9 @@ class LegacyBookingBridge:
         self._runtime_snapshot_lock = threading.Lock()
         self._runtime_snapshots: Dict[int, Dict[str, Any]] = {}
         self._slot_checks = {}
+        # Coalesce same-venue GETs without serializing every venue on slow I/O.
         self._slot_check_lock = threading.Lock()
+        self._slot_fetch_locks = [threading.Lock() for _ in range(16)]
 
     def bind_config(self, config: Dict[str, Any]) -> None:
         with self._bind_lock:
@@ -5097,33 +5168,57 @@ class LegacyBookingBridge:
                 ),
             }
 
-    def check_frozen_slots(self, payload):
+    @staticmethod
+    def _read_slot_ids(venue, day):
+        response = requests.get(Urls.FIELD_URL.value, params={"serviceid": venue, "s_date": day},
+                                timeout=(1, 2), allow_redirects=False)
+        if response.status_code != 200:
+            return None, f"HTTP_{response.status_code}"
+        try:
+            data = response.json()
+        except ValueError:
+            return None, "invalid_json"
+        if not isinstance(data, dict) or str(data.get("result")) != "1":
+            return None, "business_error"
+        if not isinstance(data.get("object"), list):
+            return None, "invalid_structure"
+        if not data["object"]:
+            return None, "empty_list"
+        slots = set()
+        for item in data["object"]:
+            if not isinstance(item, dict) or not isinstance(item.get("stock"), dict):
+                continue
+            stock = item["stock"]
+            if (str(stock.get("serviceid")) == venue and stock.get("s_date") == day
+                    and item.get("id") and item.get("stockid") and item.get("sname") and stock.get("time_no")):
+                slots.add((str(item["id"]), str(item["stockid"]), stock["time_no"], item["sname"]))
+        return (slots, "ok") if slots else (None, "no_valid_slots")
+
+    def check_frozen_slots(self, payload, diagnostics=None):
         """Read-only preflight. Never write to field_slot or the saved task."""
         candidates = (payload.get("_creation_snapshot") or {}).get("candidates") or []
         if not candidates:
             return "legacy"
         venue, day = str(payload["court_id"]), str(payload["target_day"])
         key = (venue, day)
-        # Only warmup workers take this lock. Never wait for a GET at dispatch.
-        with self._slot_check_lock:
+        with self._slot_fetch_locks[hash(key) % len(self._slot_fetch_locks)]:
             now = pytime.monotonic()
-            self._slot_checks = {k:v for k,v in self._slot_checks.items() if now-v[0]<180}
-            if key not in self._slot_checks:
-                slots = None
+            with self._slot_check_lock:
+                self._slot_checks = {k:v for k,v in self._slot_checks.items()
+                                     if now - v[0] < (180 if v[1] else 3)}
+                cached = self._slot_checks.get(key)
+            if cached:
+                _, slots, reason = cached
+            else:
                 try:
-                    resp = requests.get(Urls.FIELD_URL.value, params={"serviceid":venue,"s_date":day},
-                                        timeout=(1, 2), allow_redirects=False)
-                    data = resp.json() if resp.status_code == 200 else {}
-                    if str(data.get("result")) == "1" and isinstance(data.get("object"), list):
-                        slots = set()
-                        for item in data["object"]:
-                            stock = item.get("stock") or {}
-                            if str(stock.get("serviceid")) == venue and stock.get("s_date") == day:
-                                slots.add((str(item["id"]), str(item["stockid"]), stock["time_no"], item["sname"]))
-                except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
-                    slots = None
-                self._slot_checks[key] = (now, slots)
-            slots = self._slot_checks[key][1]
+                    slots, reason = self._read_slot_ids(venue, day)
+                except requests.RequestException as error:
+                    slots, reason = None, type(error).__name__
+                with self._slot_check_lock:
+                    self._slot_checks[key] = (pytime.monotonic(), slots, reason)
+            if diagnostics is not None:
+                diagnostics.update(reason=reason, cached=bool(cached), count=len(slots or ()),
+                                   elapsed_ms=round((pytime.monotonic()-now)*1000, 1))
         if not slots:
             return "unavailable"
         return "matched" if all(
@@ -5132,7 +5227,7 @@ class LegacyBookingBridge:
             for f in candidates) else "mismatch"
 
     def _slot_verified(self, venue, day, field, stock_id):
-        checked, slots = self._slot_checks.get((str(venue), str(day)), (0, None))
+        checked, slots, _ = self._slot_checks.get((str(venue), str(day)), (0, None, None))
         return bool(slots and pytime.monotonic()-checked < 180 and
                     (str(field.field_id), str(stock_id), field.time_no, field.display_name) in slots)
 
@@ -6442,6 +6537,7 @@ class LegacyBookingBridge:
     
                     selected_field_info["submitted_at"] = _server_now().replace(tzinfo=None, microsecond=0).isoformat(" ")
                     submit_stop_event = threading.Event()
+                    success_seen = threading.Event()
                     # coordinator_stop 已在主循环前注册(见上)
                     attempts_before_batch = attempt
                     lane_results: List[Dict[str, Any]] = []
@@ -6483,6 +6579,7 @@ class LegacyBookingBridge:
                             attempt += 1
                             lane_attempt = attempt
                         started = pytime.perf_counter()
+                        transport = {}
                         pay_timeout = (policy.connect_ms / 1000, policy.read_ms / 1000)
                         try:
                             raw = rt.manager.pay_field(
@@ -6493,7 +6590,7 @@ class LegacyBookingBridge:
                                 do_jump=False,
                                 captcha_bundle=bundle,
                                 session_override=session_override,
-                                pay_timeout=pay_timeout,
+                                pay_timeout=pay_timeout, transport=transport,
                             )
                         except Exception as exc:
                             # The call crossed the transport boundary. Only a connection timeout
@@ -6514,7 +6611,7 @@ class LegacyBookingBridge:
                         login = self._is_login_expired_result(lane_result)
                         early = self._is_before_booking_window_result(lane_result)
                         trace = {
-                            "attempt": lane_attempt, "lane": lane_id, "round": lane_round,
+                            **transport, "attempt": lane_attempt, "lane": lane_id, "round": lane_round,
                             "dispatch_ms": round(delta_ms, 2),
                             "duration_ms": round((pytime.perf_counter() - started) * 1000, 2),
                             "response": self._booking_status_from_result(lane_result)[0]
@@ -6529,6 +6626,7 @@ class LegacyBookingBridge:
                             if terminal or login:
                                 submit_stop_event.set()
                         if trace["response"] == "SUCCESS":
+                            success_seen.set()
                             # Stop overlapping work as soon as success arrives. Still drain all
                             # in-flight replies before closing sessions or saving the result.
                             try:
@@ -6592,8 +6690,21 @@ class LegacyBookingBridge:
                         ]
                         for thread in threads:
                             thread.start()
+                        # Publish a provisional receipt while slow peers drain. Never
+                        # finish the job or release sessions before all workers return.
+                        announced = False
                         for thread in threads:
-                            thread.join()
+                            while thread.is_alive():
+                                thread.join(timeout=0.1)
+                                if booking_job_id and success_seen.is_set() and not announced and thread.is_alive():
+                                    announced = True
+                                    try:
+                                        if heartbeat_db is None:
+                                            heartbeat_db = Database(self.config)
+                                        heartbeat_db.heartbeat_booking_job(
+                                            booking_job_id, "已收到下单回执，正在汇总，请留意支付状态")
+                                    except Exception as error:
+                                        logger.warning(f"回执进度更新失败 {type(error).__name__}")
     
                     if not lane_results:
                         result = None
@@ -6916,6 +7027,8 @@ class BackgroundJobManager:
             },
         )
         self.scheduler.start()
+        self.scheduler.add_job(self._check_due_payments, trigger="interval", seconds=60,
+                               id="payment_deadlines", coalesce=True, max_instances=1)
         self._reschedule_pending_jobs()
         self.scheduler.add_job(
             self._reschedule_pending_jobs,
@@ -7043,15 +7156,7 @@ class BackgroundJobManager:
             )
             if lead_seconds == min(self._auth_warm_leads()) and lead_seconds >= 60:
                 try:
-                    tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
-                    opening = datetime.combine(_parse_date(str(row["open_day"])), time(8, 40), tzinfo=tz)
-                    if (opening - datetime.now(tz)).total_seconds() < 45:
-                        return
-                    check = self.bridge.check_frozen_slots(payload)
-                    ok = check == "matched"
-                    db.add_job_log(booking_job_id, "slot_check", "INFO" if ok else "WARNING",
-                                   "场次编号校验一致" if ok else "场次未能核实，保留原任务及指定场地",
-                                   {"check": check})
+                    self._check_slot_snapshot(db, row, booking_job_id, retry=False)
                 except Exception as error:
                     logger.warning(f"场次校验异常，保留任务 job_id={booking_job_id} {type(error).__name__}")
         except Exception as exc:
@@ -7068,6 +7173,35 @@ class BackgroundJobManager:
                 )
             except Exception:
                 pass
+        finally:
+            db.close()
+
+    def _check_slot_snapshot(self, db, row, job_id, *, retry):
+        tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+        opening = datetime.combine(_parse_date(row["open_day"]), time(8, 40), tzinfo=tz)
+        if (opening - datetime.now(tz)).total_seconds() < 45:
+            return
+        detail = {"retry": retry}
+        check = self.bridge.check_frozen_slots(row.get("payload") or {}, detail)
+        detail["check"] = check
+        ok = check == "matched"
+        db.add_job_log(job_id, "slot_check", "INFO" if ok else "WARNING",
+                       "场次编号校验一致" if ok else "场次未能核实，保留原任务及指定场地", detail)
+        if (not retry and check == "unavailable" and self._scheduler_active()
+                and detail.get("reason") not in {"HTTP_401", "HTTP_403", "HTTP_429"}
+                and (opening - datetime.now(tz)).total_seconds() > 55):
+            self.scheduler.add_job(self._retry_slot_check, trigger="date",
+                                   run_date=datetime.now(tz) + timedelta(seconds=6),
+                                   args=[job_id], id=f"slot_recheck_{job_id}", replace_existing=True)
+
+    def _retry_slot_check(self, job_id):
+        db = self._db()
+        try:
+            row = db.get_booking_job(job_id)
+            if row and row.get("status_raw") in {"PREPARED", "PREPARE_FAILED", "SCHEDULED", "PREPARING"}:
+                self._check_slot_snapshot(db, row, job_id, retry=True)
+        except Exception as error:
+            logger.warning(f"场次复查失败，原任务不变 job_id={job_id} {type(error).__name__}")
         finally:
             db.close()
 
@@ -7127,6 +7261,33 @@ class BackgroundJobManager:
                 f"订单同步任务已调度：run_at={run_at}",
                 {"run_at": run_at.isoformat()},
             )
+        finally:
+            db.close()
+
+    def _check_due_payments(self):
+        tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
+        if time(8, 35) <= datetime.now(tz).time() < time(8, 42):
+            return
+        db = self._db()
+        try:
+            users = {}
+            for row in db.due_payment_checks():
+                users.setdefault(row["user_key"], []).append(row["job_id"])
+            for user, ids in users.items():
+                payments = {}
+                try:
+                    synced = self.bridge.sync_user_orders(user_key=user, force_relogin=False)
+                    if synced.get("ok"):
+                        payments = db.task_payments(user)
+                except Exception as exc:
+                    logger.warning(f"支付截止复查异常 {type(exc).__name__}")
+                for job_id in ids:
+                    item = payments.get(job_id) or {}
+                    refreshed = bool(item.get("synced_at") and item.get("pay_expire_at")
+                                     and item["synced_at"] >= item["pay_expire_at"])
+                    db.add_job_log(job_id, "payment_check", "INFO" if refreshed else "WARNING",
+                                   "支付截止后已同步订单" if refreshed else "暂未取得截止后的订单状态",
+                                   {"order_status": item.get("order_status")})
         finally:
             db.close()
 
@@ -7481,6 +7642,7 @@ class BackgroundJobManager:
             self._prepare_job_id(booking_job_id),
             self._booking_job_id(booking_job_id),
             self._order_sync_job_id(booking_job_id),
+            f"slot_recheck_{booking_job_id}",
             *(self._auth_warm_job_id(booking_job_id, lead) for lead in self._auth_warm_leads()),
         ):
             try:

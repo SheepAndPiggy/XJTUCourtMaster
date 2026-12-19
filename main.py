@@ -127,17 +127,7 @@ def _guess_payment_label(row, order_data):
 
 
 def _row_payment_status(row):
-    """根据 user_order_sync 行的状态与支付截止时间推导"支付状态"，供列表/详情展示。
-
-    优先级：
-      1. status=0（待处理）且 pay_expire_at 尚未到达 -> 未支付，附剩余分钟
-      2. status=0（待处理）但支付窗口已过           -> 已过期未支付
-      3. status=2（已取消）且原价>0                 -> 已过期未支付（极可能因未付款被取消）
-      4. status=1（完成）且 price>0                 -> 已支付
-      5. 其余                                        -> 免费/已完成
-    返回 (code, label, minutes_left, pay_expire_at)
-      code: paid | pending | expired | free | unknown
-    """
+    """以校方订单状态为准，截止时间本身不能证明订单已取消。"""
     status = row.get("order_status")
     try:
         price = float(row.get("price") or 0)
@@ -165,11 +155,9 @@ def _row_payment_status(row):
             return "pending", f"未支付 · {minutes_left} 分钟后过期", minutes_left, pay_expire_at
         if pay_expire_at is None:
             return "unknown", "待处理 · 未提供截止时间", None, None
-        return "expired", "已过期未支付", None, pay_expire_at
+        return "unknown", "已过支付截止时间，待核实", None, pay_expire_at
     if status == 2:
-        if price > 0:
-            return "expired", "已取消（可能未付款）", None, pay_expire_at
-        return "free", "已取消", None, pay_expire_at
+        return "expired", "校方已取消", None, pay_expire_at
     if status == 1:
         if price > 0:
             return "paid", "已支付", None, pay_expire_at
@@ -2084,7 +2072,18 @@ def create_app() -> Flask:
     @login_required
     def tasks():
         rows = g.db.list_booking_jobs(session["user_key"])
-        return render_template("tasks.html", rows=rows)
+        payments = g.db.task_payments(session["user_key"])
+        created = completed = cancelled = 0
+        for row in rows:
+            if row.get("status_raw") == "SUCCESS":
+                created += 1
+                order = payments.get(row["id"]) if isinstance(payments, dict) else None
+                row["payment"] = _row_payment_status(order) if order else None
+                completed += bool(order and order.get("order_status") == 1)
+                cancelled += bool(order and order.get("order_status") == 2)
+        lanes = g.db.lane_history(session["user_key"])
+        return render_template("tasks.html", rows=rows, created=created, completed=completed,
+                               cancelled=cancelled, lanes=lanes if isinstance(lanes, dict) else {})
 
     @app.post("/tasks/delete-expired")
     @login_required
@@ -2113,6 +2112,9 @@ def create_app() -> Flask:
             abort(404)
         if not session.get("is_admin") and row["user_key"] != session["user_key"]:
             abort(403)
+        if row.get("status_raw") == "SUCCESS":
+            order = g.db.task_payments(row["user_key"]).get(job_id)
+            row["payment"] = _row_payment_status(order) if order else None
         logs = g.db.list_job_logs(job_id)
         # 候选场次竞争状态：按任务的目标日期+时段，从场次缓存表拉取该场馆全部场次，
         # 展示每个候选场地的实时 remain / field_status / stock_status，便于用户了解
@@ -2255,6 +2257,18 @@ def create_app() -> Flask:
         return render_template(
             "task_detail.html", row=row, logs=logs, candidate_rows=candidate_rows, booking_outcome=booking_outcome
         )
+
+    @app.get("/tasks/<int:job_id>/progress")
+    @login_required
+    def task_progress(job_id: int):
+        row = g.db.get_booking_job(job_id)
+        if not row or (not session.get("is_admin") and row["user_key"] != session["user_key"]):
+            abort(404)
+        status = row["status_raw"]
+        response = jsonify(active=status == "BOOKING",
+                           receipt=(row.get("last_message") or "").startswith("已收到下单回执"))
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.post("/tasks/<int:job_id>/cancel")
     @login_required

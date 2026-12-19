@@ -39,6 +39,24 @@
     </form>
   </div>
 </div>
+{% if created %}
+<p class="small text-secondary">当前列表已创建 {{ created }} 单 · 校方已完成 {{ completed }} 单 · 待支付或待核实 {{ created-completed-cancelled }} 单 · 已取消 {{ cancelled }} 单</p>
+{% endif %}
+{% if lanes %}
+<details class="panel-card mb-3">
+  <summary>近 14 天各通道回执</summary>
+  <div class="table-responsive mt-2">
+    <table class="table table-sm text-nowrap">
+      <thead><tr><th>通道</th><th>请求数</th><th>直接接单</th><th>未开放</th><th>待核单</th><th>重试请求</th></tr></thead>
+      <tbody>{% for lane, counts in lanes.items() %}
+        <tr><td>{{ lane[0] }} 路模式 · 第 {{ lane[1] }} 路</td><td>{{ counts.total }}</td><td>{{ counts.success }}</td>
+            <td>{{ counts.early }}</td><td>{{ counts.pending }}</td><td>{{ counts.retry }}</td></tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  <small class="text-secondary">仅统计当前列表的定时任务。一次请求计一条，含未支付订单。事后核单成功无法归因到某一路。</small>
+</details>
+{% endif %}
 {% if rows %}
 <div class="panel-card shadow-sm overflow-hidden">
   <table class="table jobs-table align-middle mb-0">
@@ -59,10 +77,14 @@
           <small>{{ groups|map(attribute='time_no')|join(' / ') if groups else row.time_no }}</small>
         </td>
         <td>
+          {% if status == 'SUCCESS' %}
+          <span class="badge {{ row.payment[0]|payment_badge if row.payment else 'text-bg-light border' }}">{{ row.payment[1] if row.payment else '已下单 · 待同步' }}</span>
+          {% else %}
           <span class="badge {{ status|booking_status_badge }}">{{ status|booking_status_text }}</span>
+          {% endif %}
           {% if status in ['AWAITING_ORDER', 'ORDER_UNCONFIRMED', 'SUCCESS'] %}
           <small><a href="{{ url_for('my_courts') }}">查看我的场次</a></small>
-          {% elif status == 'BOOKING' %}<small>已开始执行，请勿重提</small>
+          {% elif status == 'BOOKING' %}<small>{{ row.last_message if (row.last_message or "").startswith("已收到下单回执") else "已开始执行，请勿重提" }}</small>
           {% elif status in ['PREPARED', 'SCHEDULED', 'PREPARE_FAILED', 'PREPARING'] %}
           <small>{{ row.open_day }} 08:40 开放</small>
           {% endif %}

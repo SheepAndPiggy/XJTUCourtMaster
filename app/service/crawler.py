@@ -1760,6 +1760,7 @@ class UserSessionManager:
         captcha_bundle: Optional[CaptchaBundle] = None,
         session_override: Optional[UserSession] = None,
         pay_timeout: Optional[Tuple[float, float]] = None,
+        transport: Optional[dict] = None,
     ):
         session = session_override or self.get(user_key, validate=False)
         if session is None:
@@ -1874,8 +1875,18 @@ class UserSessionManager:
                 timeout=(connect_timeout, read_timeout), allow_redirects=False,
             )
             timing["submit"] = time.perf_counter() - t0
+            if transport is not None:
+                # requests.elapsed ends when response headers have been parsed.
+                # It is not a measurement of school queue time or exact first byte.
+                transport.update(http_status=response.status_code,
+                                 headers_ms=round(response.elapsed.total_seconds() * 1000, 2),
+                                 total_ms=round(timing["submit"] * 1000, 2),
+                                 body_bytes=len(response.content or b""),
+                                 content_type=response.headers.get("Content-Type", "").split(";")[0][:64])
         except RequestException as exc:
             submit_elapsed = time.perf_counter() - t0
+            if transport is not None:
+                transport["total_ms"] = round(submit_elapsed * 1000, 2)
             logger.error(
                 f"❌预定场馆{court_id}-场地{field_id}-场次{stock_id}失败！"
                 f"message[未知网络请求问题] "

@@ -57,7 +57,10 @@
             {% endif %}
           </strong>
         </div>
-        <div><span>总状态</span><strong>{{ row.status_raw|booking_status_text }}</strong></div>
+        <div><span>总状态</span><strong>{{ '已创建订单' if row.status_raw == 'SUCCESS' else row.status_raw|booking_status_text }}</strong></div>
+        {% if row.status_raw == "SUCCESS" %}
+        <div><span>学校订单状态</span><strong>{{ row.payment[1] if row.payment else '待同步' }}</strong></div>
+        {% endif %}
         <div><span>缓存校验状态</span><strong>{{ row.prepare_status|booking_status_text }}</strong></div>
         <div><span>预约执行状态</span><strong>{{ row.booking_status|booking_status_text }}</strong></div>
         <div>
@@ -74,7 +77,27 @@
         <div><span>缓存校验时间</span><strong>{{ row.prepare_run_at or '-' }}</strong></div>
         <div><span>计划启动时间</span><strong>{{ row.booking_run_at or '-' }}</strong></div>
       </div>
-      {% if booking_outcome or row.last_message %}
+      {% if row.status_raw == "BOOKING" %}
+      <div class="alert alert-info mt-3" id="receipt-progress" role="status">正在等待学校回执，请勿重复提交。</div>
+      <script>
+        (() => {
+          const output = document.getElementById('receipt-progress');
+          let checks = 0;
+          async function refresh() {
+            try {
+              const response = await fetch({{ url_for('task_progress',job_id=row.id)|tojson }}, {cache:'no-store'});
+              if (!response.ok || response.redirected) return;
+              const state = await response.json();
+              if (!state.active) { location.reload(); return; }
+              if (state.receipt) output.textContent = '已收到下单回执，正在汇总，请留意支付状态。';
+            } catch (_) { /* A later poll can recover. */ }
+            if (++checks < 45) setTimeout(refresh, 1500);
+            else output.textContent += ' 自动刷新已结束，请手动刷新查看最终结果。';
+          }
+          setTimeout(refresh, 1500);
+        })();
+      </script>
+      {% elif row.status_raw != "SUCCESS" and (booking_outcome or row.last_message) %}
       <div class="alert alert-light border mt-3 mb-0">{{ booking_outcome.message if booking_outcome else row.last_message }}</div>
       {% endif %}
 
@@ -213,25 +236,30 @@
             <span class="log-level-tag {{ (item.level or 'info')|lower }}">{{ item.level or 'info' }}</span>
           </div>
           <div class="log-message">{{ item.message }}</div>
+          {% if item.stage == 'slot_check' and item.detail %}
+          <small class="text-secondary">{{ '复查' if item.detail.retry else '预检' }} · {{ item.detail.reason or item.detail.check }}{% if item.detail.cached %} · 同场馆复用{% endif %}{% if item.detail.elapsed_ms is defined %} · {{ item.detail.elapsed_ms }} ms{% endif %}</small>
+          {% endif %}
           {% if item.stage == 'booking' and '2 分钟后自动核对' in (item.message or '') %}
           <small class="text-secondary">这是当次执行时的历史提示。最终结果请看任务总状态和同步订单。</small>
           {% endif %}
           {% if item.stage == 'booking' and item.detail and item.detail.submission_trace %}
           {% set results = {'SUCCESS':'成功', 'AWAITING_ORDER':'待核单', 'FINISHED':'明确拒绝',
-                            'early':'未开放', 'login':'需登录', 'connect':'连接超时', 'not_sent':'未发送'} %}
+                            'data_rejected':'数据被拒', 'early':'未开放', 'login':'需登录', 'connect':'连接超时', 'not_sent':'未发送'} %}
           <details class="small mt-2">
             <summary>提交时间线 · {{ item.detail.rounds }} 轮</summary>
-            <p class="text-secondary mb-1">相对本机计划开放点，负值表示提前。记录的是调用提交接口的时刻，学校实际收到的时间未知。</p>
+            <p class="text-secondary mb-1">相对本机计划开放点，负值表示提前。记录的是调用提交接口的时刻，学校实际收到的时间未知。响应头耗时从 HTTP 请求发出前算起，包含连接和等待时间。</p>
             {% if item.detail.http_clock %}
             <p class="text-secondary">HTTP 响应时钟相对预约机约为 [{{ item.detail.http_clock.lower_ms }}, {{ item.detail.http_clock.upper_ms }}] ms，共 {{ item.detail.http_clock.samples }} 次观测。正值表示对方较快，不能据此确定放号时间。</p>
             {% endif %}
             <div class="table-responsive">
               <table class="table table-sm text-nowrap">
-                <thead><tr><th>轮次</th><th>通道</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th><th>额外等待 (ms)</th></tr></thead>
+                <thead><tr><th>轮次</th><th>通道</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th><th>HTTP</th><th>收到响应头 (ms)</th><th>收完响应 (ms)</th><th>响应字节</th><th>额外等待 (ms)</th></tr></thead>
                 <tbody>
                   {% for event in item.detail.submission_trace %}
                   <tr><td>{{ event.round }}</td><td>{{ event.lane }}</td><td>{{ event.dispatch_ms }}</td>
-                      <td>{{ event.duration_ms }}</td><td>{{ results.get(event.response, '待核实') }}</td><td>{{ event.retry_wait_ms|default('—') }}</td></tr>
+                      <td>{{ event.duration_ms }}</td><td>{{ results.get(event.response, '待核实') }} {{ event.error_type|default('') }}</td>
+                      <td>{{ event.http_status|default('—') }}</td><td>{{ event.headers_ms|default('—') }}</td>
+                      <td>{{ event.total_ms|default('—') }}</td><td>{{ event.body_bytes|default('—') }}</td><td>{{ event.retry_wait_ms|default('—') }}</td></tr>
                   {% endfor %}
                 </tbody>
               </table>
