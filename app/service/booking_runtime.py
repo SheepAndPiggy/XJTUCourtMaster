@@ -38,16 +38,16 @@ class WindowPolicy:
 
 
 LIVE_POLICY = WindowPolicy()
-# Only the first lane of a fixed-field multi-lane task may start one second early.
+# Candidate queues and parallel fixed-field jobs start their first lane one second early.
 # Keep the nominal opening time and the post-opening deadline unchanged.
-FIXED_FIELD_POLICY = WindowPolicy(lead_ms=1000)
+OPENING_POLICY = WindowPolicy(lead_ms=1000)
 
 
 def lane_offset_ms(lane, lead_ms):
     """First request just ahead of open, second at open, then one retry interval apart."""
     if lane == 1:
         return -lead_ms
-    return (lane - 2) * FIXED_FIELD_POLICY.retry_ms
+    return (lane - 2) * OPENING_POLICY.retry_ms
 
 
 

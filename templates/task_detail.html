@@ -237,7 +237,7 @@
           </div>
           <div class="log-message">{{ item.message }}</div>
           {% if item.stage == 'slot_check' and item.detail %}
-          <small class="text-secondary">{{ '复查' if item.detail.retry else '预检' }} · {{ item.detail.reason or item.detail.check }}{% if item.detail.cached %} · 同场馆复用{% endif %}{% if item.detail.elapsed_ms is defined %} · {{ item.detail.elapsed_ms }} ms{% endif %}</small>
+          <small class="text-secondary">{{ '复查' if item.detail.retry else '预检' }}{% if item.detail.session_check %} · 本人会话{% endif %} · {{ item.detail.reason or item.detail.check }}{% if item.detail.cached %} · 同场馆复用{% endif %}{% if item.detail.elapsed_ms is defined %} · {{ item.detail.elapsed_ms }} ms{% endif %}</small>
           {% endif %}
           {% if item.stage == 'booking' and '2 分钟后自动核对' in (item.message or '') %}
           <small class="text-secondary">这是当次执行时的历史提示。最终结果请看任务总状态和同步订单。</small>
@@ -253,11 +253,13 @@
             {% endif %}
             <div class="table-responsive">
               <table class="table table-sm text-nowrap">
-                <thead><tr><th>轮次</th><th>通道</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th><th>HTTP</th><th>收到响应头 (ms)</th><th>收完响应 (ms)</th><th>响应字节</th><th>额外等待 (ms)</th></tr></thead>
+                <thead><tr><th>轮次</th><th>通道</th><th>场地与时段</th><th>偏差 (ms)</th><th>耗时 (ms)</th><th>当时结果</th><th>HTTP</th><th>收到响应头 (ms)</th><th>收完响应 (ms)</th><th>响应字节</th><th>额外等待 (ms)</th></tr></thead>
                 <tbody>
                   {% for event in item.detail.submission_trace %}
-                  <tr><td>{{ event.round }}</td><td>{{ event.lane }}</td><td>{{ event.dispatch_ms }}</td>
-                      <td>{{ event.duration_ms }}</td><td>{{ results.get(event.response, '待核实') }} {{ event.error_type|default('') }}</td>
+                  <tr><td>{{ event.round }}</td><td>{{ event.lane }}</td>
+                      <td>{{ event.field or '—' }} {{ event.time_no or '' }}{% if event.data_retry %} · 数据补试{% endif %}</td>
+                      <td>{{ event.dispatch_ms }}</td>
+                      <td>{{ event.duration_ms }}</td><td>{{ event.reason or results.get(event.response, '待核实') }}{% if event.error_type and not event.reason %} · {{ event.error_type }}{% endif %}{% if event.retry_basis %} · {{ '原快照' if event.retry_basis == 'snapshot' else '预检一致' }}补试{% endif %}</td>
                       <td>{{ event.http_status|default('—') }}</td><td>{{ event.headers_ms|default('—') }}</td>
                       <td>{{ event.total_ms|default('—') }}</td><td>{{ event.body_bytes|default('—') }}</td><td>{{ event.retry_wait_ms|default('—') }}</td></tr>
                   {% endfor %}

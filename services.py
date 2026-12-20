@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import pymysql
@@ -83,7 +84,7 @@ from app.service.crawler import (  # noqa: F401
 )
 
 from app.service.booking_runtime import (
-    BookingLaneSessions, FIXED_FIELD_POLICY, LIVE_POLICY, ORDER_CHECK_SECONDS, lane_offset_ms,
+    BookingLaneSessions, OPENING_POLICY, LIVE_POLICY, ORDER_CHECK_SECONDS, lane_offset_ms,
 )
 
 logger = logger_set_up(__name__)
@@ -418,6 +419,8 @@ def describe_booking_outcome(result: Dict[str, Any]) -> Dict[str, str]:
         if _safe_int(stats.get("miss")) > 0:
             return {"code": "NOT_SUBMITTED_VERIFICATION", "message": "未发出预约请求：提交前缺少可用验证码"}
         return {"code": "NOT_SUBMITTED", "message": "未发出预约请求：" + message}
+    if counters.get("candidates_exhausted"):
+        return {"code": "CANDIDATES_EXHAUSTED", "message": message}
     if message == "数据有误，请重新预定":
         return {"code": "DATA_REJECTED", "message": message}
     if "数量超过限制" in message or "配额" in message:
@@ -5169,9 +5172,26 @@ class LegacyBookingBridge:
             }
 
     @staticmethod
-    def _read_slot_ids(venue, day):
-        response = requests.get(Urls.FIELD_URL.value, params={"serviceid": venue, "s_date": day},
-                                timeout=(1, 2), allow_redirects=False)
+    def _read_slot_ids(venue, day, *, client=requests):
+        url = Urls.FIELD_URL.value
+        response = client.get(url, params={"serviceid": venue, "s_date": day},
+                              timeout=(1, 2), allow_redirects=False)
+        if response.status_code in (301, 302, 303, 307, 308):
+            # Never forward a session to Location or log its query string.
+            location = response.headers.get("Location")
+            kind = "missing"
+            if isinstance(location, str) and location:
+                try:
+                    target = urlsplit(urljoin(url, location))
+                    if target.hostname in ("login.xjtu.edu.cn", "org.xjtu.edu.cn"):
+                        kind = "login"
+                    elif target.netloc == urlsplit(url).netloc:
+                        kind = "login" if "/login/" in target.path else "same_site"
+                    else:
+                        kind = "external"
+                except ValueError:
+                    kind = "invalid"
+            return None, f"HTTP_{response.status_code}_{kind}"
         if response.status_code != 200:
             return None, f"HTTP_{response.status_code}"
         try:
@@ -5200,7 +5220,9 @@ class LegacyBookingBridge:
         if not candidates:
             return "legacy"
         venue, day = str(payload["court_id"]), str(payload["target_day"])
-        key = (venue, day)
+        account = str(payload.get("user_key") or "")
+        use_session = bool(account and diagnostics and diagnostics.get("session_check"))
+        key = (venue, day, account if use_session else None)
         with self._slot_fetch_locks[hash(key) % len(self._slot_fetch_locks)]:
             now = pytime.monotonic()
             with self._slot_check_lock:
@@ -5211,13 +5233,24 @@ class LegacyBookingBridge:
                 _, slots, reason = cached
             else:
                 try:
-                    slots, reason = self._read_slot_ids(venue, day)
+                    if use_session:
+                        # Retry the same read-only endpoint in the owner's existing
+                        # session. Do not reauthenticate, persist or share the response.
+                        with self.runtime() as rt:
+                            session = rt.manager.load(account, validate=False)
+                            if session is None:
+                                slots, reason = None, "no_session"
+                            else:
+                                slots, reason = self._read_slot_ids(venue, day, client=session)
+                    else:
+                        slots, reason = self._read_slot_ids(venue, day)
                 except requests.RequestException as error:
                     slots, reason = None, type(error).__name__
                 with self._slot_check_lock:
                     self._slot_checks[key] = (pytime.monotonic(), slots, reason)
             if diagnostics is not None:
-                diagnostics.update(reason=reason, cached=bool(cached), count=len(slots or ()),
+                diagnostics.update(redirect=reason.startswith("HTTP_30"),
+                                   reason=reason, cached=bool(cached), count=len(slots or ()),
                                    elapsed_ms=round((pytime.monotonic()-now)*1000, 1))
         if not slots:
             return "unavailable"
@@ -5226,10 +5259,13 @@ class LegacyBookingBridge:
             (str(f.get("field_id")), str(f.get("stock_id")), f.get("time_no"), f.get("display_name")) in slots
             for f in candidates) else "mismatch"
 
-    def _slot_verified(self, venue, day, field, stock_id):
-        checked, slots, _ = self._slot_checks.get((str(venue), str(day)), (0, None, None))
-        return bool(slots and pytime.monotonic()-checked < 180 and
-                    (str(field.field_id), str(stock_id), field.time_no, field.display_name) in slots)
+    def _slot_verified(self, venue, day, field, stock_id, account=None):
+        """A missing preflight is distinct from a positive ID mismatch."""
+        for owner in (account, None):
+            cached = self._slot_checks.get((str(venue), str(day), owner))
+            if cached and cached[1] and pytime.monotonic() - cached[0] < 180:
+                return (str(field.field_id), str(stock_id), field.time_no, field.display_name) in cached[1]
+        return None
 
     def fetch_fields_for_day(
         self,
@@ -5431,6 +5467,41 @@ class LegacyBookingBridge:
 
         return False
 
+    def _is_candidate_task(self, payload):
+        return (payload.get("task_kind") == "candidate"
+                or bool(payload.get("candidate_time_groups"))
+                or len(self._parse_field_ids(payload)) > 1
+                or bool(payload.get("field_priority_only") and self._parse_field_priority(payload)))
+
+    def _within_selection(self, payload, field):
+        """Intersect the frozen queue with explicit IDs and time groups, never expand it."""
+        if field.service_id != int(payload["court_id"]) or str(field.day) != str(payload["target_day"]):
+            return False
+        ids = self._parse_field_ids(payload)
+        if ids and field.field_id not in ids:
+            return False
+        groups = payload.get("candidate_time_groups")
+        if groups:
+            if not isinstance(groups, list) or not any(
+                isinstance(group, dict) and group.get("time_no") == field.time_no
+                and field.field_id in self._parse_field_ids(group) for group in groups
+            ):
+                return False
+        elif field.time_no != str(payload["time_no"]).strip():
+            return False
+        if self._has_specific_field_selector(payload):
+            for key, value in (("field_id", field.field_id), ("display_name", field.display_name),
+                               ("code_name", field.code_name), ("num", field.num)):
+                selected = str(payload.get(key) or "").strip()
+                if selected and selected != str(value):
+                    return False
+        if not ids and not groups and (payload.get("field_priority_only") or self._is_candidate_task(payload)):
+            priority = self._parse_field_priority(payload)
+            if priority:
+                return self._field_candidate_num(field) in priority
+            return bool((payload.get("_creation_snapshot") or {}).get("candidates"))
+        return True
+
     def _load_target_fields_from_db(
         self,
         rt: LegacyRuntime,
@@ -5440,9 +5511,14 @@ class LegacyBookingBridge:
         execution: bool = False,
     ) -> List[Field]:
         snapshot = payload.get("_creation_snapshot")
-        if execution and isinstance(snapshot, dict) and snapshot.get("candidates"):
+        if execution and "_creation_snapshot" in payload:
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("candidates"), list):
+                return []
             fields = []
+            seen = set()
             for item in snapshot["candidates"]:
+                if not isinstance(item, dict):
+                    continue
                 if (str(item.get("target_day")) != str(payload["target_day"])
                         or not item.get("field_id") or not item.get("stock_id")
                         or not item.get("time_no")):
@@ -5455,15 +5531,19 @@ class LegacyBookingBridge:
                               "s_date": item["target_day"], "time_no": item["time_no"],
                               "status": item.get("stock_status")},
                 })
-                if self._field_exclusion_key(field) not in (excluded_stock_ids or set()):
+                key = self._field_exclusion_key(field)
+                if (self._within_selection(payload, field) and key not in seen
+                        and key not in (excluded_stock_ids or set())):
                     fields.append(field)
+                    seen.add(key)
             return fields
         # 老任务没有快照：只从本地缓存恢复 ID，不联网、不再按余量剔除。
         raw_rows = rt.field_store.load_all_raw(
             day=_parse_date(payload["target_day"]), service_id=int(payload["court_id"])
         )
-        return self._select_target_fields_from_rows(
+        selected = self._select_target_fields_from_rows(
             raw_rows, payload, excluded_stock_ids=excluded_stock_ids, only_available=not execution)
+        return [f for f in selected if self._within_selection(payload, f)] if execution else selected
 
     def _select_target_fields_from_rows(
         self, raw_rows: Sequence[Dict[str, Any]], payload: Dict[str, Any],
@@ -5729,8 +5809,9 @@ class LegacyBookingBridge:
         requested = _safe_int(payload.get("parallel_submitters"), 1)
         parallel_submitters = max(1, min(requested, _safe_int(configured, 1), MAX_BOOKING_LANES))
 
-        rolling = specified_field and parallel_submitters > 1
-        policy = FIXED_FIELD_POLICY if rolling else LIVE_POLICY
+        candidate_task = self._is_candidate_task(payload)
+        rolling = (specified_field or candidate_task) and parallel_submitters > 1
+        policy = OPENING_POLICY if rolling or candidate_task else LIVE_POLICY
 
         # 缓存配额可能过期，进行中任务也不等于已下单；由上游明确响应决定终态。
 
@@ -6435,27 +6516,14 @@ class LegacyBookingBridge:
                         return _finish_booking(final)
     
                     if not candidate_fields:
-                        result_counters["missing_cached_candidates"] += 1
-                        # 区分"场次真的没了" vs "预约服务器超时/不可达导致提交全失败"：
-                        # null_result 多 → 提交基本是网络超时/空结果，应提示服务器问题而非误导用户。
-                        null_cnt = int(result_counters.get("null_result") or 0)
-                        occupied_cnt = int(result_counters.get("occupied") or 0)
-                        unknown_cnt = int(result_counters.get("unknown") or 0)
-                        net_err_cnt = int(result_counters.get("network_error") or 0)
-                        network_fail_cnt = null_cnt + unknown_cnt + net_err_cnt
-                        if network_fail_cnt > 0 and network_fail_cnt >= max(occupied_cnt, 1):
-                            message = (
-                                "预约服务器响应超时/不可达，候选场次提交全部失败"
-                                "（场次可能仍在，可稍后重试）"
-                            )
-                        elif excluded_stock_ids:
-                            message = (
-                                "数据库缓存中的候选场次已全部尝试完毕，抢场阶段不会联网刷新场次"
-                            )
+                        if excluded_stock_ids:
+                            result_counters["candidates_exhausted"] = len(excluded_stock_ids)
+                            errors = sum(t["response"] == "data_rejected" for t in submission_trace)
+                            message = (f"已尝试全部 {len(excluded_stock_ids)} 个候选，共提交 {attempt} 次。"
+                                       f"{result_counters['occupied']} 个场次已被预订，收到 {errors} 次数据错误。")
                         else:
-                            message = (
-                                "数据库缓存中没有匹配的候选场次，抢场阶段不会联网拉取场次"
-                            )
+                            result_counters["missing_cached_candidates"] += 1
+                            message = "未找到符合原选择的场次，未向其他场地提交。"
                         final = {
                             "ok": False,
                             "status": "FAILED",
@@ -6600,18 +6668,25 @@ class LegacyBookingBridge:
                         lane_result = self._normalize_booking_result(raw)
                         if lane_result is None and raw != (None, "100"):
                             lane_result = BookingResult.from_dict({"result": "0", "message": "__network_error__:InvalidReceipt"})
+                        original_message = self._result_message(lane_result).rstrip("！!。")
                         if (lane_result is not None and not self._is_terminal_result(lane_result)
                                 and not self._is_data_rejection(lane_result)
                                 and not self._is_before_booking_window_result(lane_result)
                                 and not self._is_login_expired_result(lane_result)
                                 and not self._is_network_error_result(lane_result)):
-                            lane_result = BookingResult.from_dict({"result": "0", "message": "__network_error__:UnknownReceipt"})
+                            reason = {"验证码有误": "VerificationRejected",
+                                      "网络有误，请稍后重新预定": "ServerNetworkError"}.get(
+                                          original_message, "UnknownReceipt")
+                            lane_result = BookingResult.from_dict({"result": "0", "message": "__network_error__:" + reason})
                         lane_message = self._result_message(lane_result)
                         terminal = self._is_terminal_result(lane_result)
                         login = self._is_login_expired_result(lane_result)
                         early = self._is_before_booking_window_result(lane_result)
                         trace = {
                             **transport, "attempt": lane_attempt, "lane": lane_id, "round": lane_round,
+                            "field": target_field.display_name, "time_no": target_field.time_no,
+                            "field_id": str(target_field.field_id), "stock_id": stock_id,
+                            "data_retry": data_retry,
                             "dispatch_ms": round(delta_ms, 2),
                             "duration_ms": round((pytime.perf_counter() - started) * 1000, 2),
                             "response": self._booking_status_from_result(lane_result)[0]
@@ -6620,6 +6695,12 @@ class LegacyBookingBridge:
                                               "connect" if lane_result else "not_sent"),
                         }
                         with attempt_lock:
+                            if self._is_occupied_result(lane_result) and not self._is_success_result(lane_result):
+                                trace["reason"] = "已被预订"
+                            elif original_message in {"验证码有误", "网络有误，请稍后重新预定",
+                                                       "同时段已订相同类型场地", "当天预定数量超过限制",
+                                                       "数据有误，请重新预定", "未支付"}:
+                                trace["reason"] = original_message
                             if self._is_network_error_result(lane_result):
                                 trace["error_type"] = lane_message.split(":", 1)[-1][:64]
                             submission_trace.append(trace)
@@ -6743,16 +6824,30 @@ class LegacyBookingBridge:
                     rejected = self._is_data_rejection(result)
                     if rejected:
                         batch = submission_trace[attempts_before_batch:]
-                        verified = self._slot_verified(court_id, target_day, target_field, stock_id)
+                        verified = self._slot_verified(court_id, target_day, target_field, stock_id, user_key)
+                        # Execution candidates from a saved snapshot have already been
+                        # intersected with the user's exact field/time selection. An
+                        # unavailable preflight is not evidence of changed identifiers.
+                        frozen = bool((payload.get("_creation_snapshot") or {}).get("candidates"))
+                        eligible = verified or (verified is None and frozen)
                         result_counters["data_rejected"] = result_counters.get("data_rejected", 0) + 1
-                        # Only retry after all dispatched requests explicitly rejected the order.
-                        # A late success, occupation or ambiguous receipt always wins arbitration.
-                        if (not data_retry and verified and specified_field and batch
-                                and len(batch) == attempt - attempts_before_batch
-                                and all(t["response"] == "data_rejected" for t in batch)
-                                and _server_now() + timedelta(milliseconds=250) < end_dt):
-                            data_retry = True
-                            pytime.sleep(0.25)
+                        all_rejected = (batch and len(batch) == attempt - attempts_before_batch
+                                        and all(t["response"] == "data_rejected" for t in batch))
+                        if (not data_retry and eligible and (specified_field or candidate_task)
+                                and all_rejected):
+                            retry_at = max(nominal_open_dt, _server_now() + timedelta(milliseconds=250))
+                            if retry_at < end_dt:
+                                data_retry = True
+                                batch[-1]["retry_basis"] = "verified" if verified else "snapshot"
+                                wait = max(0, (retry_at - _server_now()).total_seconds())
+                                batch[-1]["retry_wait_ms"] = round(wait * 1000, 2)
+                                pytime.sleep(wait)
+                                continue
+                        if (candidate_task and not specified_field and all_rejected
+                                and (data_retry or not eligible)):
+                            excluded_stock_ids.add(self._field_exclusion_key(target_field, stock_id))
+                            candidate_fields.pop(0)
+                            data_retry = False
                             continue
 
                     if self._is_login_expired_result(result):
@@ -6920,6 +7015,7 @@ class LegacyBookingBridge:
                         # 造成"候选场次已全部尝试完毕"的误判。
                         excluded_stock_ids.add(self._field_exclusion_key(target_field, stock_id))
                         candidate_fields.pop(0)
+                        data_retry = False
                         _update_runtime_snapshot(
                             stage="switching_candidate",
                             attempt=attempt,
@@ -7176,12 +7272,12 @@ class BackgroundJobManager:
         finally:
             db.close()
 
-    def _check_slot_snapshot(self, db, row, job_id, *, retry):
+    def _check_slot_snapshot(self, db, row, job_id, *, retry, session_check=False):
         tz = ZoneInfo(_cfg(self.config, "TZ_NAME", "Asia/Shanghai"))
         opening = datetime.combine(_parse_date(row["open_day"]), time(8, 40), tzinfo=tz)
         if (opening - datetime.now(tz)).total_seconds() < 45:
             return
-        detail = {"retry": retry}
+        detail = {"retry": retry, "session_check": session_check}
         check = self.bridge.check_frozen_slots(row.get("payload") or {}, detail)
         detail["check"] = check
         ok = check == "matched"
@@ -7192,14 +7288,15 @@ class BackgroundJobManager:
                 and (opening - datetime.now(tz)).total_seconds() > 55):
             self.scheduler.add_job(self._retry_slot_check, trigger="date",
                                    run_date=datetime.now(tz) + timedelta(seconds=6),
-                                   args=[job_id], id=f"slot_recheck_{job_id}", replace_existing=True)
+                                   args=[job_id, bool(detail.get("redirect"))],
+                                   id=f"slot_recheck_{job_id}", replace_existing=True)
 
-    def _retry_slot_check(self, job_id):
+    def _retry_slot_check(self, job_id, session_check=False):
         db = self._db()
         try:
             row = db.get_booking_job(job_id)
             if row and row.get("status_raw") in {"PREPARED", "PREPARE_FAILED", "SCHEDULED", "PREPARING"}:
-                self._check_slot_snapshot(db, row, job_id, retry=True)
+                self._check_slot_snapshot(db, row, job_id, retry=True, session_check=session_check)
         except Exception as error:
             logger.warning(f"场次复查失败，原任务不变 job_id={job_id} {type(error).__name__}")
         finally:

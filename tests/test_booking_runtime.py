@@ -108,7 +108,7 @@ def test_partial_lane_creation_failure_closes_completed_clones_without_base():
 
 
 def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
-             reauthenticate=None, probe_valid=False, fixed=False, limit=3):
+             reauthenticate=None, probe_valid=False, fixed=False, limit=3, selection=None):
     from contextlib import nullcontext
     from pathlib import Path
     from datetime import timezone
@@ -156,7 +156,8 @@ def run_loop(*, parallel=1, pay, clock, bias=3.85, session_factory=None,
             database.return_value.get_booking_slot_profile_stat.return_value = None
             result = bridge.book_payload({'user_key':'u', 'court_id':42,
                 'target_day':str(DAY), 'time_no':TIME_NO, 'advance_day':1,
-                'field_ids':['12'], 'field_id':'12' if fixed else None, 'parallel_submitters':parallel}, immediate=True)
+                'field_ids':['12'], 'field_id':'12' if fixed else None, 'parallel_submitters':parallel,
+                **(selection or {})}, immediate=True)
         return result
     finally:
         base.close()
